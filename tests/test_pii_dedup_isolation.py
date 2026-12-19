@@ -404,7 +404,10 @@ def test_hash_prompt_call_sites_are_exactly_the_three_audited_ones():
         # PRD-017 D4 (STORY-006): a second site, the tool-shaped key's anchor (the
         # last user turn). Same input rule: run_conversation passes the raw
         # conversation at step 1, before any redaction, so it hashes raw text only.
-        "app/services/duplicate_checker.py": 2,
+        # PRD-024 STORY-002 (6.2): back to one site. dedup_parts now returns the raw
+        # anchor text of both branches and dedup_key hashes it once; the input is
+        # still raw text only, and the key's bytes did not move.
+        "app/services/duplicate_checker.py": 1,
         # PRD-016 Section 6.10 (STORY-015): arguments_hash of an action decision. The
         # site receives raw text only: the tool call's full arguments string as the
         # agent sent it, never the redacted preview.

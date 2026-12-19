@@ -7,11 +7,11 @@ type: technical
 priority: high
 complexity: small
 phase: "1 - Spike and pin"
-status: todo
+status: done
 labels: [backend, dedup]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
-report: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-002-dedup-parts-and-context-hash.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-002-dedup-parts-and-context-hash.report.md
 commit: null
 depends_on: []
 blocks: [STORY-008]
