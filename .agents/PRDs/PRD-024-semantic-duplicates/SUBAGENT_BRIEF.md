@@ -60,6 +60,7 @@ It must print `errors: none`.
 - **Never dodge a guard test**: if a source-scanning guard (e.g. "never reads the clock") blocks your design, change the design (inject the value from the caller), not the spelling.
 - **A guard that fails with "no rule for …"** (e.g. the AuditLog field sweep in `tests/test_db_resilience_overlay.py`) is meant to be extended for the new case, with a comment citing PRD-024. Never bend a type or a name to slip past it.
 - Lesson (PRD-023, db tests seen only in CI): read a row back only after the insert that creates it (`_by_id()[_insert()]` evaluates `_by_id()` first); seed rows must not inherit defaults they do not mean; a fixture borrowed from another test module needs its own fixture dependencies imported too.
+- **Schema inventories** (lesson, STORY-004, seen only in CI): a new table or index created by `init_db()` must be added to the inventory tests that list them: `tests/test_action_audit.py::test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing` (added objects) and `tests/test_two_instance_smoke.py::test_both_instances_boot_simultaneously_against_one_database` (table list). Grep `tests/` for an existing table name (e.g. `"usage_daily"`) to find any other.
 
 ## What to return (your final message, at most ~30 lines)
 - PLAN subagent: the plan path, a 3–5 line summary, the files to CREATE/UPDATE, one line per AC saying how it is covered, open risks/questions, and confirmation that the story frontmatter (`plan`, `status: in-progress`) and the index were updated.
@@ -69,7 +70,7 @@ It must print `errors: none`.
 
 ## Checkpoint
 - Done and pushed: STORY-001 (fcccdb4), 002 (75e2e96), 003 (fbc36ab), 004 (12dc88a). Next: STORY-005 (insert/prune/purge), then 006 (veto, pure), 007 (embedder + provisioning).
-- CI: run 50531893903 on 814efd5 (through STORY-003) green, 12880 passed / 103 skipped. The STORY-004 push (06614f6) is running; read it first on resume (it was the first full run of test_db.py after the 3-column re-anchors).
+- CI: run 50537313477 on 72d9e05 (through STORY-004): 2 failed (schema inventory guards missing dedup_embeddings), fixed in 2b511af; read that run next.
 - Open carried-over errors: none known.
 - Orchestrator decisions so far: threshold default 0.95 (spike); veto_hash column; DUPLICATE_SEMANTIC_MODEL_DIR; no embedding for journal-only rows; OD6 → no /audit change; profile membership checked in pattern_config.load() (PatternConfigError, skipped when off); mode is str + validator; find_duplicate_timestamp stays a literal, `_PRIOR_QUERY_PREDICATES` + containment test; semantic_similarity Optional[float] + overlay sweep float rule; lookup tiebreak e.audit_id DESC.
 - Critical stories ahead: 007 (off ⇒ no import; hash-check both files; CI fetch with cache + HARNESS_REQUIRE_SEMANTIC_MODEL), 008 (step 4b: reconcile by-name `embed` spy with no-import-when-off; thread semantic fields to every later log_query incl. streaming/fallback/journal; insert only when AuditRef.audit_id), 009 (new type not a subclass; _VERDICTS row).
