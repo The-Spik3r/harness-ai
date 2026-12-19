@@ -6,7 +6,7 @@
 
 ## Progress
 
-3/15 stories done — 20%
+4/15 stories done — 27%
 
 ## Stories
 
@@ -17,7 +17,7 @@ All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per
 | STORY-001 | Spike — pin onnxruntime/tokenizers, pin the ONNX MiniLM model, measure, and set the provisional threshold | spike | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-001-spike-onnx-model-and-threshold.plan.md) | `fcccdb4` |
 | STORY-002 | dedup_parts and dedup_context_hash without moving a key byte | technical | ✅ done | small | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-002-dedup-parts-and-context-hash.plan.md) | `75e2e96` |
 | STORY-003 | Semantic duplicate settings and their validators | technical | ✅ done | small | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-003-semantic-settings.plan.md) | `fbc36ab` |
-| STORY-004 | dedup_embeddings table, semantic audit columns, shared prior-query predicates and find_semantic_candidates | technical | ⬜ todo | large | — | — |
+| STORY-004 | dedup_embeddings table, semantic audit columns, shared prior-query predicates and find_semantic_candidates | technical | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-004-embeddings-table-and-candidate-lookup.plan.md) | `pending` |
 | STORY-005 | insert_dedup_embedding with per-user pruning, boot sweep and full purge when off | technical | ⬜ todo | medium | — | — |
 | STORY-006 | semantic_duplicates: eligibility, lexical veto and best match (pure) | feature | ⬜ todo | medium | — | — |
 | STORY-007 | In-process embedder, model provisioning (Dockerfile, fetch script, CI) and the boot self-test | feature | ⬜ todo | large | — | — |

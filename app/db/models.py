@@ -52,7 +52,10 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     fallback_reason TEXT,
     skipped_providers TEXT,
     cache_read_tokens INTEGER,
-    cache_write_tokens INTEGER
+    cache_write_tokens INTEGER,
+    semantic_outcome TEXT,
+    semantic_match_id INTEGER,
+    semantic_similarity REAL
 )
 """
 
@@ -198,6 +201,15 @@ AUDIT_LOGS_ADDED_COLUMNS = {
     "skipped_providers": "TEXT",
     "cache_read_tokens": "INTEGER",
     "cache_write_tokens": "INTEGER",
+    # PRD-024 STORY-004 (D4, Section 4). The semantic tier's verdict on this
+    # row. All nullable with no default and not indexed: NULL is the truth of
+    # every row written before PRD-024 and of every row written while
+    # DUPLICATE_SEMANTIC_MODE is off. `semantic_outcome` is a closed word,
+    # `semantic_match_id` the audit id of the prior row it matched,
+    # `semantic_similarity` the cosine. Never exposed by /audit (OD6).
+    "semantic_outcome": "TEXT",
+    "semantic_match_id": "INTEGER",
+    "semantic_similarity": "REAL",
 }
 
 # The duplicate lookup's access path exactly (PRD-009 Section 6.3): equality on
@@ -225,6 +237,39 @@ CREATE_AUDIT_LOGS_DEDUP_INDEX = (
 CREATE_AUDIT_LOGS_WRITE_ID_INDEX = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_write_id "
     "ON audit_logs(write_id)"
+)
+
+# PRD-024 STORY-004 (D5, Section 4): one row per audit row that was embedded.
+# No prompt text is stored, only a 384-float vector (a BLOB of little-endian
+# float32, 1536 bytes for the default model) and `veto_hash`, the SHA-256 of
+# the sorted distinguishing-token set (semantic_duplicates.veto_fingerprint).
+# The primary key IS the audit id, so there is no AUTOINCREMENT and a second
+# insert for the same audit row cannot happen. `timestamp` mirrors the audit
+# row's so retention (D5) prunes without a join. Written by STORY-005; this
+# story only reads it.
+CREATE_DEDUP_EMBEDDINGS_TABLE = """
+CREATE TABLE IF NOT EXISTS dedup_embeddings (
+    audit_id INTEGER PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    context_hash TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    veto_hash TEXT NOT NULL,
+    timestamp TEXT NOT NULL
+)
+"""
+
+# The candidate lookup's access path (Section 6.3): equality on user_id and
+# context_hash, range on timestamp.
+CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_dedup_embeddings_scope "
+    "ON dedup_embeddings(user_id, context_hash, timestamp)"
+)
+
+# Retention's range delete (D5) walks timestamp alone.
+CREATE_DEDUP_EMBEDDINGS_TS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_dedup_embeddings_ts "
+    "ON dedup_embeddings(timestamp)"
 )
 
 # Identity store (PRD-005). Lives in the same SQLite file as audit_logs -- no
@@ -644,7 +689,30 @@ class AuditLog:
     skipped_providers: Optional[str] = None
     cache_read_tokens: Optional[int] = None
     cache_write_tokens: Optional[int] = None
+    # PRD-024 STORY-004 (D4). Declared after cache_write_tokens to mirror the
+    # table; every default is the truth of a row written before PRD-024 or
+    # with DUPLICATE_SEMANTIC_MODE off. Plain Optional[float]: the overlay
+    # field sweep carries a float rule for it.
+    semantic_outcome: Optional[str] = None
+    semantic_match_id: Optional[int] = None
+    semantic_similarity: Optional[float] = None
     id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One prior embedded row inside the caller's semantic scope, as
+    find_semantic_candidates() reads it (PRD-024 Section 6.3).
+
+    `embedding` is the stored BLOB as bytes; decoding it is
+    semantic_duplicates' job, so this module stays free of numpy. `timestamp`
+    is the audit row's.
+    """
+
+    audit_id: int
+    timestamp: str
+    embedding: bytes
+    veto_hash: str
 
 
 @dataclass

@@ -7,12 +7,12 @@ type: technical
 priority: high
 complexity: large
 phase: "2 - Storage and matching"
-status: todo
+status: done
 labels: [backend, db, schema]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-004-embeddings-table-and-candidate-lookup.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-004-embeddings-table-and-candidate-lookup.report.md
+commit: pending
 depends_on: []
 blocks: [STORY-005, STORY-008, STORY-013]
 skills: []

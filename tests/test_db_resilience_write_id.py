@@ -247,6 +247,10 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
         "ALTER TABLE audit_logs ADD COLUMN skipped_providers TEXT",
         "ALTER TABLE audit_logs ADD COLUMN cache_read_tokens INTEGER",
         "ALTER TABLE audit_logs ADD COLUMN cache_write_tokens INTEGER",
+        # PRD-024 STORY-004 (D4): the three semantic_* columns follow it.
+        "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
+        "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
         "ALTER TABLE action_decisions ADD COLUMN write_id TEXT",
         # PRD-023 STORY-008 (D21): the eleven gateway columns follow write_id.
         "ALTER TABLE action_decisions ADD COLUMN surface TEXT NOT NULL DEFAULT 'v1'",
@@ -337,13 +341,16 @@ def test_existing_constructions_still_work_and_default_write_id_to_none():
     # write_id and id; `id` is still trailing. PRD-021 STORY-009 (F7): four
     # delivery fields follow usage_estimated. PRD-022 STORY-003 (D10): seven
     # audit fields follow completion_id, `id` still trailing.
-    assert [f.name for f in dataclasses.fields(AuditLog)][-18:] == [
+    # PRD-024 STORY-004 (D4): three semantic_* fields follow cache_write_tokens,
+    # before id, so [-18:] -> [-21:].
+    assert [f.name for f in dataclasses.fields(AuditLog)][-21:] == [
         "write_id", "provider", "upstream_model", "provider_trust",
         "pii_input_relaxed", "usage_estimated",
         "streamed_realtime", "reasoning_shown", "stream_redaction_divergence",
         "completion_id",
         "request_id", "attempt", "route_model", "fallback_reason",
-        "skipped_providers", "cache_read_tokens", "cache_write_tokens", "id",
+        "skipped_providers", "cache_read_tokens", "cache_write_tokens",
+        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
     ]
     # PRD-023 STORY-008 (D21): the eleven gateway fields follow write_id; `id`
     # is still trailing.

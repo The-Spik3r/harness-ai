@@ -53,12 +53,16 @@ from app.db.models import (
     CREATE_CHAT_MESSAGES_TABLE,
     CREATE_CHAT_SESSIONS_TABLE,
     CREATE_CHAT_SESSIONS_USER_INDEX,
+    CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
+    CREATE_DEDUP_EMBEDDINGS_TABLE,
+    CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
     CREATE_USAGE_DAILY_TABLE,
     CREATE_USERS_TABLE,
     CREATE_USERS_TOKEN_HASH_INDEX,
     USERS_ADDED_COLUMNS,
     ActionDecisionRow,
     AuditLog,
+    Candidate,
     ChatSession,
     StoredMessage,
     UsageAdmission,
@@ -1480,6 +1484,14 @@ def init_db() -> None:
     `chat_messages` pass's reason, which makes it the fourth table on this path.
     In steady state the cost is one more `PRAGMA table_info` and two
     `CREATE INDEX IF NOT EXISTS` no-ops.
+
+    PRD-024 STORY-004 adds `dedup_embeddings` and its two indexes (Section 4,
+    D5), a new table, so it arrives by CREATE alone with no added-columns
+    mapping, and `audit_logs.semantic_outcome`, `semantic_match_id` and
+    `semantic_similarity` ride the existing `audit_logs` pass: nullable, no
+    default, no backfill, not indexed. No other statement in this block reads
+    the new table, so its position is not load-bearing. In steady state the
+    cost is three more `CREATE ... IF NOT EXISTS` no-ops.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
@@ -1506,6 +1518,10 @@ def init_db() -> None:
         conn.execute(CREATE_ACTION_DECISIONS_WRITE_ID_INDEX)
         # PRD-023 STORY-008: after the added-columns pass (it indexes a new column).
         conn.execute(CREATE_ACTION_DECISIONS_LINK_INDEX)
+        # PRD-024 STORY-004: a new table by CREATE alone, indexes after it.
+        conn.execute(CREATE_DEDUP_EMBEDDINGS_TABLE)
+        conn.execute(CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX)
+        conn.execute(CREATE_DEDUP_EMBEDDINGS_TS_INDEX)
 
 
 def _add_missing_columns(
@@ -1588,10 +1604,11 @@ _INSERT_AUDIT_LOG_SQL = """
                 streamed_realtime, reasoning_shown,
                 stream_redaction_divergence, completion_id,
                 request_id, attempt, route_model, fallback_reason,
-                skipped_providers, cache_read_tokens, cache_write_tokens
+                skipped_providers, cache_read_tokens, cache_write_tokens,
+                semantic_outcome, semantic_match_id, semantic_similarity
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -1697,6 +1714,9 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
             entry.skipped_providers,
             entry.cache_read_tokens,
             entry.cache_write_tokens,
+            entry.semantic_outcome,
+            entry.semantic_match_id,
+            entry.semantic_similarity,
         ),
     )
     if keyed:
@@ -1721,6 +1741,36 @@ def insert_audit_log(entry: AuditLog) -> int:
         return _insert_audit_row(conn, entry)
 
     return _unit_of_work("insert_audit_log", _keyed_kind([entry.write_id]), _op)
+
+
+# PRD-024 D3, Risk 6: the prior-query predicates, shared with the semantic tier.
+# find_semantic_candidates interpolates this text; the five columns exist only
+# on audit_logs, so it is unambiguous in that JOIN. find_duplicate_timestamp
+# below keeps its own literal of the same predicates, in the same order, because
+# two source-scanning tests read it verbatim (the overlay parity test in
+# tests/test_db_resilience_overlay.py and the SQL snapshot in tests/test_db.py).
+# tests/test_semantic_storage.py pins this text as contained in that literal and
+# in the SQL the semantic lookup runs, so editing one place alone fails there.
+# audit_journal._is_prior_query mirrors the exact tier only (PRD-018 D12).
+_PRIOR_QUERY_PREDICATES = (
+    "success = 1 "
+    "AND was_duplicate_blocked = 0 "
+    "AND denied_permission IS NULL "
+    "AND (pattern_action IS NULL OR pattern_action <> 'flag') "
+    "AND limit_exceeded IS NULL"
+)
+
+_FIND_SEMANTIC_CANDIDATES_SQL = f"""
+    SELECT e.audit_id, a.timestamp, e.embedding, e.veto_hash
+    FROM dedup_embeddings e
+    JOIN audit_logs a ON a.id = e.audit_id
+    WHERE e.user_id = ? AND e.context_hash = ? AND e.model_version = ?
+      AND e.timestamp >= ?
+      AND a.user_id = e.user_id
+      AND {_PRIOR_QUERY_PREDICATES}
+    ORDER BY e.timestamp DESC, e.audit_id DESC
+    LIMIT ?
+"""
 
 
 def find_duplicate_timestamp(user_id: str, dedup_key: str, since: str) -> Optional[str]:
@@ -1772,6 +1822,41 @@ def find_duplicate_timestamp(user_id: str, dedup_key: str, since: str) -> Option
         return row["timestamp"] if row is not None else None
 
     return _unit_of_work("find_duplicate_timestamp", StatementKind.READ, _op)
+
+
+def find_semantic_candidates(
+    user_id: str, context_hash: str, model_version: str, since: str, limit: int
+) -> list[Candidate]:
+    """The caller's prior embedded rows inside the window, newest first (PRD-024 6.3).
+
+    Scope never widens (D3): the caller's own rows (`e.user_id` and the audit
+    row's agree), the same `context_hash` and `model_version`, at or after
+    `since`, and only rows that pass the exact tier's prior-query predicates
+    (`_PRIOR_QUERY_PREDICATES`). The predicates are evaluated on the JOINed
+    audit row, not on a copy, so a row `mark_audit_log_failed` flips to
+    `success = 0` after its embedding was written leaves the result at once
+    (D4), and an embedding whose audit row is gone matches nothing.
+
+    No catch: a `StorageError` propagates and the caller fails closed as the
+    exact tier does (D13). `embedding` and `veto_hash` are never logged.
+    """
+
+    def _op(conn: _Connection) -> list[Candidate]:
+        rows = conn.execute(
+            _FIND_SEMANTIC_CANDIDATES_SQL,
+            (user_id, context_hash, model_version, since, limit),
+        ).fetchall()
+        return [
+            Candidate(
+                audit_id=row["audit_id"],
+                timestamp=row["timestamp"],
+                embedding=bytes(row["embedding"]),
+                veto_hash=row["veto_hash"],
+            )
+            for row in rows
+        ]
+
+    return _unit_of_work("find_semantic_candidates", StatementKind.READ, _op)
 
 
 def mark_audit_log_failed(audit_id: int, error_message: str) -> None:

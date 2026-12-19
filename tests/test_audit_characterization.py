@@ -130,6 +130,8 @@ FIELDS_ADDED_SINCE: frozenset[str] = frozenset({
     # PRD-022 STORY-003 (F8, D10): request id, attempt trail, cache counts.
     "request_id", "attempt", "route_model", "fallback_reason",
     "skipped_providers", "cache_read_tokens", "cache_write_tokens",
+    # PRD-024 STORY-004 (D4): the semantic tier's verdict columns.
+    "semantic_outcome", "semantic_match_id", "semantic_similarity",
 })
 
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
