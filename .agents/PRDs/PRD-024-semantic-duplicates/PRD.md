@@ -2,11 +2,11 @@
 id: PRD-024
 slug: semantic-duplicates
 title: Semantic Duplicate Detection — Near-Identical Rephrasings Held Within Today's Scope, Shadowed Before Enforced
-status: draft
+status: in-progress
 base_branch: main
 epic_branch: epic/PRD-024-semantic-duplicates
 created: 2026-11-16
-updated: 2026-11-16
+updated: 2026-12-19
 ---
 
 > **Relation to PRD-020.** [PRD-020](../PRD-020-provider-registry/PRD.md) (provider registry, draft) defines providers with `trust: internal` / `trust: external` (its D7) and a `ProviderAdapter` protocol with `complete()` and `stream()` (its D11, Section 6.4). It has **no embeddings endpoint**. Nothing here is built on it: Section 9.3 reasons about what an embedding provider would do to the check order, and D2 keeps this PRD independent of it.
@@ -54,6 +54,7 @@ Core principles:
 - [ ] `DUPLICATE_SEMANTIC_THRESHOLD: float = 0.92`, in (0, 1], with an optional per-profile override `DUPLICATE_SEMANTIC_THRESHOLD_CODE` (D7)
 - [ ] `DUPLICATE_SEMANTIC_MAX_CANDIDATES: int = 200` (D4)
 - [ ] `DUPLICATE_SEMANTIC_MIN_WORDS: int = 4` (D8)
+- [ ] `DUPLICATE_SEMANTIC_MODEL_DIR: str = "models/minilm-l6-v2"`, the directory the model is loaded from; the image sets it to the baked path, and `scripts/fetch_semantic_model.py` fills it for non-Docker runs and CI *(orchestrator amendment, stories: the PRD named no model location)*
 
 **Key decomposition (`app/services/duplicate_checker.py`)**
 - [ ] `dedup_parts(user_id, turns) -> DedupParts(anchor_text, prefix_hash)` factored out of `dedup_key`. `dedup_key` composes it, and every key stays byte-identical (`tests/test_dedup_key.py` unmodified)
@@ -71,7 +72,7 @@ Core principles:
 - [ ] No import of the PII stack (`test_duplicate_checker_has_no_redaction_dependency` is extended to this module)
 
 **Storage (`app/db/`)**
-- [ ] New table `dedup_embeddings(audit_id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, context_hash TEXT NOT NULL, timestamp TEXT NOT NULL, model_version TEXT NOT NULL, embedding BLOB NOT NULL)`, plus `idx_dedup_embeddings_scope(user_id, context_hash, timestamp)` and `idx_dedup_embeddings_ts(timestamp)` (D4, D5)
+- [ ] New table `dedup_embeddings(audit_id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, context_hash TEXT NOT NULL, timestamp TEXT NOT NULL, model_version TEXT NOT NULL, veto_hash TEXT NOT NULL, embedding BLOB NOT NULL)`, plus `idx_dedup_embeddings_scope(user_id, context_hash, timestamp)` and `idx_dedup_embeddings_ts(timestamp)` (D4, D5)
 - [ ] `find_semantic_candidates(user_id, context_hash, model_version, since, limit)`, which joins `audit_logs` with exactly the predicates of `find_duplicate_timestamp` (factored into one shared SQL fragment, so the two tiers cannot drift)
 - [ ] `insert_dedup_embedding(...)`, plus per-user pruning on insert, a global sweep in `init_db()`, and a full purge when mode is `off` (D5)
 - [ ] `audit_logs` gains `semantic_outcome TEXT`, `semantic_match_id INTEGER` and `semantic_similarity REAL`: nullable, no default, no backfill, not indexed, `NULL` whenever mode is `off` (Section 6.5)
@@ -80,7 +81,7 @@ Core principles:
 - [ ] Step 4b, directly after an exact miss at step 4 ([query_pipeline.py:534-562](../../../app/services/query_pipeline.py)) and before patterns (step 5). Step 4 itself is unchanged
 - [ ] `enforce` + match: a hold row (`was_duplicate_blocked=1`, `semantic_outcome='blocked'`) and `QueryBlockedSemanticDuplicateResponse`
 - [ ] `shadow` + match: the request continues; every row it writes carries `semantic_outcome='shadow'` plus the match fields
-- [ ] Embedding stored after the success row (step 8) and after a pattern-**block** row (step 5), which are the two rows PRD-009 F4 counts. Never for failures, denials, flags, limit refusals or holds
+- [ ] Embedding stored after the success row (step 8) and after a pattern-**block** row (step 5), which are the two rows PRD-009 F4 counts. Never for failures, denials, flags, limit refusals or holds. Never for a row that is only journaled (PRD-018, `AuditRef.audit_id is None`): fail open, the next paraphrase is simply not caught *(orchestrator amendment)*. "The success row" covers every success path since added: streamed `/v1` (PRD-021) and the final attempt of a fallback chain (PRD-022)
 
 **Responses and doors**
 - [ ] `QueryBlockedSemanticDuplicateResponse(status="BLOCKED", reason="Similar query within 24 hours", first_query_at, match="semantic")` in `app/models/schemas.py`. It is **not** a subclass of `QueryBlockedDuplicateResponse` (D11)
@@ -94,7 +95,7 @@ Core principles:
 - [ ] `scripts/measure_semantic_latency.py`, in the shape of `scripts/measure_usage_latency.py`
 
 **Documentation**
-- [ ] `docs/features.md` *Duplicate detection scope* gains a *Semantic matching* subsection. `docs/roadmap.md:37` is ticked. `.env.example` lists the five settings. `docs/deployment.md` gets the image-size and CPU notes
+- [ ] `docs/features.md` *Duplicate detection scope* gains a *Semantic matching* subsection. `docs/roadmap.md:37` is ticked. `.env.example` lists the seven settings. `docs/deployment.md` gets the image-size and CPU notes
 
 ### Out of Scope
 
@@ -182,7 +183,7 @@ A follow-up asked *after* an answer has a longer prefix (the answer is in it), s
 ### 6.3 Candidate lookup
 
 ```sql
-SELECT e.audit_id, e.embedding, a.timestamp
+SELECT e.audit_id, e.embedding, e.veto_hash, a.timestamp
 FROM dedup_embeddings e JOIN audit_logs a ON a.id = e.audit_id
 WHERE e.user_id = ? AND e.context_hash = ? AND e.model_version = ? AND e.timestamp >= ?
   AND a.user_id = e.user_id
@@ -197,7 +198,7 @@ Cosine is computed in Python. Vectors are L2-normalised at write time, so cosine
 
 ### 6.4 The lexical veto
 
-The veto is a pure function, `distinguishing_tokens(text) -> frozenset[str]`. Two anchors can match only if these sets are **equal**:
+The veto is a pure function, `distinguishing_tokens(text) -> frozenset[str]`. Two anchors can match only if these sets are **equal**. The embeddings table stores no text, so each row stores `veto_hash`, the SHA-256 of its anchor's sorted set (`veto_fingerprint(text)`), and the veto compares fingerprints *(orchestrator amendment, stories: the lookup returned no text to veto against)*:
 
 | Class | Extracted as | Catches |
 |---|---|---|
@@ -485,11 +486,11 @@ With `shadow`, paraphrases are recorded and answered. With `enforce`, they are h
 - **OD3 — Multilingual model** (e.g. `paraphrase-multilingual-MiniLM-L12-v2`) for non-English deployments. *Proposed default: English MiniLM.* Non-English pairs are in the corpus as hard negatives, so the English model is measured not to produce false positives on them, even if it misses their paraphrases.
 - **OD4 — Proper-name veto** (`Alice`/`Bob`). *Proposed default: capitalised non-sentence-initial tokens join the identifier class* if the corpus shows entity-swap false positives at the shipped threshold. Otherwise defer to NER-based work.
 - **OD5 — int8-quantised model.** *Proposed default: fp32*, switching only if latency misses the target and the corpus still passes.
-- **OD6 — Visibility.** *Proposed default:* `/audit` unchanged, `blocked_duplicates` includes semantic holds, and the console's Register shows "Held (similar)" for `semantic_outcome='blocked'` rows (a console copy change, needing one `GET /audit` field, `semantic_outcome`, admin-only).
+- **OD6 — Visibility.** *Resolved for the MVP (orchestrator, stories): Sections 4 Out of Scope and 10 win: `/audit` and the console are unchanged; the "Held (similar)" label is deferred.* *Proposed default:* `/audit` unchanged, `blocked_duplicates` includes semantic holds, and the console's Register shows "Held (similar)" for `semantic_outcome='blocked'` rows (a console copy change, needing one `GET /audit` field, `semantic_outcome`, admin-only).
 - **OD7 — Periodic sweep** in addition to boot and insert. *Proposed default: no.* Revisit if deployments go weeks without a boot.
 - **OD8 — Threshold default.** *Proposed default: 0.92 provisional*, replaced by the STORY-001 corpus result, never lowered below the value that meets F6.
 
-### Evidence (verified against `main` @ `2253871`)
+### Evidence (verified against `main` @ `2253871`; line numbers are stale since PRD-018..023 merged, find the code by name)
 
 - `app/services/duplicate_checker.py:29-39` `check_duplicate(user_id, key)`, 24 h cutoff; `:78-121` `dedup_key`, with the tool-free path at `:106-109` and the anchor = last `user` turn at `:110-121`.
 - `app/services/conversation_key.py:40-45`: reuses `_sha256_json`, raw text only (docstring `:9-10`).

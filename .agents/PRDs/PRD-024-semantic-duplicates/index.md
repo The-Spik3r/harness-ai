@@ -1,20 +1,50 @@
-# PRD-024: Semantic Duplicate Detection — Story Board
+# PRD-024-semantic-duplicates: Semantic Duplicate Detection — Near-Identical Rephrasings Held Within Today's Scope, Shadowed Before Enforced — Story Board
 
 **PRD**: [PRD.md](./PRD.md)
 **Epic Branch**: `epic/PRD-024-semantic-duplicates` (base: `main`)
-**Status**: draft
+**Status**: active
+
+## Progress
+
+0/15 stories done — 0%
 
 ## Stories
 
-_No stories yet. Run `/create-stories .agents/PRDs/PRD-024-semantic-duplicates/PRD.md` to generate._
-
 All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per-story branches.
 
-| ID | Title | Status | Plan | Commit |
-|----|-------|--------|------|--------|
+| ID | Title | Type | Status | Complexity | Plan | Commit |
+|----|-------|------|--------|------------|------|--------|
+| STORY-001 | Spike — pin onnxruntime/tokenizers, pin the ONNX MiniLM model, measure, and set the provisional threshold | spike | ⬜ todo | large | — | — |
+| STORY-002 | dedup_parts and dedup_context_hash without moving a key byte | technical | ⬜ todo | small | — | — |
+| STORY-003 | Semantic duplicate settings and their validators | technical | ⬜ todo | small | — | — |
+| STORY-004 | dedup_embeddings table, semantic audit columns, shared prior-query predicates and find_semantic_candidates | technical | ⬜ todo | large | — | — |
+| STORY-005 | insert_dedup_embedding with per-user pruning, boot sweep and full purge when off | technical | ⬜ todo | medium | — | — |
+| STORY-006 | semantic_duplicates: eligibility, lexical veto and best match (pure) | feature | ⬜ todo | medium | — | — |
+| STORY-007 | In-process embedder, model provisioning (Dockerfile, fetch script, CI) and the boot self-test | feature | ⬜ todo | large | — | — |
+| STORY-008 | Pipeline step 4b in shadow mode, semantic fields on every later row, embedding stored after block and success rows | feature | ⬜ todo | large | — | — |
+| STORY-009 | Enforce arm: semantic hold row, QueryBlockedSemanticDuplicateResponse, /query and /v1 doors | feature | ⬜ todo | medium | — | — |
+| STORY-010 | Chat UI: semantic hold bubble and copy, restored on reload | feature | ⬜ todo | small | — | — |
+| STORY-011 | Scope suite for the semantic tier and the off-is-today regression | technical | ⬜ todo | medium | — | — |
+| STORY-012 | Full evaluation corpus (≥ 200 pairs) and the opt-in semantic_eval precision gate | technical | ⬜ todo | medium | — | — |
+| STORY-013 | scripts/semantic_shadow_report.py: would-be holds with both previews, for labelling | feature | ⬜ todo | small | — | — |
+| STORY-014 | scripts/measure_semantic_latency.py and the measured latency and image-size figures | technical | ⬜ todo | small | — | — |
+| STORY-015 | Docs: Semantic matching subsection, deployment notes, .env.example, roadmap and README | technical | ⬜ todo | small | — | — |
 
-## Legend
-- `todo` — not started
-- `in-progress` — plan exists, work underway
-- `done` — committed on epic branch
-- `blocked` — waiting on dependency
+## Status Icons
+- ⬜ todo
+- 🟡 in-progress
+- ✅ done
+- 🔴 blocked
+
+## Dependencies
+
+- STORY-005 blocked by STORY-004
+- STORY-007 blocked by STORY-001, STORY-003
+- STORY-008 blocked by STORY-002, STORY-003, STORY-004, STORY-005, STORY-006, STORY-007
+- STORY-009 blocked by STORY-008
+- STORY-010 blocked by STORY-009
+- STORY-011 blocked by STORY-008, STORY-009
+- STORY-012 blocked by STORY-001, STORY-006, STORY-007
+- STORY-013 blocked by STORY-004, STORY-008
+- STORY-014 blocked by STORY-001, STORY-007, STORY-008
+- STORY-015 blocked by STORY-010, STORY-011, STORY-012, STORY-013, STORY-014
