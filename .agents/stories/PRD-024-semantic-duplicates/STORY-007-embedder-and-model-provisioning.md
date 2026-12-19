@@ -42,6 +42,8 @@ As a platform operator, I want the pinned model baked into the image, fetched an
 - `.gitignore` the local model dir (if STORY-001 did not).
 - Tests: `tests/test_embedder.py` (real model, skip/require as above) and an off-mode `sys.modules` test.
 
+- Orchestrator decision (STORY-001 spike): hash-check **both** pinned files (`model.onnx` and `tokenizer.json`) in the fetch script, the Dockerfile and the boot self-test; `MODEL_VERSION` keeps only the model hash. The model needs `token_type_ids` as an input (zeros). Transitive dependencies of `onnxruntime`/`tokenizers` (huggingface-hub, protobuf, flatbuffers, …) stay unpinned, as the repo does for every other package's transitive deps; the embedder never imports `huggingface_hub` and never downloads at runtime.
+
 ## Dependencies
 
 - **Blocked by**: STORY-001, STORY-003

@@ -40,6 +40,8 @@ As a security admin, I want a labelled corpus and a test that runs the real mode
 - Marker registration: follow how `e2e` is registered and deselected (grep `conftest.py` / `pytest.ini` / `pyproject.toml`). CI must not run `semantic_eval` by default.
 - Run `-m semantic_eval` locally once for the report (it needs the model; `scripts/fetch_semantic_model.py`, STORY-007).
 
+- Orchestrator note (STORY-001 spike): the seed has only 5 long-prefix and 5 entity-swap pairs and 3 `code` pairs; weight the additions toward those classes and the `code` profile (measure 0.97 for `code`). An AWS/Azure-style product swap scored above 0.92 on the seed: watch the entity class for OD4.
+
 ## Dependencies
 
 - **Blocked by**: STORY-001, STORY-006, STORY-007

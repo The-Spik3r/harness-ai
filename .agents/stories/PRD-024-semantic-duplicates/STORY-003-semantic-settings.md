@@ -28,7 +28,7 @@ As a platform operator, I want one mode switch, a profile list, thresholds and l
 
 ## Acceptance Criteria
 
-- [ ] Given no new env vars, when settings load, then `DUPLICATE_SEMANTIC_MODE="off"`, `DUPLICATE_SEMANTIC_PROFILES="chat"`, `DUPLICATE_SEMANTIC_THRESHOLD=0.92`, `DUPLICATE_SEMANTIC_THRESHOLD_CODE=None`, `DUPLICATE_SEMANTIC_MAX_CANDIDATES=200`, `DUPLICATE_SEMANTIC_MIN_WORDS=4`, and `DUPLICATE_SEMANTIC_MODEL_DIR` has its default
+- [ ] Given no new env vars, when settings load, then `DUPLICATE_SEMANTIC_MODE="off"`, `DUPLICATE_SEMANTIC_PROFILES="chat"`, `DUPLICATE_SEMANTIC_THRESHOLD=0.95`, `DUPLICATE_SEMANTIC_THRESHOLD_CODE=None`, `DUPLICATE_SEMANTIC_MAX_CANDIDATES=200`, `DUPLICATE_SEMANTIC_MIN_WORDS=4`, and `DUPLICATE_SEMANTIC_MODEL_DIR` has its default
 - [ ] Given a mode outside `off|shadow|enforce`, a threshold outside (0, 1], max candidates or min words < 1, a profile entry that is not a pattern profile, or an empty profile list with mode ≠ `off`, when settings load, then a `ValueError` names the variable, the rule and an example (the `OPENROUTER_BASE_URL` validator style)
 - [ ] Given `DUPLICATE_SEMANTIC_THRESHOLD_CODE` unset, when a helper `semantic_threshold(profile)` is asked for `code`, then it returns the base threshold; when set, it returns the override; `chat` always gets the base
 - [ ] Given mode `off`, when the app boots, then nothing else changes (the existing settings tests and suite pass unmodified)
@@ -39,6 +39,8 @@ As a platform operator, I want one mode switch, a profile list, thresholds and l
 - **Orchestrator decision (stories):** the PRD names no model location. Add `DUPLICATE_SEMANTIC_MODEL_DIR: str` (default `models/minilm-l6-v2`, relative to the repo/app working dir; the Docker image sets it to the baked path in STORY-007). It is only read when mode ≠ `off`; this story does not check the directory exists (STORY-007's boot self-test does).
 - Parsed profile list: expose a property/helper returning a `frozenset[str]` so the pipeline does not re-split the string per request.
 - If a settings census/inventory test exists (grep `tests/` for one listing every setting), register the seven new names there with a comment citing PRD-024.
+
+- Orchestrator decision (STORY-001 spike): the shipped default threshold is **0.95**, not the provisional 0.92 (0.92 held 3 hard negatives on the seed corpus; the worst veto-surviving hard negative scored 0.9402). See SPIKE.md §5. `THRESHOLD_CODE` stays unset by default (inherits); 0.97 remains the recommendation in docs if `code` is listed.
 
 ## Dependencies
 
