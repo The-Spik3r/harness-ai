@@ -1986,3 +1986,130 @@ def test_env_example_documents_the_nine_mcp_vars_in_order_each_with_a_comment():
         assert re.search(rf"(?m)^#.+\n{var}=", text), f"{var} missing from .env.example or its comment line"
     positions = [text.index(f"{var}=") for var in _MCP_VARS_IN_ORDER]
     assert positions == sorted(positions)
+
+
+# --- PRD-024 STORY-003: semantic duplicate settings (Section 4, D6-D10) ---
+
+_SEMANTIC_VARS = (
+    "DUPLICATE_SEMANTIC_MODE",
+    "DUPLICATE_SEMANTIC_PROFILES",
+    "DUPLICATE_SEMANTIC_THRESHOLD",
+    "DUPLICATE_SEMANTIC_THRESHOLD_CODE",
+    "DUPLICATE_SEMANTIC_MAX_CANDIDATES",
+    "DUPLICATE_SEMANTIC_MIN_WORDS",
+    "DUPLICATE_SEMANTIC_MODEL_DIR",
+)
+
+
+def test_duplicate_semantic_defaults(monkeypatch):
+    """AC1 and D10: the defaults leave the tier off, and off still parses the profile list."""
+    for var in _SEMANTIC_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    result = _settings(DATABASE_URL=_LOCAL_URL)
+
+    assert result.DUPLICATE_SEMANTIC_MODE == "off"
+    assert result.DUPLICATE_SEMANTIC_PROFILES == "chat"
+    assert result.DUPLICATE_SEMANTIC_THRESHOLD == 0.95
+    assert result.DUPLICATE_SEMANTIC_THRESHOLD_CODE is None
+    assert result.DUPLICATE_SEMANTIC_MAX_CANDIDATES == 200
+    assert result.DUPLICATE_SEMANTIC_MIN_WORDS == 4
+    assert result.DUPLICATE_SEMANTIC_MODEL_DIR == "models/minilm-l6-v2"
+    assert result.semantic_profiles == frozenset({"chat"})
+
+
+@pytest.mark.parametrize("value", ["shadow", "enforce", "off"])
+def test_duplicate_semantic_mode_accepts_the_vocabulary(value):
+    assert _settings(DATABASE_URL=_LOCAL_URL, DUPLICATE_SEMANTIC_MODE=value).DUPLICATE_SEMANTIC_MODE == value
+
+
+@pytest.mark.parametrize("value", ["on", "Shadow", "", "true"])
+def test_duplicate_semantic_mode_is_a_startup_error(value):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=_LOCAL_URL, DUPLICATE_SEMANTIC_MODE=value)
+
+    message = str(exc_info.value)
+    assert "DUPLICATE_SEMANTIC_MODE" in message
+    assert "off|shadow|enforce" in message
+    assert "Example" in message
+
+
+@pytest.mark.parametrize("name", ["DUPLICATE_SEMANTIC_THRESHOLD", "DUPLICATE_SEMANTIC_THRESHOLD_CODE"])
+@pytest.mark.parametrize("value", [0, -0.1, 1.01, float("nan")])
+def test_duplicate_semantic_threshold_is_a_startup_error(name, value):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=_LOCAL_URL, **{name: value})
+
+    message = str(exc_info.value)
+    assert name in message
+    assert f"got {value}" in message
+    assert "Example" in message
+
+
+@pytest.mark.parametrize("name", ["DUPLICATE_SEMANTIC_THRESHOLD", "DUPLICATE_SEMANTIC_THRESHOLD_CODE"])
+@pytest.mark.parametrize("value", [0.01, 0.95, 1.0])
+def test_duplicate_semantic_threshold_accepts_the_range(name, value):
+    assert getattr(_settings(DATABASE_URL=_LOCAL_URL, **{name: value}), name) == value
+
+
+@pytest.mark.parametrize("name", ["DUPLICATE_SEMANTIC_MAX_CANDIDATES", "DUPLICATE_SEMANTIC_MIN_WORDS"])
+def test_duplicate_semantic_limits_are_a_startup_error_below_one(name):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=_LOCAL_URL, **{name: 0})
+
+    message = str(exc_info.value)
+    assert name in message
+    assert "at least 1" in message
+    assert "got 0" in message
+    assert f"e.g. {name}=" in message
+
+
+@pytest.mark.parametrize("name", ["DUPLICATE_SEMANTIC_MAX_CANDIDATES", "DUPLICATE_SEMANTIC_MIN_WORDS"])
+def test_duplicate_semantic_limits_accept_one(name):
+    assert getattr(_settings(DATABASE_URL=_LOCAL_URL, **{name: 1}), name) == 1
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize("profiles", ["", "  ", " , ,"])
+def test_duplicate_semantic_profiles_empty_is_a_startup_error_when_on(mode, profiles):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(
+            DATABASE_URL=_LOCAL_URL,
+            DUPLICATE_SEMANTIC_MODE=mode,
+            DUPLICATE_SEMANTIC_PROFILES=profiles,
+        )
+
+    message = str(exc_info.value)
+    assert "DUPLICATE_SEMANTIC_PROFILES" in message
+    assert "at least one profile" in message
+    assert "Example" in message
+
+
+def test_duplicate_semantic_profiles_empty_is_accepted_when_off():
+    """D10: off reads nothing new, so an empty list is not an error."""
+    result = _settings(DATABASE_URL=_LOCAL_URL, DUPLICATE_SEMANTIC_PROFILES="")
+
+    assert result.semantic_profiles == frozenset()
+
+
+def test_semantic_profiles_strips_drops_empties_and_dedups():
+    result = _settings(DATABASE_URL=_LOCAL_URL, DUPLICATE_SEMANTIC_PROFILES=" chat , ,code,chat")
+
+    assert result.semantic_profiles == frozenset({"chat", "code"})
+    assert isinstance(result.semantic_profiles, frozenset)
+
+
+def test_semantic_threshold_code_override():
+    unset = _settings(DATABASE_URL=_LOCAL_URL, DUPLICATE_SEMANTIC_THRESHOLD=0.9)
+    assert unset.semantic_threshold("code") == 0.9
+    assert unset.semantic_threshold("chat") == 0.9
+
+    override = _settings(
+        DATABASE_URL=_LOCAL_URL,
+        DUPLICATE_SEMANTIC_THRESHOLD=0.9,
+        DUPLICATE_SEMANTIC_THRESHOLD_CODE=0.99,
+    )
+    assert override.semantic_threshold("code") == 0.99
+    # The override is for the literal profile "code" only.
+    assert override.semantic_threshold("chat") == 0.9
+    assert override.semantic_threshold("anything-else") == 0.9
