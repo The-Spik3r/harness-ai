@@ -3,7 +3,7 @@ story: STORY-002
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-002-dedup-parts-and-context-hash.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 75e2e96
 status: COMPLETE
 completed: 2026-12-19
 ---

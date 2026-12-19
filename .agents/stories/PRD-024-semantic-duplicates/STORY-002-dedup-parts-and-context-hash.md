@@ -12,7 +12,7 @@ labels: [backend, dedup]
 epic_branch: epic/PRD-024-semantic-duplicates
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-002-dedup-parts-and-context-hash.plan.md
 report: .agents/reports/PRD-024-semantic-duplicates/STORY-002-dedup-parts-and-context-hash.report.md
-commit: null
+commit: 75e2e96
 depends_on: []
 blocks: [STORY-008]
 skills: []
