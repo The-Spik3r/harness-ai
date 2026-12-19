@@ -12,6 +12,7 @@ What has shipped, what is next, and design notes for the planned work. The READM
 - [x] Prompt-injection blocking (pattern list)
 - [x] Full audit logging (Turso / libSQL)
 - [x] Chat UI
+- [x] Admin console — audit register, filters, summary, and later the Usage, Actions, Storage and Providers views
 - [x] PII redaction on input/output
 - [x] Role-based access control (RBAC)
 - [x] Chat sessions — persisted, per-conversation transcripts
@@ -22,6 +23,7 @@ What has shipped, what is next, and design notes for the planned work. The READM
 - [x] [Tool calling on /v1](features.md#tool-calling) — OpenCode and Cline in agent mode; every tool call decided by the action policy before the client sees it; off by default (`V1_TOOLS_ENABLED`)
 - [x] [Action policy rules](#action-policy-rules) — deny destructive SQL, shell, and filesystem operations. Built in [PRD-016](features.md#action-policy-rules) and decided on every `/v1` tool call since PRD-017
 - [x] [Audit fields and usage limits](features.md#usage-limits) — per-user token budget and rate limit, shared across instances; ingress, token split and conversation key on every audit row; `ADMIN_TOKEN` scoped by ingress
+- [x] [Provider registry](features.md#providers) — PRD-020: OpenRouter is no longer the core; with `PROVIDERS_FILE`, each model routes to the provider that lists it (local servers such as Ollama, vLLM or LM Studio, or any OpenAI-compatible cloud), with per-provider trust, BYOK, usage estimates and `max_context_tokens`. With no file, the legacy single OpenRouter provider is unchanged. Only LM Studio was run end to end
 - [x] [Real-time streaming](features.md#real-time-delivery) — PRD-021: opt-in per role (`stream:realtime`, `reasoning:view`) and off by default (`STREAMING_ENABLED`); text released while the model writes it, each segment redacted first, tool calls held until the action policy has decided them; the chat UI shows a progress line, a live answer and a reasoning block. Verified end to end with OpenCode 2.3.2 and Cline 3.0.74, both against the stub upstream, not a live model
 - [x] [Database resilience](deployment.md#what-a-database-outage-does) — retry and circuit breaker on the database path, an audit journal with a drainer, `503` with `Retry-After` on every ingress, `GET /storage/status` and an admin Storage page
 - [x] [Provider fallback and a native Anthropic adapter](features.md#provider-fallback-and-anthropic) — PRD-022: ordered fallback chains per model, a per-provider circuit breaker, `type: anthropic` providers, one audit row per attempt and `GET /providers/status`; off unless `PROVIDER_CHAINS_FILE` is set
@@ -38,9 +40,10 @@ Database resilience has shipped ([PRD-018](../.agents/PRDs/PRD-018-db-resilience
 
 ### Planned
 
-- [ ] Semantic (not just exact-match) duplicate detection
+- [ ] Semantic (not just exact-match) duplicate detection — [PRD-024](../.agents/PRDs/PRD-024-semantic-duplicates/PRD.md), draft with no stories yet: an optional in-process embedding tier, `shadow` before `enforce`, off by default
+- [ ] The open items under [Real-time streaming](#openai-compatible-endpoint) and [MCP servers and agent skills](#mcp-servers-and-agent-skills) below
 
-Everything below this line is **intended direction, not current behavior**, except where a section says it has shipped. Ingresses today: `POST /query`, the chat UI and `POST /v1/chat/completions`.
+Everything below this line is **intended direction, not current behavior**, except where a section says it has shipped. Ingresses today: `POST /query`, the chat UI, `POST /v1/chat/completions` and, when `MCP_ENABLED`, `POST /mcp`.
 
 ### OpenAI-compatible endpoint
 
