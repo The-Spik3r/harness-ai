@@ -7,12 +7,12 @@ type: spike
 priority: high
 complexity: large
 phase: "1 - Spike and pin"
-status: in-progress
+status: done
 labels: [spike, embeddings, dependencies]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: .agents/plans/PRD-024-semantic-duplicates/STORY-001-spike-onnx-model-and-threshold.plan.md
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-001-spike-onnx-model-and-threshold.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-001-spike-onnx-model-and-threshold.report.md
+commit: fcccdb4
 depends_on: []
 blocks: [STORY-007, STORY-012, STORY-014]
 skills: []

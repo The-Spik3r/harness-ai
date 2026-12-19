@@ -3,7 +3,7 @@ story: STORY-001
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-001-spike-onnx-model-and-threshold.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: fcccdb4
 status: COMPLETE
 completed: 2026-12-19
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-19
 
 **Plan**: `.agents/plans/PRD-024-semantic-duplicates/completed/STORY-001-spike-onnx-model-and-threshold.plan.md`
 **Epic Branch**: `epic/PRD-024-semantic-duplicates`
-**Commit**: `pending`
+**Commit**: `fcccdb4`
 
 ## Summary
 
