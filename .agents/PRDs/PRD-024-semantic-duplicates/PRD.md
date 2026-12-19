@@ -192,7 +192,7 @@ ORDER BY e.timestamp DESC
 LIMIT ?                                  -- DUPLICATE_SEMANTIC_MAX_CANDIDATES
 ```
 
-`<PRIOR_QUERY_PREDICATES>` is the block at [database.py:889-893](../../../app/db/database.py) (`success = 1`, `was_duplicate_blocked = 0`, `denied_permission IS NULL`, not a pattern flag, `limit_exceeded IS NULL`), moved into one module-level constant that both lookups interpolate. A test asserts that both queries contain it verbatim. The JOIN is what makes "failed attempts never count" automatic, including the late flip by `mark_audit_log_failed` ([database.py:902-917](../../../app/db/database.py)), which writes nothing to `dedup_embeddings`.
+`<PRIOR_QUERY_PREDICATES>` is the block at [database.py:889-893](../../../app/db/database.py) (`success = 1`, `was_duplicate_blocked = 0`, `denied_permission IS NULL`, not a pattern flag, `limit_exceeded IS NULL`), declared once as a module-level constant that the semantic lookup interpolates. The exact tier's SQL stays a byte-identical literal (two PRD-018/PRD-009 source-scanning tests pin it), and a test asserts the constant is contained verbatim in both queries, so editing either side alone fails *(orchestrator amendment, STORY-004)*. The JOIN is what makes "failed attempts never count" automatic, including the late flip by `mark_audit_log_failed` ([database.py:902-917](../../../app/db/database.py)), which writes nothing to `dedup_embeddings`.
 
 Cosine is computed in Python. Vectors are L2-normalised at write time, so cosine is a dot product. Each query is one round trip and transfers at most N × 1,536 bytes (384 float32), about 300 KB at N = 200. The typical case is a handful of rows.
 

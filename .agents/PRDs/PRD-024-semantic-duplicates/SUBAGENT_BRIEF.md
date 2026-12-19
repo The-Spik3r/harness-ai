@@ -58,6 +58,7 @@ It must print `errors: none`.
 - **Targeted runs on this machine**: foreground, small sequential batches; prefer `-k` over whole DB-heavy guard files (`tests/test_db.py` alone takes ~12 min). A run killed for memory (exit 137, no output) is environmental: report it, do not loop.
 - **Python versions differ**: CI runs Python 3.11, the local venv 3.12. On 3.11 `asyncio.wait_for` wraps the coroutine in a child task, so a test counting `asyncio.all_tasks()` must diff against a snapshot taken at its start. Do not rely on 3.12-only stdlib behaviour.
 - **Never dodge a guard test**: if a source-scanning guard (e.g. "never reads the clock") blocks your design, change the design (inject the value from the caller), not the spelling.
+- **A guard that fails with "no rule for …"** (e.g. the AuditLog field sweep in `tests/test_db_resilience_overlay.py`) is meant to be extended for the new case, with a comment citing PRD-024. Never bend a type or a name to slip past it.
 - Lesson (PRD-023, db tests seen only in CI): read a row back only after the insert that creates it (`_by_id()[_insert()]` evaluates `_by_id()` first); seed rows must not inherit defaults they do not mean; a fixture borrowed from another test module needs its own fixture dependencies imported too.
 
 ## What to return (your final message, at most ~30 lines)
