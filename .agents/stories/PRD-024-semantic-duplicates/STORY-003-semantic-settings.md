@@ -7,12 +7,12 @@ type: technical
 priority: high
 complexity: small
 phase: "1 - Spike and pin"
-status: in-progress
+status: done
 labels: [backend, config]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: .agents/plans/PRD-024-semantic-duplicates/STORY-003-semantic-settings.plan.md
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-003-semantic-settings.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-003-semantic-settings.report.md
+commit: fbc36ab
 depends_on: []
 blocks: [STORY-007, STORY-008]
 skills: []

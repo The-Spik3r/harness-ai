@@ -3,7 +3,7 @@ story: STORY-003
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-003-semantic-settings.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: fbc36ab
 status: COMPLETE
 completed: 2026-12-19
 ---
