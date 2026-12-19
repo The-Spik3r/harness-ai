@@ -66,3 +66,12 @@ It must print `errors: none`.
 - IMPLEMENT subagent: the commit SHA(s), the files changed, the exact targeted test counts, each AC with pass/fail and the test that proves it, deviations, and anything left undone. If something failed or you stopped early, say so plainly. Do not report success you did not verify.
 
 - Lesson (STORY-016/017, db tests seen only in CI): read a row back only after the insert that creates it (`_by_id()[_insert()]` evaluates `_by_id()` first); seed rows must not inherit gateway defaults they do not mean; a fixture borrowed from another test module needs its own fixture dependencies imported too.
+
+## Checkpoint
+- Done and pushed: STORY-001 (fcccdb4), 002 (75e2e96), 003 (fbc36ab), 004 (12dc88a). Next: STORY-005 (insert/prune/purge), then 006 (veto, pure), 007 (embedder + provisioning).
+- CI: run 50531893903 on 814efd5 (through STORY-003) green, 12880 passed / 103 skipped. The STORY-004 push (06614f6) is running; read it first on resume (it was the first full run of test_db.py after the 3-column re-anchors).
+- Open carried-over errors: none known.
+- Orchestrator decisions so far: threshold default 0.95 (spike); veto_hash column; DUPLICATE_SEMANTIC_MODEL_DIR; no embedding for journal-only rows; OD6 → no /audit change; profile membership checked in pattern_config.load() (PatternConfigError, skipped when off); mode is str + validator; find_duplicate_timestamp stays a literal, `_PRIOR_QUERY_PREDICATES` + containment test; semantic_similarity Optional[float] + overlay sweep float rule; lookup tiebreak e.audit_id DESC.
+- Critical stories ahead: 007 (off ⇒ no import; hash-check both files; CI fetch with cache + HARNESS_REQUIRE_SEMANTIC_MODEL), 008 (step 4b: reconcile by-name `embed` spy with no-import-when-off; thread semantic fields to every later log_query incl. streaming/fallback/journal; insert only when AuditRef.audit_id), 009 (new type not a subclass; _VERDICTS row).
+- Planner escalations: none. Plans corrected at 3.2: STORY-004 (float annotation).
+- For Phase 6: user chose to carry README/roadmap edits onto the epic (3f2da92); orchestrator started Docker Desktop + harness-libsql-dev (was down); STORY-001 planner did research during planning (accepted for a spike); journal lines from this build are undecodable by an older build (rollback note).
