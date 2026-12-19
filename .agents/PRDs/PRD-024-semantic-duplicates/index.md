@@ -14,7 +14,7 @@ All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per
 
 | ID | Title | Type | Status | Complexity | Plan | Commit |
 |----|-------|------|--------|------------|------|--------|
-| STORY-001 | Spike — pin onnxruntime/tokenizers, pin the ONNX MiniLM model, measure, and set the provisional threshold | spike | ⬜ todo | large | — | — |
+| STORY-001 | Spike — pin onnxruntime/tokenizers, pin the ONNX MiniLM model, measure, and set the provisional threshold | spike | 🟡 in-progress | large | [plan](../../plans/PRD-024-semantic-duplicates/STORY-001-spike-onnx-model-and-threshold.plan.md) | — |
 | STORY-002 | dedup_parts and dedup_context_hash without moving a key byte | technical | ⬜ todo | small | — | — |
 | STORY-003 | Semantic duplicate settings and their validators | technical | ⬜ todo | small | — | — |
 | STORY-004 | dedup_embeddings table, semantic audit columns, shared prior-query predicates and find_semantic_candidates | technical | ⬜ todo | large | — | — |

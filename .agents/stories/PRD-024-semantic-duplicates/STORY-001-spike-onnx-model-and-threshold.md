@@ -7,10 +7,10 @@ type: spike
 priority: high
 complexity: large
 phase: "1 - Spike and pin"
-status: todo
+status: in-progress
 labels: [spike, embeddings, dependencies]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
+plan: .agents/plans/PRD-024-semantic-duplicates/STORY-001-spike-onnx-model-and-threshold.plan.md
 report: null
 commit: null
 depends_on: []

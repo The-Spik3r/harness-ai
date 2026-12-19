@@ -11,3 +11,6 @@ tests/e2e/.clients/
 
 # PRD-018 STORY-008: default AUDIT_BUFFER_DIR (./var/audit-buffer), local journal files
 var/
+
+# PRD-024 STORY-001: local ONNX model + tokenizer (fetched by scripts/fetch_semantic_model.py), never committed
+models/

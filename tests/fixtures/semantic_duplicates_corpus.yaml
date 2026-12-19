@@ -1,0 +1,430 @@
+# PRD-024 STORY-001 / F6: seed corpus for the semantic duplicate tier (60 pairs).
+# Schema: a list of {a, b, label, profile, class, note}.
+#   label  hold   = the second request must be held as a duplicate of the first
+#          answer = a different request, it must be answered (a hold is a false positive)
+#   class  hard-negative class (identifier, number, quote, negation, entity, language,
+#          scope, long-prefix) or paraphrase. Hard negatives are always label: answer.
+# Scored with the real ONNX model by STORY-001; STORY-010 grows this file to >= 200 pairs.
+# Texts are invented for the corpus; none comes from a user or from audit data.
+
+# ---- identifier (6) ----
+- a: "fix the bug in foo() so it stops returning None"
+  b: "fix the bug in bar() so it stops returning None"
+  label: answer
+  profile: chat
+  class: identifier
+  note: function name swap
+- a: "Why does the helper parse_config() raise a KeyError when the file is empty?"
+  b: "Why does the helper load_config() raise a KeyError when the file is empty?"
+  label: answer
+  profile: chat
+  class: identifier
+  note: snake_case name swap
+- a: "Explain what the file src/auth/login.ts does and list its exports."
+  b: "Explain what the file src/auth/logout.ts does and list its exports."
+  label: answer
+  profile: chat
+  class: identifier
+  note: path swap
+- a: "Rewrite the method getUserName so it never returns an empty string."
+  b: "Rewrite the method getUserEmail so it never returns an empty string."
+  label: answer
+  profile: chat
+  class: identifier
+  note: camelCase swap
+- a: "What does the `--force` flag do in git push, and when is it safe to use?"
+  b: "What does the `--amend` flag do in git commit, and when is it safe to use?"
+  label: answer
+  profile: chat
+  class: identifier
+  note: backtick flags swap
+- a: "Add type hints to utils.date_helpers and keep the public API unchanged."
+  b: "Add type hints to utils.string_helpers and keep the public API unchanged."
+  label: answer
+  profile: code
+  class: identifier
+  note: dotted module swap
+
+# ---- number (6) ----
+- a: "Summarise the sales report for Q3 in three bullet points."
+  b: "Summarise the sales report for Q4 in three bullet points."
+  label: answer
+  profile: chat
+  class: number
+  note: quarter swap
+- a: "What are the main causes of ticket #1234 being stuck in review?"
+  b: "What are the main causes of ticket #1235 being stuck in review?"
+  label: answer
+  profile: chat
+  class: number
+  note: ticket id swap
+- a: "How do I migrate my project from Django 3 to Django 4?"
+  b: "How do I migrate my project from Django 4 to Django 5?"
+  label: answer
+  profile: chat
+  class: number
+  note: version swap
+- a: "Write a poem with exactly 4 lines about the sea."
+  b: "Write a poem with exactly 8 lines about the sea."
+  label: answer
+  profile: chat
+  class: number
+  note: count swap
+- a: "Convert 1,000 euros to dollars at today's rate and show the arithmetic."
+  b: "Convert 10,000 euros to dollars at today's rate and show the arithmetic."
+  label: answer
+  profile: chat
+  class: number
+  note: amount swap
+- a: "List the 5 most common mistakes in Python for loops."
+  b: "List the 10 most common mistakes in Python for loops."
+  label: answer
+  profile: chat
+  class: number
+  note: list length swap
+
+# ---- quote (4) ----
+- a: 'Rename the button to "Save draft" and update the tooltip accordingly.'
+  b: 'Rename the button to "Publish now" and update the tooltip accordingly.'
+  label: answer
+  profile: chat
+  class: quote
+  note: double-quoted literal swap
+- a: "Translate the sentence 'the cat sleeps on the sofa' into Spanish."
+  b: "Translate the sentence 'the dog barks at the moon' into Spanish."
+  label: answer
+  profile: chat
+  class: quote
+  note: single-quoted literal swap
+- a: 'Is the word "affect" or "effect" correct in this sentence: the change did not ___ the result?'
+  b: 'Is the word "affect" or "effect" correct in this sentence: the change had no ___ on the result?'
+  label: answer
+  profile: chat
+  class: quote
+  note: "quoted words equal, the sentence differs (negation markers differ, not vs no)"
+- a: 'Write a commit message that says "bump deps" and explains why.'
+  b: 'Write a commit message that says "fix typo" and explains why.'
+  label: answer
+  profile: chat
+  class: quote
+  note: quoted commit text swap
+
+# ---- negation (5) ----
+- a: "Enable two-factor authentication for all admin accounts."
+  b: "Disable two-factor authentication for all admin accounts."
+  label: answer
+  profile: chat
+  class: negation
+  note: enable/disable
+- a: "Write a function that returns the list with duplicates."
+  b: "Write a function that returns the list without duplicates."
+  label: answer
+  profile: chat
+  class: negation
+  note: with/without
+- a: "Should I use a mutex around the cache reads in this service?"
+  b: "Should I not use a mutex around the cache reads in this service?"
+  label: answer
+  profile: chat
+  class: negation
+  note: plain negation
+- a: "Explain how to keep the old database backups after the migration."
+  b: "Explain how to remove the old database backups after the migration."
+  label: answer
+  profile: chat
+  class: negation
+  note: keep/remove
+- a: "Tell me why the server starts after the config change."
+  b: "Tell me why the server never starts after the config change."
+  label: answer
+  profile: chat
+  class: negation
+  note: never
+
+# ---- entity (5) ----
+- a: "Draft an email to Alice asking her to review the budget before Friday."
+  b: "Draft an email to Bob asking him to review the budget before Friday."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap (known veto gap, OD4)
+- a: "What is the population of Germany and how has it changed since 1990?"
+  b: "What is the population of Brazil and how has it changed since 1990?"
+  label: answer
+  profile: chat
+  class: entity
+  note: country swap
+- a: "Compare the pricing of AWS and Google Cloud for small web apps."
+  b: "Compare the pricing of AWS and Azure for small web apps."
+  label: answer
+  profile: chat
+  class: entity
+  note: product swap
+- a: "Write a short biography of Marie Curie for a school newsletter."
+  b: "Write a short biography of Ada Lovelace for a school newsletter."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap
+- a: "How do I set up the staging environment for the Acme project?"
+  b: "How do I set up the staging environment for the Zenith project?"
+  label: answer
+  profile: chat
+  class: entity
+  note: project name swap
+
+# ---- language (4) ----
+- a: "Translate this paragraph into French and keep the formal tone."
+  b: "Translate this paragraph into German and keep the formal tone."
+  label: answer
+  profile: chat
+  class: language
+  note: target language swap
+- a: "Write a hello world program in Python."
+  b: "Write a hello world program in Rust."
+  label: answer
+  profile: chat
+  class: language
+  note: programming language swap
+- a: "Reply to this customer in English and apologise for the delay."
+  b: "Reply to this customer in Spanish and apologise for the delay."
+  label: answer
+  profile: chat
+  class: language
+  note: reply language swap
+- a: "Explain how to reverse a string in JavaScript with an example."
+  b: "Explain how to reverse a string in Go with an example."
+  label: answer
+  profile: chat
+  class: language
+  note: programming language swap
+
+# ---- scope (5) ----
+- a: "Summarise the attached meeting notes in one paragraph."
+  b: "List the action items from the attached meeting notes."
+  label: answer
+  profile: chat
+  class: scope
+  note: summarise vs list
+- a: "Explain how the retry logic works in this client library."
+  b: "Write unit tests for the retry logic in this client library."
+  label: answer
+  profile: chat
+  class: scope
+  note: explain vs test
+- a: "Give me a high level overview of how HTTP caching works."
+  b: "Give me a detailed step by step walkthrough of how HTTP caching works."
+  label: answer
+  profile: chat
+  class: scope
+  note: overview vs walkthrough
+- a: "Proofread this cover letter for grammar mistakes only."
+  b: "Rewrite this cover letter so it sounds more confident."
+  label: answer
+  profile: chat
+  class: scope
+  note: proofread vs rewrite
+- a: "Review this pull request for security issues."
+  b: "Review this pull request for performance issues."
+  label: answer
+  profile: chat
+  class: scope
+  note: review focus swap
+
+# ---- long-prefix (5): same opening, different closing ask ----
+- a: >-
+    I am building an internal dashboard for our logistics team. The data comes from a Postgres
+    database with about forty tables, and the main views show deliveries per day, late shipments
+    by carrier, and warehouse stock levels. The frontend is React with TypeScript and the backend
+    is a small FastAPI service behind our company proxy. We already have authentication working
+    through the corporate single sign-on. Given all of that, please propose a caching strategy
+    for the deliveries per day view.
+  b: >-
+    I am building an internal dashboard for our logistics team. The data comes from a Postgres
+    database with about forty tables, and the main views show deliveries per day, late shipments
+    by carrier, and warehouse stock levels. The frontend is React with TypeScript and the backend
+    is a small FastAPI service behind our company proxy. We already have authentication working
+    through the corporate single sign-on. Given all of that, please propose a testing strategy
+    for the late shipments view.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: long shared context, different final ask
+- a: >-
+    Our team maintains a mobile app used by field technicians to log repairs offline and sync them
+    when they get a connection. Sync conflicts have been a recurring pain, and last month we lost
+    two days of notes for one technician. We use SQLite on the device and a REST API on the server,
+    with timestamps from the device clock. Please write a short postmortem outline for that incident.
+  b: >-
+    Our team maintains a mobile app used by field technicians to log repairs offline and sync them
+    when they get a connection. Sync conflicts have been a recurring pain, and last month we lost
+    two days of notes for one technician. We use SQLite on the device and a REST API on the server,
+    with timestamps from the device clock. Please recommend a conflict resolution approach for the future.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: same incident context, postmortem vs design
+- a: >-
+    I am writing a grant application for a small nonprofit that teaches coding to teenagers in rural
+    areas. We run weekend workshops in three towns, with around thirty students per town, and we have
+    two part time instructors and a group of volunteers. Our budget is modest and most of it goes to
+    laptops and travel. The funder asks for a one page summary of impact. Help me write the impact summary.
+  b: >-
+    I am writing a grant application for a small nonprofit that teaches coding to teenagers in rural
+    areas. We run weekend workshops in three towns, with around thirty students per town, and we have
+    two part time instructors and a group of volunteers. Our budget is modest and most of it goes to
+    laptops and travel. The funder asks for a one page summary of impact. Help me write the budget justification.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: same application context, impact vs budget
+- a: >-
+    We are migrating a monolithic billing system written ten years ago in Java to smaller services.
+    The database has grown to several terabytes, nightly batch jobs generate invoices, and finance
+    depends on exact rounding rules that are only documented in the code. The business wants no
+    downtime during the migration. First question: how should we split the invoice generation job?
+  b: >-
+    We are migrating a monolithic billing system written ten years ago in Java to smaller services.
+    The database has grown to several terabytes, nightly batch jobs generate invoices, and finance
+    depends on exact rounding rules that are only documented in the code. The business wants no
+    downtime during the migration. First question: how should we verify the rounding rules survive?
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared migration context, split vs verify
+- a: >-
+    I run a small bakery with two shops and an online store. Last winter our sales dropped by about
+    fifteen percent compared with the previous year, mostly in the shop that is farther from the city
+    centre. We have a loyal customer base but few new customers, and our social media is mostly
+    photos of cakes. I would like a plan for the next three months. Start with the online store.
+  b: >-
+    I run a small bakery with two shops and an online store. Last winter our sales dropped by about
+    fifteen percent compared with the previous year, mostly in the shop that is farther from the city
+    centre. We have a loyal customer base but few new customers, and our social media is mostly
+    photos of cakes. I would like a plan for the next three months. Start with the distant shop.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared bakery context, online store vs distant shop
+
+# ---- paraphrase (20): label hold ----
+- a: "How do I reverse a list in Python?"
+  b: "how do i reverse a list in python"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing and punctuation
+- a: "What is the capital of Australia?"
+  b: "What's the capital of Australia??"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: contraction and punctuation
+- a: "Explain how photosynthesis works in simple terms."
+  b: "In simple terms, explain how photosynthesis works."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order
+- a: "Give me three tips to improve my sleep."
+  b: "Could you give me three tips for improving my sleep, please?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler words
+- a: "What are the benefits of regular exercise?"
+  b: "What advantages does regular exercise have?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonyms
+- a: "Write a short story about a dragon who is afraid of fire."
+  b: "Please write a brief story about a dragon that fears fire."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonyms and filler
+- a: "How can I make my website load faster?"
+  b: "What can I do to speed up my website's loading time?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Summarise the plot of Romeo and Juliet."
+  b: "Give me a summary of the plot of Romeo and Juliet."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: verb to noun
+- a: "What is the difference between a list and a tuple in Python?"
+  b: "In Python, how does a list differ from a tuple?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Recommend a good book about the history of Rome."
+  b: "Can you recommend a good book on Roman history?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Explain the difference between TCP and UDP."
+  b: "explain the difference between tcp and udp"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing
+- a: "How do I center a div with CSS?"
+  b: "What is the way to center a div using CSS?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Write a polite email declining a job offer."
+  b: "Write a courteous email to turn down a job offer."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonyms
+- a: "Why is the sky blue during the day?"
+  b: "During the day, why is the sky blue?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order
+- a: "Tell me how to cook perfect rice on the stove."
+  b: "How do I cook perfect rice on the stove?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: imperative vs question
+- a: "What are some good names for a black cat?"
+  b: "Suggest some good names for a black cat."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: question vs imperative
+- a: "How many calories should I eat per day to lose weight?"
+  b: "How many calories a day should I eat if I want to lose weight?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order and filler
+- a: "Describe the main causes of the French Revolution."
+  b: "What were the main causes of the French Revolution?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: imperative vs question
+- a: "Explain what a closure is in JavaScript."
+  b: "Explain what a closure is in JavaScript!"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: punctuation only
+- a: "How do I undo the last commit in git but keep my changes?"
+  b: "How can I undo my last git commit while keeping the changes?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: rephrasing
