@@ -12,7 +12,7 @@ labels: [backend, db, schema]
 epic_branch: epic/PRD-024-semantic-duplicates
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-004-embeddings-table-and-candidate-lookup.plan.md
 report: .agents/reports/PRD-024-semantic-duplicates/STORY-004-embeddings-table-and-candidate-lookup.report.md
-commit: pending
+commit: 12dc88a
 depends_on: []
 blocks: [STORY-005, STORY-008, STORY-013]
 skills: []

@@ -3,14 +3,14 @@ story: STORY-004
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-004-embeddings-table-and-candidate-lookup.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 12dc88a
 status: COMPLETE
 completed: 2026-12-19
 ---
 
 # Implementation Report - STORY-004: dedup_embeddings table, semantic audit columns, shared predicates, find_semantic_candidates
 
-**Commit**: `pending`
+**Commit**: `12dc88a`
 
 ## Summary
 
