@@ -38,6 +38,9 @@ As an operator and an admin, I want the feature, its limits and its costs docume
 
 - Read the docs sections you change, not whole files. Match the docs' voice: plain, measured claims, no figure that was not measured.
 - Mark the PRD `status: done` here (the last story); regenerate the index.
+- Orchestrator decision (STORY-012): the full-corpus eval raised the shipped `DUPLICATE_SEMANTIC_THRESHOLD` from 0.95 to **0.98** (precision 1.00, 0 of 145 hard negatives held; paraphrase recall 0.4625 overall, chat 0.361, code 0.789). `DUPLICATE_SEMANTIC_THRESHOLD_CODE` stays unset, so `code` inherits 0.98; the spike's "0.97 for code" advice is obsolete. OD4 was not needed. Publish the recall cost honestly, with the sweep table from the STORY-012 report. Document the eval command `pytest tests/test_semantic_eval.py -m semantic_eval -s` (or `--run-semantic-eval`) in `docs/testing.md`. SPIKE.md and STORY-003 keep 0.95/0.97 as history.
+- Orchestrator decision (STORY-008/013): PRD 6.5's table must name `below` rows too (they carry `semantic_match_id`/`semantic_similarity`). The shadow report is `scripts/semantic_shadow_report.py` (counts one row per request); document it in the operations docs.
+- Latency and image-size figures come from the STORY-014 report; publish only what it measured, labelled with the machine.
 
 ## Dependencies
 
