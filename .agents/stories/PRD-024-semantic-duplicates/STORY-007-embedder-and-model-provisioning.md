@@ -36,6 +36,7 @@ As a platform operator, I want the pinned model baked into the image, fetched an
 
 ## Technical Notes
 
+- Orchestrator decision (STORY-006): the float32 little-endian codec lives in `app/services/semantic_duplicates.py` (`encode_embedding` / `decode_embedding`); the embedder returns L2-normalised vectors as a float sequence and does not define its own byte format. `semantic_duplicates` is stdlib-only (numpy is not a declared dependency); keep it importable without onnxruntime.
 - Pins, URLs and hashes come from `.agents/PRDs/PRD-024-semantic-duplicates/SPIKE.md` (STORY-001). One module-level constant per pinned fact, shared by the fetch script, the embedder and the Dockerfile (the Dockerfile can call the script).
 - Load once per process (a lock-guarded lazy singleton); the session is thread-safe for `run`.
 - Boot hook: the FastAPI `lifespan` in `app/main.py`; check whether the chat UI process (Reflex, `chat_ui/`) runs the pipeline in-process too — if it does, it needs the same warm-up; follow how `init_db()` is called there.

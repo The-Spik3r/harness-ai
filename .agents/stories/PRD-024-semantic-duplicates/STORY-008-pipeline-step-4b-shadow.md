@@ -36,6 +36,7 @@ As a security admin, I want a shadow mode that records what would have been held
 
 ## Technical Notes
 
+- Orchestrator decision (STORY-006): use `semantic_duplicates.encode_embedding` for the stored BLOB and `veto_fingerprint(anchor)` for `veto_hash`; `eligibility()` returns `None` when eligible (and the pipeline never calls it when the mode is `off`); `best_match` returns `SemanticMatch` / `SemanticMiss(reason, audit_id, similarity)` with reasons from `SEMANTIC_REASONS`; `below` carries the best survivor (or best vetoed if none survived) so `semantic_similarity` holds a number; undecodable/wrong-dimension candidates are skipped (all skipped → `no_candidates`).
 - `app/services/query_pipeline.py`: import `embed`/`token_count`/`MODEL_VERSION` **by name inside a function that only runs when mode ≠ off** (or a module attribute the tests replace) so the off-mode no-import invariant (STORY-007) holds, and tests can swap `query_pipeline.embed` for a deterministic fake (PRD 6.7, the `_redact` rule). The planner must reconcile "import by name" with "never imported when off" and state the mechanism.
 - Step order: authorization → usage → context → exact (step 4) → **4b** → patterns (5) → redaction (6). Profile comes from the pipeline's resolved profile (`/v1` = `code`, else `PATTERN_PROFILE_DEFAULT`).
 - The semantic state is computed once at 4b and threaded to every later `log_query` call; find them all (refusal helper, streaming arms from PRD-021, fallback attempts from PRD-022, step 8, the journal path from PRD-018).

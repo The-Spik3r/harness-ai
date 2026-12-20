@@ -36,6 +36,7 @@ As a security admin, I want a labelled corpus and a test that runs the real mode
 
 ## Technical Notes
 
+- Orchestrator decision (STORY-006): the veto grammar is case-sensitive for camelCase only (`fooBar` is an identifier, `foobar` is a plain word, so the two differ); other casing changes are equal. Proper names are not extracted (OD4). Include pairs exercising both in the corpus. `veto_fingerprint` is pinned by a literal test: a grammar change from corpus findings must update that literal deliberately.
 - Extend the seed corpus from STORY-001; keep `note` explaining each hard negative.
 - Marker registration: follow how `e2e` is registered and deselected (grep `conftest.py` / `pytest.ini` / `pyproject.toml`). CI must not run `semantic_eval` by default.
 - Run `-m semantic_eval` locally once for the report (it needs the model; `scripts/fetch_semantic_model.py`, STORY-007).
