@@ -69,7 +69,11 @@ def _run(capsys, *argv) -> str:
 # --- AC1: one line per flagged row, both previews -----------------------------------
 
 
-def test_lists_shadow_and_vetoed_rows_with_both_previews(temp_db, capsys):
+def test_lists_shadow_and_vetoed_rows_with_both_previews(temp_db, capsys, monkeypatch):
+    # PRD-024 STORY-012 raised the shipped default to 0.98; pin the threshold so
+    # this listing test does not depend on the shipped value (orchestrator fan-in fix).
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_THRESHOLD", 0.95)
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_THRESHOLD_CODE", None)
     shadow = _flagged("shadow", 0.9712, "what is the capital of france")
     vetoed = _flagged("vetoed", 0.9811, "capital of spain")
 
