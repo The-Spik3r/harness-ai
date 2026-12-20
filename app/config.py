@@ -546,7 +546,7 @@ class Settings(BaseSettings):
     # membership in the pattern policy is checked by pattern_config.load().
     DUPLICATE_SEMANTIC_MODE: str = "off"
     DUPLICATE_SEMANTIC_PROFILES: str = "chat"
-    DUPLICATE_SEMANTIC_THRESHOLD: float = 0.95
+    DUPLICATE_SEMANTIC_THRESHOLD: float = 0.98  # PRD-024 STORY-012: raised from STORY-001's 0.95 by the full-corpus eval
     DUPLICATE_SEMANTIC_THRESHOLD_CODE: Optional[float] = None
     DUPLICATE_SEMANTIC_MAX_CANDIDATES: int = 200
     DUPLICATE_SEMANTIC_MIN_WORDS: int = 4

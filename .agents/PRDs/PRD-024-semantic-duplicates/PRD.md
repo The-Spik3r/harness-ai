@@ -51,7 +51,7 @@ Core principles:
 **Settings (`app/config.py`)**
 - [ ] `DUPLICATE_SEMANTIC_MODE: Literal["off","shadow","enforce"] = "off"` (D9, D10)
 - [ ] `DUPLICATE_SEMANTIC_PROFILES: str = "chat"`. A comma list of profile names that are checked. Each entry is validated against the pattern profiles at startup, the way `PATTERN_PROFILE_DEFAULT` is (D6)
-- [ ] `DUPLICATE_SEMANTIC_THRESHOLD: float = 0.95` (0.92 provisional, replaced by STORY-001), in (0, 1], with an optional per-profile override `DUPLICATE_SEMANTIC_THRESHOLD_CODE` (D7)
+- [ ] `DUPLICATE_SEMANTIC_THRESHOLD: float = 0.98` (0.92 provisional, 0.95 from STORY-001, 0.98 from STORY-012), in (0, 1], with an optional per-profile override `DUPLICATE_SEMANTIC_THRESHOLD_CODE` (D7)
 - [ ] `DUPLICATE_SEMANTIC_MAX_CANDIDATES: int = 200` (D4)
 - [ ] `DUPLICATE_SEMANTIC_MIN_WORDS: int = 4` (D8)
 - [ ] `DUPLICATE_SEMANTIC_MODEL_DIR: str = "models/minilm-l6-v2"`, the directory the model is loaded from; the image sets it to the baked path, and `scripts/fetch_semantic_model.py` fills it for non-Docker runs and CI *(orchestrator amendment, stories: the PRD named no model location)*
@@ -334,8 +334,8 @@ The MVP takes neither path (D2). Option 2 is the extension point, and it is an *
 |---|---|---|
 | `DUPLICATE_SEMANTIC_MODE` | `off` | `off` \| `shadow` \| `enforce` |
 | `DUPLICATE_SEMANTIC_PROFILES` | `chat` | Comma list. Each entry must name a pattern profile, and an empty list with mode ≠ `off` is a startup error |
-| `DUPLICATE_SEMANTIC_THRESHOLD` | `0.95` | (0, 1]. Set by STORY-001's seed-corpus run (0.92 held 3 hard negatives; see SPIKE.md §5); STORY-012's full corpus confirms it |
-| `DUPLICATE_SEMANTIC_THRESHOLD_CODE` | unset (inherits; `0.97` recommended if `code` is listed) | Per-profile override |
+| `DUPLICATE_SEMANTIC_THRESHOLD` | `0.98` | (0, 1]. STORY-001's seed run gave 0.95 (0.92 held 3 hard negatives; SPIKE.md §5); STORY-012's 225-pair corpus held 3 hard negatives at 0.95 (worst veto survivor 0.9630), so it was raised to the lowest sweep value with a margin of 0.01 |
+| `DUPLICATE_SEMANTIC_THRESHOLD_CODE` | unset (inherits the base, `0.98`) | Per-profile override; the earlier `0.97` recommendation is now below the base and no longer needed |
 | `DUPLICATE_SEMANTIC_MAX_CANDIDATES` | `200` | ≥ 1 |
 | `DUPLICATE_SEMANTIC_MIN_WORDS` | `4` | ≥ 1 |
 

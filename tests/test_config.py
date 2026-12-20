@@ -2010,7 +2010,8 @@ def test_duplicate_semantic_defaults(monkeypatch):
 
     assert result.DUPLICATE_SEMANTIC_MODE == "off"
     assert result.DUPLICATE_SEMANTIC_PROFILES == "chat"
-    assert result.DUPLICATE_SEMANTIC_THRESHOLD == 0.95
+    # PRD-024 STORY-012: 0.95 (STORY-001) became 0.98 after the 225-pair eval held 3 hard negatives at 0.95.
+    assert result.DUPLICATE_SEMANTIC_THRESHOLD == 0.98
     assert result.DUPLICATE_SEMANTIC_THRESHOLD_CODE is None
     assert result.DUPLICATE_SEMANTIC_MAX_CANDIDATES == 200
     assert result.DUPLICATE_SEMANTIC_MIN_WORDS == 4
