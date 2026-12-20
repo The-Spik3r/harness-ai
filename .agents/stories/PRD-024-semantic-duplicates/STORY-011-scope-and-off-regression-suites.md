@@ -7,12 +7,12 @@ type: technical
 priority: high
 complexity: medium
 phase: "3 - Pipeline, shadow first"
-status: todo
+status: done
 labels: [tests, security]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-011-scope-and-off-regression-suites.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-011-scope-and-off-regression-suites.report.md
+commit: 74cbbd4
 depends_on: [STORY-008, STORY-009]
 blocks: [STORY-015]
 skills: []

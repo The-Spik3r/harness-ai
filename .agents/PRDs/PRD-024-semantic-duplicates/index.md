@@ -24,7 +24,7 @@ All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per
 | STORY-008 | Pipeline step 4b in shadow mode, semantic fields on every later row, embedding stored after block and success rows | feature | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-008-pipeline-step-4b-shadow.plan.md) | `57bedd1` |
 | STORY-009 | Enforce arm: semantic hold row, QueryBlockedSemanticDuplicateResponse, /query and /v1 doors | feature | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-009-enforce-arm-and-doors.plan.md) | `9d7bc6f` |
 | STORY-010 | Chat UI: semantic hold bubble and copy, restored on reload | feature | ✅ done | small | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-010-chat-ui-semantic-hold-bubble.plan.md) | `353670c` |
-| STORY-011 | Scope suite for the semantic tier and the off-is-today regression | technical | ⬜ todo | medium | — | — |
+| STORY-011 | Scope suite for the semantic tier and the off-is-today regression | technical | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-011-scope-and-off-regression-suites.plan.md) | `74cbbd4` |
 | STORY-012 | Full evaluation corpus (≥ 200 pairs) and the opt-in semantic_eval precision gate | technical | ⬜ todo | medium | — | — |
 | STORY-013 | scripts/semantic_shadow_report.py: would-be holds with both previews, for labelling | feature | ✅ done | small | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-013-shadow-report-script.plan.md) | `ad75ac5` |
 | STORY-014 | scripts/measure_semantic_latency.py and the measured latency and image-size figures | technical | ⬜ todo | small | — | — |
