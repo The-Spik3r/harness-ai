@@ -3,7 +3,7 @@ story: STORY-015
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-015-docs-and-roadmap.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 03aad7d
 status: COMPLETE
 completed: 2026-12-19
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-19
 
 **Plan**: `.agents/plans/PRD-024-semantic-duplicates/completed/STORY-015-docs-and-roadmap.plan.md`
 **Epic Branch**: `epic/PRD-024-semantic-duplicates`
-**Commit**: `pending`
+**Commit**: `03aad7d`
 
 ## Summary
 
