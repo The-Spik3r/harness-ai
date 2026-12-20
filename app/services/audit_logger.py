@@ -23,10 +23,16 @@ class AuditRef:
     `audit_id` is the committed row's id, or None when the row is only fsynced
     to the journal (released with `audit_id: null`, O2). `write_id` is always
     set: the row's key and the client-facing `audit_ref`.
+
+    `timestamp` is the committed row's own stamp (PRD-024 STORY-008): the
+    semantic tier's embedding insert derives its prune cutoff from it. None for
+    a journal-only row. `compare=False`, so a ref still equals
+    `AuditRef(audit_id, write_id)`.
     """
 
     audit_id: Optional[int]
     write_id: str
+    timestamp: Optional[str] = dataclasses.field(default=None, compare=False)
 
 
 def _new_write_id() -> str:
@@ -225,4 +231,4 @@ def log_query(
             len(decisions),
         )
         return AuditRef(None, entry.write_id)
-    return AuditRef(audit_id, entry.write_id)
+    return AuditRef(audit_id, entry.write_id, entry.timestamp)

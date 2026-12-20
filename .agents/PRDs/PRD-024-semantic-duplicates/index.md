@@ -6,7 +6,7 @@
 
 ## Progress
 
-7/15 stories done — 47%
+8/15 stories done — 53%
 
 ## Stories
 
@@ -21,7 +21,7 @@ All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per
 | STORY-005 | insert_dedup_embedding with per-user pruning, boot sweep and full purge when off | technical | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-005-embedding-insert-prune-purge.plan.md) | `a639c67` |
 | STORY-006 | semantic_duplicates: eligibility, lexical veto and best match (pure) | feature | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-006-veto-and-best-match.plan.md) | `a7dac25` |
 | STORY-007 | In-process embedder, model provisioning (Dockerfile, fetch script, CI) and the boot self-test | feature | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-007-embedder-and-model-provisioning.plan.md) | `9f1516a` |
-| STORY-008 | Pipeline step 4b in shadow mode, semantic fields on every later row, embedding stored after block and success rows | feature | ⬜ todo | large | — | — |
+| STORY-008 | Pipeline step 4b in shadow mode, semantic fields on every later row, embedding stored after block and success rows | feature | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-008-pipeline-step-4b-shadow.plan.md) | — |
 | STORY-009 | Enforce arm: semantic hold row, QueryBlockedSemanticDuplicateResponse, /query and /v1 doors | feature | ⬜ todo | medium | — | — |
 | STORY-010 | Chat UI: semantic hold bubble and copy, restored on reload | feature | ⬜ todo | small | — | — |
 | STORY-011 | Scope suite for the semantic tier and the off-is-today regression | technical | ⬜ todo | medium | — | — |
