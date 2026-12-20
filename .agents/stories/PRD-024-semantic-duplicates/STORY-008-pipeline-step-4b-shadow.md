@@ -12,7 +12,7 @@ labels: [backend, pipeline]
 epic_branch: epic/PRD-024-semantic-duplicates
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-008-pipeline-step-4b-shadow.plan.md
 report: .agents/reports/PRD-024-semantic-duplicates/STORY-008-pipeline-step-4b-shadow.report.md
-commit: null
+commit: 57bedd1
 depends_on: [STORY-002, STORY-003, STORY-004, STORY-005, STORY-006, STORY-007]
 blocks: [STORY-009, STORY-011, STORY-013, STORY-014]
 skills: []
