@@ -7,17 +7,17 @@ type: technical
 priority: high
 complexity: medium
 phase: "4 - Evaluate, report, document"
-status: todo
+status: in-progress
 labels: [tests, evaluation]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
+plan: .agents/plans/PRD-024-semantic-duplicates/STORY-012-corpus-and-semantic-eval.plan.md
 report: null
 commit: null
 depends_on: [STORY-001, STORY-006, STORY-007]
 blocks: [STORY-015]
 skills: []
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # STORY-012: Full evaluation corpus (≥ 200 pairs) and the opt-in semantic_eval precision gate

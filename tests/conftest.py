@@ -115,6 +115,9 @@ _E2E_MARKER = "e2e"
 #: The marker on real-fault tests that restart the shared libSQL dev server (PRD-018 STORY-013).
 _CHAOS_MARKER = "chaos"
 
+#: The marker on the real-model precision eval (PRD-024 STORY-012); opt-in by `-m semantic_eval` or the flag.
+_SEMANTIC_EVAL_MARKER = "semantic_eval"
+
 #: The marker on tests that reach storage (PRD-014 STORY-002), applied at collection.
 _DB_MARKER = "db"
 
@@ -181,12 +184,19 @@ def pytest_addoption(parser) -> None:
         default=False,
         help="run @pytest.mark.chaos real-fault tests; they restart the shared libSQL dev server (PRD-018 STORY-013)",
     )
+    parser.addoption(
+        "--run-semantic-eval",
+        action="store_true",
+        default=False,
+        help="run @pytest.mark.semantic_eval, the real-model precision eval (PRD-024 STORY-012); `-m semantic_eval` also selects it",
+    )
 
 
 def pytest_configure(config) -> None:
     config.addinivalue_line("markers", f"{_BENCHMARK_MARKER}: latency-budget assertion; skipped unless --run-benchmark")
     config.addinivalue_line("markers", f"{_E2E_MARKER}: live client E2E against a subprocess harness and stub; skipped unless --run-e2e")
     config.addinivalue_line("markers", f"{_CHAOS_MARKER}: real-fault test that restarts or blackholes the libSQL dev server; skipped unless --run-chaos")
+    config.addinivalue_line("markers", f"{_SEMANTIC_EVAL_MARKER}: real-model precision eval of the semantic duplicate tier; skipped unless -m semantic_eval or --run-semantic-eval")
     config.addinivalue_line("markers", f"{_DB_MARKER}: reaches storage (a storage fixture, or listed in _DB_NODEIDS); applied at collection")
 
 
@@ -222,13 +232,22 @@ def pytest_collection_modifyitems(config, items) -> None:
     by default or in CI, and must not run beside another pytest process:
 
         pytest tests/test_db_resilience_chaos.py -m chaos --run-chaos -v -s
+
+    `@pytest.mark.semantic_eval` (PRD-024 STORY-012) needs the real ONNX model and prints
+    a distribution report. It is skipped unless the `-m` expression selects it or
+    `--run-semantic-eval` is given, so the default suite and CI never run it:
+
+        pytest tests/test_semantic_eval.py -m semantic_eval -s
     """
     db = getattr(pytest.mark, _DB_MARKER)
     for item in items:
         if _STORAGE_FIXTURES.intersection(getattr(item, "fixturenames", ())) or _in_db_nodeids(item.nodeid):
             item.add_marker(db)
-    for marker, option in ((_BENCHMARK_MARKER, "--run-benchmark"), (_E2E_MARKER, "--run-e2e"), (_CHAOS_MARKER, "--run-chaos")):
+    for marker, option in ((_BENCHMARK_MARKER, "--run-benchmark"), (_E2E_MARKER, "--run-e2e"), (_CHAOS_MARKER, "--run-chaos"), (_SEMANTIC_EVAL_MARKER, "--run-semantic-eval")):
         if config.getoption(option):
+            continue
+        # PRD-024 STORY-012: `-m semantic_eval` is the opt-in the AC names; a `not semantic_eval` is not.
+        if marker == _SEMANTIC_EVAL_MARKER and _SEMANTIC_EVAL_MARKER in (config.option.markexpr or "") and f"not {_SEMANTIC_EVAL_MARKER}" not in config.option.markexpr:
             continue
         skip = pytest.mark.skip(reason=f"{marker}: pass {option}")
         for item in items:

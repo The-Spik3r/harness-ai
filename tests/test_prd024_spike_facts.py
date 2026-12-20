@@ -95,7 +95,9 @@ def test_model_dir_is_git_ignored():
 def test_seed_corpus_schema():
     pairs = yaml.safe_load(_CORPUS.read_text(encoding="utf-8"))
 
-    assert len(pairs) == 60
+    # PRD-024 STORY-012: the corpus grew from the 60 seed pairs to the full evaluation corpus;
+    # the full quotas live in tests/test_semantic_corpus.py.
+    assert len(pairs) >= 60
     for pair in pairs:
         assert set(pair) == {"a", "b", "label", "profile", "class", "note"}
         assert pair["label"] in {"hold", "answer"}
