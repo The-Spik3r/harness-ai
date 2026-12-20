@@ -17,6 +17,7 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CORPUS = _REPO_ROOT / "tests" / "fixtures" / "semantic_duplicates_corpus.yaml"
 
+_EMBEDDER = "app/services/embedder.py"
 _HARD_NEGATIVE_CLASSES = {
     "identifier",
     "number",
@@ -45,8 +46,11 @@ def test_app_never_imports_onnxruntime_or_tokenizers():
     """PRD-024 D10: with the feature off the app imports neither wheel nor numpy."""
     offenders = []
     for path in (_REPO_ROOT / "app").rglob("*.py"):
-        # STORY-007 registers `app/services/embedder.py` here as the one sanctioned importer
-        # of onnxruntime / tokenizers (lazily); until then nothing under app/ may import them.
+        # PRD-024 D10 / STORY-007: `app/services/embedder.py` is the one sanctioned importer
+        # of onnxruntime / tokenizers / numpy; test_embedder_imports_are_lazy enforces that
+        # every one of its imports sits inside a function body.
+        if path.relative_to(_REPO_ROOT).as_posix() == _EMBEDDER:
+            continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names = []
             if isinstance(node, ast.Import):
@@ -57,6 +61,29 @@ def test_app_never_imports_onnxruntime_or_tokenizers():
                 if name.split(".")[0] in {"onnxruntime", "tokenizers", "numpy"}:
                     offenders.append(f"{path.relative_to(_REPO_ROOT).as_posix()}: {name}")
     assert offenders == []
+
+
+def test_embedder_imports_are_lazy():
+    """PRD-024 D10 / STORY-007: the sanctioned importer imports the heavy wheels only in functions."""
+    tree = ast.parse((_REPO_ROOT / _EMBEDDER).read_text(encoding="utf-8"))
+    heavy = {"onnxruntime", "tokenizers", "numpy"}
+    found = []
+
+    def visit(node, in_function):
+        for child in ast.iter_child_nodes(node):
+            names = []
+            if isinstance(child, ast.Import):
+                names = [a.name for a in child.names]
+            elif isinstance(child, ast.ImportFrom) and child.module and child.level == 0:
+                names = [child.module]
+            for name in names:
+                if name.split(".")[0] in heavy:
+                    found.append((name, in_function))
+            visit(child, in_function or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+    visit(tree, False)
+    assert found, "the embedder must import the wheels somewhere"
+    assert [f for f in found if not f[1]] == []
 
 
 def test_model_dir_is_git_ignored():

@@ -82,8 +82,22 @@ jobs:
           echo "$RUNNER_TEMP/caddy-bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/caddy-bin/caddy" version
 
+      # PRD-024 F2: the real-model tests need the ONNX model + tokenizer (~90 MB). The
+      # cache key is the pins file, so a model bump refetches; the fetch is idempotent
+      # (a cache hit only re-verifies both SHA-256 values).
+      - name: Cache semantic model
+        uses: actions/cache@v4
+        with:
+          path: models/minilm-l6-v2
+          key: semantic-model-${{ hashFiles('app/services/semantic_model.py') }}
+
+      - name: Fetch semantic model
+        run: python scripts/fetch_semantic_model.py
+
       - name: Run tests
-        # A missing caddy binary must fail the caddy tests, never skip them.
+        # A missing caddy binary must fail the caddy tests, never skip them; the same
+        # goes for the semantic model (PRD-024).
         env:
           HARNESS_REQUIRE_CADDY: "1"
+          HARNESS_REQUIRE_SEMANTIC_MODEL: "1"
         run: pytest -q

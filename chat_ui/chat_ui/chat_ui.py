@@ -62,6 +62,14 @@ from chat_ui.state import ChatState
 # to call on every reload.
 init_db()
 
+# PRD-024 F2, D10: same bypass as above (app.main's lifespan never runs here), so the
+# model check runs at import, like an unreachable database does: a missing or corrupt
+# model stops the process. Off imports nothing.
+if settings.DUPLICATE_SEMANTIC_MODE != "off":
+    from app.services import embedder
+
+    embedder.warm_up(settings.DUPLICATE_SEMANTIC_MODEL_DIR)
+
 
 def index() -> rx.Component:
     """The chat surface: masthead, then the rail beside the transcript, then the
