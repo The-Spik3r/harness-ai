@@ -3,7 +3,7 @@ story: STORY-009
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-009-enforce-arm-and-doors.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 9d7bc6f
 status: COMPLETE
 completed: 2026-12-19
 ---

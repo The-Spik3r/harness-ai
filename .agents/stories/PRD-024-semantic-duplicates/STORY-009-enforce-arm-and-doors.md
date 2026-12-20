@@ -12,7 +12,7 @@ labels: [backend, api, v1]
 epic_branch: epic/PRD-024-semantic-duplicates
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-009-enforce-arm-and-doors.plan.md
 report: .agents/reports/PRD-024-semantic-duplicates/STORY-009-enforce-arm-and-doors.report.md
-commit: pending
+commit: 9d7bc6f
 depends_on: [STORY-008]
 blocks: [STORY-010, STORY-011]
 skills: []
