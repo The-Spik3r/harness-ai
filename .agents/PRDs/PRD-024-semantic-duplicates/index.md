@@ -6,7 +6,7 @@
 
 ## Progress
 
-6/15 stories done — 40%
+7/15 stories done — 47%
 
 ## Stories
 
@@ -20,7 +20,7 @@ All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per
 | STORY-004 | dedup_embeddings table, semantic audit columns, shared prior-query predicates and find_semantic_candidates | technical | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-004-embeddings-table-and-candidate-lookup.plan.md) | `12dc88a` |
 | STORY-005 | insert_dedup_embedding with per-user pruning, boot sweep and full purge when off | technical | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-005-embedding-insert-prune-purge.plan.md) | `a639c67` |
 | STORY-006 | semantic_duplicates: eligibility, lexical veto and best match (pure) | feature | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-006-veto-and-best-match.plan.md) | `a7dac25` |
-| STORY-007 | In-process embedder, model provisioning (Dockerfile, fetch script, CI) and the boot self-test | feature | 🟡 in-progress | large | [plan](../../plans/PRD-024-semantic-duplicates/STORY-007-embedder-and-model-provisioning.plan.md) | — |
+| STORY-007 | In-process embedder, model provisioning (Dockerfile, fetch script, CI) and the boot self-test | feature | ✅ done | large | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-007-embedder-and-model-provisioning.plan.md) | `9f1516a` |
 | STORY-008 | Pipeline step 4b in shadow mode, semantic fields on every later row, embedding stored after block and success rows | feature | ⬜ todo | large | — | — |
 | STORY-009 | Enforce arm: semantic hold row, QueryBlockedSemanticDuplicateResponse, /query and /v1 doors | feature | ⬜ todo | medium | — | — |
 | STORY-010 | Chat UI: semantic hold bubble and copy, restored on reload | feature | ⬜ todo | small | — | — |

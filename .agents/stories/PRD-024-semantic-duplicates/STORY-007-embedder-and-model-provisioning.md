@@ -7,12 +7,12 @@ type: feature
 priority: high
 complexity: large
 phase: "2 - Storage and matching"
-status: in-progress
+status: done
 labels: [backend, embeddings, docker, ci]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: .agents/plans/PRD-024-semantic-duplicates/STORY-007-embedder-and-model-provisioning.plan.md
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-007-embedder-and-model-provisioning.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-007-embedder-and-model-provisioning.report.md
+commit: 9f1516a
 depends_on: [STORY-001, STORY-003]
 blocks: [STORY-008, STORY-012, STORY-014]
 skills: []

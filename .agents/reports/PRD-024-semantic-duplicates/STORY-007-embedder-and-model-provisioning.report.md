@@ -3,7 +3,7 @@ story: STORY-007
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-007-embedder-and-model-provisioning.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 9f1516a
 status: COMPLETE
 completed: 2026-12-19
 ---
