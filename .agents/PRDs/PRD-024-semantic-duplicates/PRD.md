@@ -2,7 +2,7 @@
 id: PRD-024
 slug: semantic-duplicates
 title: Semantic Duplicate Detection — Near-Identical Rephrasings Held Within Today's Scope, Shadowed Before Enforced
-status: in-progress
+status: done
 base_branch: main
 epic_branch: epic/PRD-024-semantic-duplicates
 created: 2026-11-16
