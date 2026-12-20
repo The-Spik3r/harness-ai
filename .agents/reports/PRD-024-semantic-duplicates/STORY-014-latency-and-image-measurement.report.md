@@ -3,14 +3,14 @@ story: STORY-014
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-014-latency-and-image-measurement.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 97f24ae
 status: COMPLETE
 completed: 2026-12-20
 ---
 
 # Implementation Report — STORY-014: latency and image measurement
 
-**Commit**: `pending`
+**Commit**: `97f24ae`
 
 ## Summary
 

@@ -12,7 +12,7 @@ labels: [scripts, performance, docker]
 epic_branch: epic/PRD-024-semantic-duplicates
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-014-latency-and-image-measurement.plan.md
 report: .agents/reports/PRD-024-semantic-duplicates/STORY-014-latency-and-image-measurement.report.md
-commit: pending
+commit: 97f24ae
 depends_on: [STORY-001, STORY-007, STORY-008]
 blocks: [STORY-015]
 skills: []
