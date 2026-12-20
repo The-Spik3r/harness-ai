@@ -38,6 +38,7 @@ As an end user, I want a semantic hold to tell me what it matched, when, and how
 - `chat_ui/chat_ui/state.py`, `chat_ui/chat_ui/copy.py`; find how a held message is persisted to `chat_messages` and how reload rebuilds its bubble (the restore path must distinguish semantic from exact: a stored kind/marker, following how the exact hold is stored).
 - The `frontend-design` skill does not apply: copy inside an existing component (PRD Section 8 skill note).
 - Validation: `tests/test_chat_ui_startup_guard.py` plus the chat UI tests that cover the exact hold bubble.
+- Orchestrator decision (STORY-009): `QueryBlockedSemanticDuplicateResponse` (`app/models/schemas.py`: status, reason, first_query_at, match="semantic") is a sibling, not a subclass, of `QueryBlockedDuplicateResponse`, so the chat UI's exact-duplicate arm (`chat_ui/chat_ui/state.py` ~:1461) does not catch it; today it falls to the generic `else` arm (~:1535) and shows an `internal_error` bubble "Unhandled response type". Add an explicit arm for the new type. It sits before `QueryBlockedUsageLimitResponse` in every union (a PRD-019 guard pins usage-limit last). Mode-on tests should use `tests/_semantic_fakes.py` (`fake_embedder`).
 
 ## Dependencies
 
