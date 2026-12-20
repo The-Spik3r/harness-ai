@@ -7,10 +7,10 @@ type: technical
 priority: medium
 complexity: small
 phase: "4 - Evaluate, report, document"
-status: todo
+status: in-progress
 labels: [docs]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
+plan: .agents/plans/PRD-024-semantic-duplicates/STORY-015-docs-and-roadmap.plan.md
 report: null
 commit: null
 depends_on: [STORY-010, STORY-011, STORY-012, STORY-013, STORY-014]

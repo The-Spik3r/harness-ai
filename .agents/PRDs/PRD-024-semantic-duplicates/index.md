@@ -28,7 +28,7 @@ All stories commit on the epic branch `epic/PRD-024-semantic-duplicates`. No per
 | STORY-012 | Full evaluation corpus (≥ 200 pairs) and the opt-in semantic_eval precision gate | technical | ✅ done | medium | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-012-corpus-and-semantic-eval.plan.md) | `74e5c79` |
 | STORY-013 | scripts/semantic_shadow_report.py: would-be holds with both previews, for labelling | feature | ✅ done | small | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-013-shadow-report-script.plan.md) | `ad75ac5` |
 | STORY-014 | scripts/measure_semantic_latency.py and the measured latency and image-size figures | technical | ✅ done | small | [plan](../../plans/PRD-024-semantic-duplicates/completed/STORY-014-latency-and-image-measurement.plan.md) | `97f24ae` |
-| STORY-015 | Docs: Semantic matching subsection, deployment notes, .env.example, roadmap and README | technical | ⬜ todo | small | — | — |
+| STORY-015 | Docs: Semantic matching subsection, deployment notes, .env.example, roadmap and README | technical | 🟡 in-progress | small | [plan](../../plans/PRD-024-semantic-duplicates/STORY-015-docs-and-roadmap.plan.md) | — |
 
 ## Status Icons
 - ⬜ todo
