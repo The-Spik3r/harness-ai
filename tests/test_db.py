@@ -3124,8 +3124,12 @@ def test_init_db_migrates_a_pre_prd013_database(uninitialized_db, db_connect, mo
         "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
         "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not sql.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for sql in statements
     ), statements
 
     statements.clear()
@@ -3413,8 +3417,12 @@ def test_init_db_migrates_a_pre_prd015_database(uninitialized_db, db_connect, mo
         "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
         "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not sql.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for sql in statements
     ), statements
 
     statements.clear()
@@ -5399,8 +5407,12 @@ def test_init_db_converges_an_older_database_to_the_prd020_columns(
         f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
         for name, ddl in _PRD020_COLUMNS.items()
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
 
     statements.clear()
@@ -5553,8 +5565,12 @@ def test_init_db_converges_an_older_database_to_the_prd021_columns(
         f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
         for name, ddl in _PRD021_COLUMNS.items()
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
 
     statements.clear()
@@ -5724,8 +5740,12 @@ def test_init_db_converges_an_older_database_to_the_prd022_columns(
         f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
         for name, ddl in _PRD022_COLUMNS.items()
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
 
     statements.clear()

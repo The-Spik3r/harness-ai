@@ -637,6 +637,7 @@ _EXPECTED_KINDS = {
     "drain_journal_entry": K.IDEMPOTENT,
     "find_duplicate_timestamp": K.READ,  # row 5
     "find_semantic_candidates": K.READ,  # PRD-024 STORY-004 (Section 6.3)
+    "insert_dedup_embedding": K.NON_IDEMPOTENT,  # PRD-024 STORY-005 (D5, F5)
     "mark_audit_log_failed": K.IDEMPOTENT,  # row 10
     "get_audit_log": K.READ,  # admin read
     "count_audit_logs": K.READ,
@@ -733,7 +734,8 @@ def test_the_table_covers_the_modules_public_functions():
     # find_linkable_v1_decision.
     # PRD-023 STORY-016: 44 -> 45 with insert_mcp_decision_linked.
     # PRD-024 STORY-004: 45 -> 46 with find_semantic_candidates.
-    assert len(_EXPECTED_KINDS) == 46
+    # PRD-024 STORY-005: 46 -> 47 with insert_dedup_embedding.
+    assert len(_EXPECTED_KINDS) == 47
     assert public == set(_EXPECTED_KINDS) | _EXEMPT
 
 

@@ -9,6 +9,7 @@ insert that creates the row.
 import dataclasses
 import inspect
 import re
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,6 +21,7 @@ from app.db.database import (
     get_connection,
     init_db,
     insert_audit_log,
+    insert_dedup_embedding,
     mark_audit_log_failed,
 )
 from app.db.errors import StorageError
@@ -414,6 +416,165 @@ def test_a_storage_failure_on_the_lookup_raises_storage_error(temp_db, monkeypat
 
     with pytest.raises(StorageError):
         _lookup()
+
+
+# --- STORY-005: insert, prune, purge ---------------------------------------------
+
+
+def _ts(**ago) -> str:
+    """A fixed-width UTC stamp `ago` before the real clock (no clock patching)."""
+    moment = datetime.now(timezone.utc) - timedelta(**ago)
+    return moment.strftime(database._TIMESTAMP_FORMAT)
+
+
+def _embedding_ids() -> set[int]:
+    with get_connection() as conn:
+        return {row["audit_id"] for row in conn.execute("SELECT audit_id FROM dedup_embeddings")}
+
+
+def _insert(audit_id, *, user_id=_USER, timestamp=None, embedding=b"\x05\x06\x07\x08"):
+    insert_dedup_embedding(
+        audit_id, user_id, "ctx", timestamp or _ts(), "m1", "veto", embedding
+    )
+
+
+def test_the_retention_is_the_window_plus_one_hour():
+    assert database._DEDUP_EMBEDDING_RETENTION == timedelta(hours=25)  # PRD-024 D5
+
+
+def test_insert_stores_the_row_with_all_seven_values(temp_db):
+    audit_id = _audit()
+    stamp = _ts(minutes=1)
+
+    insert_dedup_embedding(audit_id, _USER, "ctx9", stamp, "m7", "vh", bytes(range(8)))
+
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM dedup_embeddings").fetchone()
+    assert (
+        row["audit_id"], row["user_id"], row["context_hash"], row["timestamp"],
+        row["model_version"], row["veto_hash"], bytes(row["embedding"]),
+    ) == (audit_id, _USER, "ctx9", stamp, "m7", "vh", bytes(range(8)))
+
+
+def test_insert_prunes_the_callers_rows_older_than_25_hours(temp_db):
+    fresh, stale = _audit(), _audit()
+    _embed(fresh, timestamp=_ts(hours=24))
+    _embed(stale, timestamp=_ts(hours=26))
+
+    new = _audit()
+    _insert(new)
+
+    assert _embedding_ids() == {fresh, new}
+
+
+def test_the_prune_boundary_is_strict(temp_db):
+    stamp = "2026-12-19T12:00:00Z"
+    edge, older = _audit(), _audit()
+    _embed(edge, timestamp="2026-12-18T11:00:00Z")  # exactly stamp - 25 h: stays
+    _embed(older, timestamp="2026-12-18T10:59:59Z")
+
+    _insert(_audit(), timestamp=stamp)
+
+    assert edge in _embedding_ids()
+    assert older not in _embedding_ids()
+
+
+def test_insert_never_prunes_another_users_rows(temp_db):
+    theirs = _audit(user_id="bob@empresa.com")
+    _embed(theirs, user_id="bob@empresa.com", timestamp=_ts(hours=30))
+
+    _insert(_audit())
+
+    assert theirs in _embedding_ids()
+
+
+def test_the_prune_cutoff_derives_from_the_argument_not_a_clock(temp_db):
+    old_stamp = "2026-12-16T12:00:00Z"
+    gone, kept = _audit(), _audit()
+    _embed(gone, timestamp="2026-12-15T10:00:00Z")  # before old_stamp - 25 h
+    _embed(kept, timestamp="2026-12-16T00:00:00Z")  # after it, though 3 days old
+
+    _insert(_audit(), timestamp=old_stamp)
+
+    assert gone not in _embedding_ids()
+    assert kept in _embedding_ids()
+
+
+def test_a_duplicate_audit_id_raises_and_leaves_the_first_row(temp_db):
+    audit_id = _audit()
+    _insert(audit_id, embedding=b"first!!!")
+
+    with pytest.raises(StorageError):
+        _insert(audit_id, embedding=b"second!!")
+
+    with get_connection() as conn:
+        row = conn.execute("SELECT embedding FROM dedup_embeddings").fetchone()
+    assert bytes(row["embedding"]) == b"first!!!"
+
+
+def test_a_storage_fault_on_the_insert_raises_storage_error(faulty_db):
+    from tests.db_faults import UNRECOGNISED, Fault
+
+    audit_id = _audit()
+    faulty_db.add(Fault(UNRECOGNISED, sql="INSERT INTO DEDUP_EMBEDDINGS"))
+
+    with pytest.raises(StorageError):
+        _insert(audit_id)
+
+    assert _embedding_ids() == set()
+
+
+def test_a_failed_prune_rolls_the_insert_back(faulty_db):
+    from tests.db_faults import UNRECOGNISED, Fault
+
+    audit_id = _audit()
+    faulty_db.add(Fault(UNRECOGNISED, sql="DELETE FROM DEDUP_EMBEDDINGS WHERE USER_ID"))
+
+    with pytest.raises(StorageError):
+        _insert(audit_id)
+
+    assert _embedding_ids() == set()  # one unit: no row without its prune
+
+
+def test_a_malformed_timestamp_is_a_caller_bug(temp_db):
+    with pytest.raises(ValueError):
+        _insert(_audit(), timestamp="yesterday")
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_init_db_sweeps_old_rows_when_the_mode_is_on(temp_db, monkeypatch, mode):
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_MODE", mode)
+    old_ana, old_bob, new_ana, new_bob = _audit(), _audit(), _audit(), _audit()
+    _embed(old_ana, timestamp=_ts(hours=26))
+    _embed(old_bob, user_id="bob@empresa.com", timestamp=_ts(hours=40))
+    _embed(new_ana, timestamp=_ts(hours=24))
+    _embed(new_bob, user_id="bob@empresa.com", timestamp=_ts(minutes=5))
+
+    init_db()
+
+    assert _embedding_ids() == {new_ana, new_bob}
+
+
+def test_init_db_purges_everything_when_off(temp_db, monkeypatch):
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_MODE", "off")
+    _embed(_audit(), timestamp=_ts(hours=26))
+    _embed(_audit(), timestamp=_ts(minutes=1))
+    _embed(_audit(user_id="bob@empresa.com"), user_id="bob@empresa.com", timestamp=_ts())
+
+    init_db()
+
+    assert _embedding_ids() == set()
+
+
+def test_init_db_touches_nothing_when_bootstrap_is_disabled(temp_db, monkeypatch):
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_MODE", "off")
+    monkeypatch.setattr(settings, "DB_BOOTSTRAP_ENABLED", False)
+    kept = _audit()
+    _embed(kept, timestamp=_ts(hours=30))
+
+    init_db()
+
+    assert _embedding_ids() == {kept}
 
 
 # --- OD6: nothing is exposed -----------------------------------------------------

@@ -7,11 +7,11 @@ type: technical
 priority: high
 complexity: medium
 phase: "2 - Storage and matching"
-status: todo
+status: done
 labels: [backend, db, retention]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
-report: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-005-embedding-insert-prune-purge.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-005-embedding-insert-prune-purge.report.md
 commit: null
 depends_on: [STORY-004]
 blocks: [STORY-008]

@@ -1492,6 +1492,12 @@ def init_db() -> None:
     default, no backfill, not indexed. No other statement in this block reads
     the new table, so its position is not load-bearing. In steady state the
     cost is three more `CREATE ... IF NOT EXISTS` no-ops.
+
+    PRD-024 STORY-005 ends the block with the `dedup_embeddings` retention
+    (D5, F5, T6): with `DUPLICATE_SEMANTIC_MODE` off, `DELETE FROM
+    dedup_embeddings` empties the table; otherwise a global sweep deletes rows
+    older than `_DEDUP_EMBEDDING_RETENTION`. It rides the same session and the
+    same `DB_BOOTSTRAP_ENABLED` gate, and the off path reads no clock.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
@@ -1522,6 +1528,20 @@ def init_db() -> None:
         conn.execute(CREATE_DEDUP_EMBEDDINGS_TABLE)
         conn.execute(CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX)
         conn.execute(CREATE_DEDUP_EMBEDDINGS_TS_INDEX)
+        # PRD-024 STORY-005 (D5, F5, T6): retention at boot. Off purges the
+        # whole table, so a deployment that turns the feature off keeps no
+        # embeddings of users' prompts; any other mode sweeps by age across
+        # all users. Both are idempotent, so two instances booting at once
+        # are harmless.
+        if settings.DUPLICATE_SEMANTIC_MODE == "off":
+            conn.execute("DELETE FROM dedup_embeddings")
+        else:
+            cutoff = (
+                datetime.now(timezone.utc) - _DEDUP_EMBEDDING_RETENTION
+            ).strftime(_TIMESTAMP_FORMAT)
+            conn.execute(
+                "DELETE FROM dedup_embeddings WHERE timestamp < ?", (cutoff,)
+            )
 
 
 def _add_missing_columns(
@@ -1760,6 +1780,11 @@ _PRIOR_QUERY_PREDICATES = (
     "AND limit_exceeded IS NULL"
 )
 
+# PRD-024 D5, F5, T6: how long an embedding is kept, the 24 h duplicate window
+# plus 1 h of slack. insert_dedup_embedding prunes the writer's own rows past it
+# and init_db sweeps every user's rows past it.
+_DEDUP_EMBEDDING_RETENTION = timedelta(hours=25)
+
 _FIND_SEMANTIC_CANDIDATES_SQL = f"""
     SELECT e.audit_id, a.timestamp, e.embedding, e.veto_hash
     FROM dedup_embeddings e
@@ -1857,6 +1882,53 @@ def find_semantic_candidates(
         ]
 
     return _unit_of_work("find_semantic_candidates", StatementKind.READ, _op)
+
+
+def insert_dedup_embedding(
+    audit_id: int,
+    user_id: str,
+    context_hash: str,
+    timestamp: str,
+    model_version: str,
+    veto_hash: str,
+    embedding: bytes,
+) -> None:
+    """Store one embedding and prune the writer's expired ones (PRD-024 D5, F5).
+
+    A plain INSERT: a second row for the same `audit_id` raises instead of
+    replacing. The prune deletes only this `user_id`'s rows older than
+    `_DEDUP_EMBEDDING_RETENTION` before the row's own `timestamp`; another
+    user's rows are never touched. The cutoff derives from the argument, not
+    from a clock, and is computed before the unit so a retry reuses it (a
+    malformed `timestamp` raises `ValueError`: a caller bug). Both statements
+    run in one transaction, so a failed prune rolls the INSERT back.
+
+    No catch: a `StorageError` propagates and the caller fails open (D13).
+    `embedding` and `veto_hash` are never logged.
+    """
+    cutoff = (
+        datetime.strptime(timestamp, _TIMESTAMP_FORMAT) - _DEDUP_EMBEDDING_RETENTION
+    ).strftime(_TIMESTAMP_FORMAT)
+
+    def _op(conn: _Connection) -> None:
+        conn.execute(
+            """
+            INSERT INTO dedup_embeddings
+                (audit_id, user_id, context_hash, timestamp, model_version,
+                 veto_hash, embedding)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (audit_id, user_id, context_hash, timestamp, model_version,
+             veto_hash, embedding),
+        )
+        conn.execute(
+            "DELETE FROM dedup_embeddings WHERE user_id = ? AND timestamp < ?",
+            (user_id, cutoff),
+        )
+
+    return _unit_of_work(
+        "insert_dedup_embedding", StatementKind.NON_IDEMPOTENT, _op
+    )
 
 
 def mark_audit_log_failed(audit_id: int, error_message: str) -> None:
