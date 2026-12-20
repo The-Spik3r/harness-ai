@@ -28,14 +28,17 @@ pytest tests/ -m db -v                   # only the storage tests
 pytest tests/ --collect-only -q -m db    # list what counts as a db test
 ```
 
-Two kinds of test are opt-in and skipped by default, each behind its own flag (`tests/conftest.py`):
+Several kinds of test are opt-in and skipped by default, each behind its own flag (`tests/conftest.py`):
 
 ```bash
 pytest tests/e2e -m e2e --run-e2e -v                                   # live client E2E against a subprocess harness and a stub upstream
 pytest tests/test_db_resilience_chaos.py -m chaos --run-chaos -v -s    # PRD-018 chaos: restarts the libSQL dev server
 HARNESS_E2E_DOCKER=1 python -m pytest tests/e2e/test_lb_docker.py -m e2e --run-e2e -v -s   # PRD-019 two-instance Docker E2E
 pytest tests/e2e/test_local_model.py -m e2e --run-e2e -v                   # PRD-020 real local OpenAI-compatible server
+pytest tests/test_semantic_eval.py -m semantic_eval -s                     # PRD-024 semantic evaluation (or --run-semantic-eval); needs the model
 ```
+
+The semantic evaluation (PRD-024) scores the 225-pair corpus with the real model, so it needs `python scripts/fetch_semantic_model.py` first; it is skipped by default and asserts 0 hard negatives held and precision >= 0.99 at the shipped threshold.
 
 The local-model run (PRD-020) drives a real harness subprocess in file mode against a server you start yourself. `HARNESS_E2E_LOCAL_BASE_URL` (default `http://localhost:1235/v1`) and `HARNESS_E2E_LOCAL_MODEL` (default `google/gemma-4-e4b`) point it at LM Studio, Ollama, vLLM or any other OpenAI-compatible server. Like the other E2E modules it needs `HARNESS_E2E_LIBSQL_URL` (a loopback libSQL, see the recipe at the top of the module). It is skipped, never failed, when no server answers at the base URL or the server does not list the model, and the skip reason says which. See [Providers](features.md#providers).
 

@@ -78,6 +78,19 @@ Send the exact same prompt again from the same account, within 24 hours of it be
 
 `first_query_at` is the earliest qualifying occurrence in the window — an answered or pattern-blocked send, never a failure or an earlier held repeat. See [Duplicate detection scope](features.md#duplicate-detection-scope).
 
+### `POST /query` — blocked (semantic similarity)
+
+Only with `DUPLICATE_SEMANTIC_MODE=enforce` (off by default). A near-identical rephrasing of the same account's earlier query, in the same context, within 24 hours. `match` is present only here; the exact body above has none. The similarity and the matched row are never returned. See [Semantic matching](features.md#semantic-matching).
+
+```json
+{
+  "status": "BLOCKED",
+  "reason": "Similar query within 24 hours",
+  "first_query_at": "2026-12-01T09:00:00Z",
+  "match": "semantic"
+}
+```
+
 ### `POST /query` — blocked (suspicious pattern)
 
 ```json
@@ -560,6 +573,7 @@ Every error has the OpenAI shape plus a `harness` object holding the pipeline re
 | Cause | Status | `type` | `code` | Retried by the OpenAI SDK |
 |---|---|---|---|---|
 | Duplicate within 24 h | `400` | `invalid_request_error` | `duplicate_request` | no |
+| Similar query within 24 h (`DUPLICATE_SEMANTIC_MODE=enforce`) | `400` | `invalid_request_error` | `semantic_duplicate_request` | no |
 | Suspicious pattern in a blocking role | `400` | `invalid_request_error` | `suspicious_pattern` | no |
 | Conversation over `CONTEXT_MAX_MESSAGES` or `CONTEXT_MAX_CHARACTERS` | `400` | `invalid_request_error` | `context_length_exceeded` | no |
 | Over `PII_MAX_CHARACTERS_CODE` | `400` | `invalid_request_error` | `redaction_limit_exceeded` | no |

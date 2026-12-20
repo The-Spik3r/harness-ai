@@ -33,6 +33,54 @@ Two weaknesses are accepted on purpose:
 
 Every case above has an end-to-end test in `tests/test_duplicate_scope.py`. The full threat reasoning — including what the rescoping made stronger — is in [PRD-009, Section 9.2](../.agents/PRDs/PRD-009-duplicate-rescoping/PRD.md#92-threat-reasoning).
 
+#### Semantic matching
+
+**An optional second tier holds near-identical rephrasings, off by default.** `DUPLICATE_SEMANTIC_MODE` is `off`, `shadow` or `enforce`. With `off` (the default) nothing changes: the model is never loaded, nothing is embedded, nothing is looked up, and the `semantic_*` audit columns stay `NULL`. `shadow` records what `enforce` would hold and holds nothing; roll out in that order and read the [shadow report](deployment.md#semantic-duplicate-tier) before enforcing.
+
+**It runs after the exact tier, which is unchanged.** The exact check answers first, with its own body and reason. Only a request it let through is compared, and only inside the same exact context: the same authenticated user, the same hash of the turns before the prompt, the same model version, within 24 hours, and the same prior-query rules as above (answered or pattern-blocked sends count; failures, denials and held repeats do not). Another user's prompts are never candidates.
+
+**What is compared.** The last turn (the anchor), and only where the earlier turns are byte-identical. In practice that is three populations (PRD-024 Section 6.2): single-turn `POST /query` and the chat UI with history off; the first message of a new chat or `/v1` conversation with the same system prompt; and "edit and resend" of the last turn. A follow-up asked after an answer has a longer prefix, so it is never compared with the original. The anchor is embedded raw, in this process, by a small ONNX sentence model; it is never redacted first and never sent anywhere.
+
+**A lexical veto overrides the model.** Two prompts that differ in an identifier, a number, a quoted string, a path or URL, or a negation marker are never a match, however close their embeddings are. Vetoed pairs are kept in the audit (`vetoed`) so the report can show the veto earning its keep.
+
+**Not every prompt is eligible.** The `code` profile is excluded by default (`DUPLICATE_SEMANTIC_PROFILES=chat`): a one-word change in code is a different request, and the model cannot see it (T3). Prompts under `DUPLICATE_SEMANTIC_MIN_WORDS` (4) are `skipped_short`, prompts over 256 wordpieces are `skipped_long`, and a profile outside the list is `skipped_profile`.
+
+**What it is not.** It is not a defence against a determined caller (T1). Appending a sentence, changing a number or writing in another language gets past it by design; the bound on that caller stays the [usage limits](#usage-limits). It catches the accidental resend with different wording, nothing more.
+
+**What is recorded.** One `audit_logs.semantic_outcome` per request once the mode is not `off`:
+
+| `semantic_outcome` | Meaning | `semantic_match_id` / `semantic_similarity` |
+|---|---|---|
+| `blocked` | held (`enforce`) | set |
+| `shadow` | would be held (`shadow`) | set |
+| `vetoed` | best match rejected by the lexical veto | set |
+| `below` | nearest candidate under the threshold | set |
+| `no_candidates` | nothing to compare against | `NULL` |
+| `skipped_short`, `skipped_long`, `skipped_profile` | not eligible | `NULL` |
+| `error` | inference failed; the request continued | `NULL` |
+
+Rows written before step 4b (denials, usage refusals, exact holds) leave all three `NULL`. Neither the similarity nor the matched id is in any response or in `GET /audit`; the console is unchanged.
+
+**What a caller sees.** `POST /query` answers `200` with `"status": "BLOCKED"`, `"reason": "Similar query within 24 hours"`, `first_query_at` and `"match": "semantic"`; the exact body has no `match` field ([API](api.md#post-query--blocked-semantic-similarity)). On `/v1` it is a `400` with code `semantic_duplicate_request` and `x-should-retry: false`. `GET /stats` `blocked_duplicates` counts semantic holds in `enforce`.
+
+**What is stored.** The embedding goes in its own table, `dedup_embeddings`, with the user, the context hash, the model version and a `veto_hash`. It is never in an API response or a log line (T6, T7). Rows are kept up to 25 hours, pruned at the same user's next insert and at startup, and purged when the mode is `off`. A failed lookup fails closed, like the exact tier; a failed inference or insert is logged and the request is answered.
+
+**What it costs and how well it works.** Measured on the 225-pair corpus (80 paraphrases, 145 hard negatives), both profiles at the same threshold:
+
+| Threshold | Held paraphrases (TP) | False holds (FP) | Recall |
+|---|---|---|---|
+| 0.95 | 61 | 3 | 0.763 |
+| 0.96 | 57 | 2 | 0.713 (derived from the counts: 57/80) |
+| 0.97 | 48 | 0 | 0.600 |
+| **0.98 (shipped)** | 37 | 0 | 0.4625 |
+| 0.99 | 24 | 0 | 0.300 |
+
+The shipped `DUPLICATE_SEMANTIC_THRESHOLD` is **0.98**: precision 1.00 and none of the 145 hard negatives held, at a recall of **0.4625**. That is a real cost: more than half of the paraphrases in the corpus are not held. By profile at 0.98, `chat` has precision 1.00 and recall 0.361, `code` precision 1.00 and recall 0.789. Lowering the threshold buys recall with false holds, which the shadow report is there to weigh. `DUPLICATE_SEMANTIC_THRESHOLD_CODE` is unset, so `code` (when listed) inherits 0.98. The evaluation is opt-in: see [Testing](testing.md).
+
+Latency (step 4b, p95 against a 30 ms target; Windows 11, Ryzen 7 5700X3D, Python 3.12.10, onnxruntime 1.32.0, local libSQL dev server, 50 runs; not the Linux container's): **8.21 ms at 0 candidates and 9.01 ms at 10 are within target; at the default 200 candidates p95 is 32.88 ms (36.74 ms on a repeat run), which is not.** The cost there is the candidate lookup (about 21 ms p50) and pure-Python dot products (about 5.5 ms); inference itself is about 5 ms. No setting was changed. Lowering `DUPLICATE_SEMANTIC_MAX_CANDIDATES` (to about 100) or vectorising the comparison (see the [roadmap](roadmap.md)) are the levers; an int8 model was considered and is not recommended. The script is `scripts/measure_semantic_latency.py`. The image grows by about 210 MB uncompressed (see [Deployment](deployment.md#semantic-duplicate-tier)).
+
+Full reasoning: [PRD-024](../.agents/PRDs/PRD-024-semantic-duplicates/PRD.md).
+
 ### Multi-turn context
 
 **A chat session is now a conversation the model remembers.** Each send carries the session's earlier exchanges to the model, not just the latest message. The pipeline itself takes a list of messages rather than a string; `POST /query` sends a one-message list and behaves exactly as it did before this release.
