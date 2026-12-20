@@ -7,10 +7,10 @@ type: technical
 priority: high
 complexity: medium
 phase: "3 - Pipeline, shadow first"
-status: todo
+status: in-progress
 labels: [tests, security]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
+plan: .agents/plans/PRD-024-semantic-duplicates/STORY-011-scope-and-off-regression-suites.plan.md
 report: null
 commit: null
 depends_on: [STORY-008, STORY-009]
