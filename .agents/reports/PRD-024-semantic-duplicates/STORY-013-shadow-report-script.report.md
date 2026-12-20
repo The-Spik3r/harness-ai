@@ -3,14 +3,14 @@ story: STORY-013
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-013-shadow-report-script.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: ad75ac5
 status: COMPLETE
 completed: 2026-12-19
 ---
 
 # Implementation Report — STORY-013: semantic shadow report script
 
-**Commit**: `pending`
+**Commit**: `ad75ac5`
 
 ## Summary
 
