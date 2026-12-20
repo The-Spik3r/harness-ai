@@ -7,8 +7,10 @@ import hashlib
 import inspect
 import json
 import math
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +30,9 @@ from app.services.semantic_duplicates import (
 
 TS = "2026-12-19T10:00:00Z"
 ANCHOR = "why is load_users() slow in 3 cases"
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _unit(*components, dim=384):
@@ -289,5 +294,20 @@ def test_semantic_duplicates_is_pure():
     ):
         assert banned not in lowered, banned
     assert "numpy" not in vars(sd)
-    # Importing the module must not have loaded the inference runtime.
-    assert "onnxruntime" not in sys.modules
+    # Importing the module must not load the inference runtime. Checked in a
+    # fresh interpreter (PRD-024 STORY-007 fix): in the suite, the real-model
+    # embedder tests may already have loaded onnxruntime into this process.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, app.services.semantic_duplicates; "
+            "print(sorted(m for m in ('onnxruntime', 'tokenizers', 'numpy') if m in sys.modules))",
+        ],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == "[]", probe.stdout

@@ -265,8 +265,12 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
         "ALTER TABLE action_decisions ADD COLUMN result_flags TEXT",
         "ALTER TABLE action_decisions ADD COLUMN mcp_config_digest TEXT",
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
     assert statements.index(CREATE_AUDIT_LOGS_WRITE_ID_INDEX) > statements.index(
         "ALTER TABLE audit_logs ADD COLUMN write_id TEXT"
