@@ -3,7 +3,7 @@ story: STORY-010
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-010-chat-ui-semantic-hold-bubble.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 353670c
 status: COMPLETE
 completed: 2026-12-19
 ---
