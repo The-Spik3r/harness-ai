@@ -19,6 +19,7 @@ from app.models.schemas import (
     QueryBlockedContextLimitResponse,
     QueryBlockedDuplicateResponse,
     QueryBlockedForbiddenResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedSuspiciousResponse,
     QueryBlockedUsageLimitResponse,
     QuerySuccessResponse,
@@ -112,6 +113,8 @@ QueryPipelineResult = Union[
     QueryBlockedSuspiciousResponse,
     QueryBlockedForbiddenResponse,
     QueryBlockedContextLimitResponse,
+    # PRD-024 D11: mirrors `QueryResponse`, usage-limit stays last.
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedUsageLimitResponse,
 ]
 
@@ -502,6 +505,9 @@ class _Semantic:
     outcome: Optional[str] = None
     match_id: Optional[int] = None
     similarity: Optional[float] = None
+    # Set only on outcome `blocked`: the matched row's timestamp, for the hold's
+    # body. Not a column, so not in `row_fields`.
+    first_query_at: Optional[str] = None
     vector: Any = None
     veto_hash: Optional[str] = None
     context_hash: Optional[str] = None
@@ -525,11 +531,13 @@ def _semantic_step(
     messages: Sequence[Message],
     profile_name: str,
 ) -> _Semantic:
-    """Step 4b (PRD-024 6.1, 6.5, D13): the semantic duplicate decision, shadow only.
+    """Step 4b (PRD-024 6.1, 6.5, D13): the semantic duplicate decision.
 
     Runs after the exact hold missed and before patterns. Off returns NO_SEMANTIC
     before anything else (no key work, no import, no inference, no lookup).
-    `enforce` is decided as `shadow` here; STORY-009 wires the hold.
+    This decides and never writes: a match is `shadow` (answered) or, in
+    `enforce`, `blocked` with the matched row's timestamp, and `run_conversation`
+    writes the hold row (PRD-024 F8, D11).
     `dedup_parts` is computed here, gated, rather than at step 1, so the off path
     stays byte-identical; it cannot fail, because `dedup_key` already validated
     the conversation.
@@ -594,7 +602,16 @@ def _semantic_step(
         model_version=MODEL_VERSION,
     )
     if isinstance(decision, SemanticMatch):
-        # `enforce` is `shadow` until STORY-009: the request is answered.
+        if settings.DUPLICATE_SEMANTIC_MODE == "enforce":
+            # The caller holds the request; the vector stays in the payload but
+            # is never stored for a hold (PRD-024 F8).
+            return _Semantic(
+                outcome="blocked",
+                match_id=decision.audit_id,
+                similarity=decision.similarity,
+                first_query_at=decision.timestamp,
+                **payload,
+            )
         return _Semantic(
             outcome="shadow",
             match_id=decision.audit_id,
@@ -1121,10 +1138,42 @@ def run_conversation(
         )
 
     # Step 4b (PRD-024 6.1): the semantic tier, after the exact hold missed and
-    # before patterns, so a pattern block still wins and still stores its
-    # embedding. Every row from here on carries `semantic.row_fields`; the rows
+    # before patterns (in `shadow` a pattern block still wins and still stores
+    # its embedding; see the hold below). Every row from here on carries `semantic.row_fields`; the rows
     # above it (denials, refusals, the exact hold) leave the columns NULL.
     semantic = _semantic_step(identity, messages, profile_name)
+
+    # In `enforce` a semantic hold wins over a pattern block (PRD step order: 4b
+    # before 5); in `shadow` a pattern block still wins and stores its embedding.
+    # The hold is written like the exact one (same fields, `was_duplicate_blocked`)
+    # plus the semantic columns; it stores no embedding, so it is never a
+    # candidate and never extends the 24 h window (PRD-024 D11, F8).
+    if semantic.outcome == "blocked":
+        log_query(
+            **_route_fields(route),
+            request_id=request_id,
+            streamed_realtime=False,
+            reasoning_shown=False,
+            user_id=identity.user_id,
+            prompt=prompt,
+            device=device,
+            was_duplicate_blocked=True,
+            success=True,
+            session_id=session_id,
+            dedup_key=key,
+            profile=profile_name,
+            ingress=ingress,
+            message_count=message_count,
+            conversation_key=conv_key,
+            streamed=streamed,
+            ignored_params=ignored_params,
+            has_tool_calls=request_has_tool_turns,
+            **semantic.row_fields,
+        )
+        return QueryBlockedSemanticDuplicateResponse(
+            reason="Similar query within 24 hours",
+            first_query_at=semantic.first_query_at,
+        )
 
     # Step 5: patterns, over the whole conversation under the profile's role
     # matrix (PRD-011 Sections 6.1, 6.4, 7/F5). The position is unchanged:

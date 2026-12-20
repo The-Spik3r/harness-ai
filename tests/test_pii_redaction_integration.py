@@ -527,6 +527,8 @@ def test_pre_epic_test_files_are_unmodified_by_this_epic(path):
 #       test_stream_upstream_on_an_anthropic_model_is_incompatible_at_call_time ->
 #         test_stream_upstream_on_an_anthropic_model_streams_through_the_adapter
 _DELIBERATELY_SUPERSEDED_TESTS = {
+    # PRD-024 STORY-009: `enforce` now holds a match (D11); replaced by test_enforce_holds_a_match.
+    "tests/test_semantic_pipeline.py": {"test_enforce_behaves_as_shadow_in_this_story"},
     "tests/test_stream_upstream_seam.py": {
         "test_call_upstream_on_an_anthropic_model_is_incompatible_until_story_005",
         "test_stream_upstream_on_an_anthropic_model_is_incompatible_at_call_time",

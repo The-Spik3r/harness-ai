@@ -55,6 +55,7 @@ from app.services.openrouter_client import OpenRouterError, OpenRouterResult
 from app.services.openrouter_client import call_openrouter as _real_call_openrouter
 from app.services.pii_redactor import PiiRedactorError
 from app.services.usage_limits import UsageLimitError
+from tests._semantic_fakes import fake_embedder  # noqa: F401  (fixture; PRD-024 STORY-009)
 
 _AUTH_USER_ID = "juan@empresa.com"
 _AUTH_TOKEN = "test-user-token"
@@ -164,6 +165,37 @@ def test_duplicate_is_400_duplicate_request(temp_db, upstream, stream):
     )
     assert upstream.calls == [_MODEL]
     assert [row.streamed for row in _rows()] == [False, stream]
+
+
+def test_semantic_duplicate_is_400_semantic_duplicate_request(
+    temp_db, upstream, stream, fake_embedder, monkeypatch
+):
+    # PRD-024 STORY-009: `/v1` is the `code` profile, outside the default list (D6).
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_MODE", "enforce")
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_PROFILES", "chat,code")
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_THRESHOLD", 0.95)
+    assert client.post(_PATH, json=_body("please summarize the quarterly sales report")).status_code == 200
+
+    response = client.post(
+        _PATH, json=_body("the quarterly sales report please summarize", stream=stream)
+    )
+
+    first_query_at = response.json()["error"]["harness"]["first_query_at"]
+    _assert_response(
+        response,
+        _error(
+            400, "invalid_request_error", "semantic_duplicate_request",
+            f"Similar query within 24 hours: similar to a query first seen {first_query_at}",
+            harness={
+                "reason": "Similar query within 24 hours",
+                "first_query_at": first_query_at,
+                "match": "semantic",
+            },
+        ),
+    )
+    assert upstream.calls == [_MODEL]
+    assert [row.streamed for row in _rows()] == [False, stream]
+    assert [row.was_duplicate_blocked for row in _rows()] == [False, True]
 
 
 def test_suspicious_is_400_suspicious_pattern(temp_db, upstream, stream):

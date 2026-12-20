@@ -153,6 +153,21 @@ class QueryBlockedDuplicateResponse(BaseModel):
     first_query_at: str
 
 
+class QueryBlockedSemanticDuplicateResponse(BaseModel):
+    """The semantic duplicate hold (PRD-024 D11, Section 10).
+
+    Deliberately not a subclass of `QueryBlockedDuplicateResponse`: the exact
+    hold's body stays byte-identical, and every consumer that dispatches on the
+    exact type must not catch this one by inheritance. `match` tells a client
+    which tier held the request.
+    """
+
+    status: Literal["BLOCKED"] = "BLOCKED"
+    reason: str
+    first_query_at: str
+    match: Literal["semantic"] = "semantic"
+
+
 class QueryBlockedSuspiciousResponse(BaseModel):
     status: Literal["BLOCKED"] = "BLOCKED"
     reason: str
@@ -234,6 +249,9 @@ QueryResponse = Union[
     QueryBlockedSuspiciousResponse,
     QueryBlockedForbiddenResponse,
     QueryBlockedContextLimitResponse,
+    # PRD-024 D11: before the usage-limit member, which stays last (a PRD-019
+    # guard pins that position); no other member moves.
+    QueryBlockedSemanticDuplicateResponse,
     # Last, so every existing member keeps its position in this plain union.
     QueryBlockedUsageLimitResponse,
 ]

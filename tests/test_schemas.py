@@ -12,6 +12,7 @@ from app.models.schemas import (
     QueryBlockedContextLimitResponse,
     QueryBlockedDuplicateResponse,
     QueryBlockedForbiddenResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedSuspiciousResponse,
     QueryBlockedUsageLimitResponse,
     QueryRequest,
@@ -70,6 +71,28 @@ def test_query_blocked_duplicate_response_shape():
         "reason": "Duplicate query within 24 hours",
         "first_query_at": "2026-07-04T10:30:00Z",
     }
+
+
+def test_query_blocked_semantic_duplicate_response_shape():
+    """PRD-024 Section 10: the key order is status, reason, first_query_at, match."""
+    response = QueryBlockedSemanticDuplicateResponse(
+        reason="Similar query within 24 hours",
+        first_query_at="2026-07-04T10:30:00Z",
+    )
+    assert list(response.model_dump()) == ["status", "reason", "first_query_at", "match"]
+    assert response.model_dump() == {
+        "status": "BLOCKED",
+        "reason": "Similar query within 24 hours",
+        "first_query_at": "2026-07-04T10:30:00Z",
+        "match": "semantic",
+    }
+
+
+def test_the_semantic_hold_is_a_sibling_of_the_exact_hold_not_a_subclass():
+    """D11: the exact hold's body is byte-identical, and it stays a union member."""
+    assert not issubclass(QueryBlockedSemanticDuplicateResponse, QueryBlockedDuplicateResponse)
+    assert "match" not in QueryBlockedDuplicateResponse.model_fields
+    assert QueryBlockedSemanticDuplicateResponse in get_args(QueryResponse)
 
 
 def test_query_blocked_suspicious_response_shape():

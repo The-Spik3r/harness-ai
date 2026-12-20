@@ -41,6 +41,7 @@ from app.models.schemas import (
     QueryBlockedContextLimitResponse,
     QueryBlockedDuplicateResponse,
     QueryBlockedForbiddenResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedSuspiciousResponse,
     QueryBlockedUsageLimitResponse,
     QuerySuccessResponse,
@@ -80,6 +81,8 @@ INVALID_REQUEST = "invalid_request"
 # Section 7.5, one per verdict. `context_length_exceeded` is OpenAI's own
 # spelling, so clients that already handle it (Aider) do.
 DUPLICATE_REQUEST = "duplicate_request"
+# PRD-024 Section 10: the semantic tier's own code, so a client can tell it.
+SEMANTIC_DUPLICATE_REQUEST = "semantic_duplicate_request"
 SUSPICIOUS_PATTERN = "suspicious_pattern"
 CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
 REDACTION_LIMIT_EXCEEDED = "redaction_limit_exceeded"
@@ -724,6 +727,7 @@ QueryBlockedResponse = Union[
     QueryBlockedSuspiciousResponse,
     QueryBlockedForbiddenResponse,
     QueryBlockedContextLimitResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedUsageLimitResponse,
 ]
 
@@ -737,6 +741,10 @@ _VERDICTS: Mapping[type, Tuple[int, str, str, Callable[[Any], str]]] = {
     QueryBlockedDuplicateResponse: (
         400, "invalid_request_error", DUPLICATE_REQUEST,
         lambda r: f"first seen {r.first_query_at}",
+    ),
+    QueryBlockedSemanticDuplicateResponse: (
+        400, "invalid_request_error", SEMANTIC_DUPLICATE_REQUEST,
+        lambda r: f"similar to a query first seen {r.first_query_at}",
     ),
     QueryBlockedSuspiciousResponse: (
         400, "invalid_request_error", SUSPICIOUS_PATTERN,
