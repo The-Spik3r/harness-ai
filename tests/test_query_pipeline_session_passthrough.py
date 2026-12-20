@@ -499,8 +499,9 @@ def test_every_log_query_call_site_in_the_pipeline_passes_session_id():
     # pattern flag arm, which carries both keys. Ten since PRD-012 STORY-010
     # added the redaction_characters arm (D4), which carries both keys too.
     # Eleven since PRD-013 STORY-011 added the usage-limit arm (step 2c, D6),
-    # which carries both keys too. Raise it again with the twelfth.
-    assert len(calls) == 11, f"expected eleven log_query call sites, found {len(calls)}"
+    # which carries both keys too. Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce),
+    # which carries both keys too. Raise it again with the thirteenth.
+    assert len(calls) == 12, f"expected twelve log_query call sites, found {len(calls)}"
 
     missing = [call for call in calls if "session_id=session_id" not in call]
     assert missing == [], f"log_query call sites not passing session_id: {missing}"

@@ -404,6 +404,7 @@ def test_every_log_query_call_in_the_pipeline_passes_the_route_fields():
     source = _PIPELINE.read_text(encoding="utf-8")
     calls = [m.start() for m in re.finditer(r"\blog_query\(", source)]
     # The import line has no "(": 11 call sites plus `_deny`'s, one `def _deny` helper.
-    assert len(calls) == 11, len(calls)
+    # Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
+    assert len(calls) == 12, len(calls)
     for start in calls:
         assert "_route_fields(route)" in source[start:start + 120], source[start:start + 80]
