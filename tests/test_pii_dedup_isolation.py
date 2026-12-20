@@ -19,6 +19,7 @@ import app.services.audit_logger as audit_logger
 import app.services.duplicate_checker as duplicate_checker
 import app.services.pattern_detector as pattern_detector
 import app.services.query_pipeline as query_pipeline
+import app.services.semantic_duplicates as semantic_duplicates
 from app.services.duplicate_checker import (
     DuplicateCheckResult,
     check_duplicate,
@@ -235,6 +236,14 @@ def test_duplicate_checker_has_no_redaction_dependency():
     assert "redact" not in source
     assert "presidio" not in source
     assert set(vars(duplicate_checker)) & {"redact", "pii_redactor", "PiiRedactorError"} == set()
+
+    # PRD-024 STORY-006: the semantic tier is embedded from raw text and must not
+    # grow a redaction dependency either.
+    semantic_source = inspect.getsource(semantic_duplicates).lower()
+
+    assert "pii" not in semantic_source
+    assert "redact" not in semantic_source
+    assert "presidio" not in semantic_source
 
 
 def test_hash_prompt_is_plain_sha256_of_utf8_text():

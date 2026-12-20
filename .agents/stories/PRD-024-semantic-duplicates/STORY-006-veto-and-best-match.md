@@ -7,12 +7,12 @@ type: feature
 priority: high
 complexity: medium
 phase: "2 - Storage and matching"
-status: todo
+status: done
 labels: [backend, matching]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-006-veto-and-best-match.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-006-veto-and-best-match.report.md
+commit: pending
 depends_on: []
 blocks: [STORY-008, STORY-012]
 skills: []
