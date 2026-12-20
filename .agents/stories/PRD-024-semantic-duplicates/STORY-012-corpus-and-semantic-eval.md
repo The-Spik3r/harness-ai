@@ -7,12 +7,12 @@ type: technical
 priority: high
 complexity: medium
 phase: "4 - Evaluate, report, document"
-status: in-progress
+status: done
 labels: [tests, evaluation]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: .agents/plans/PRD-024-semantic-duplicates/STORY-012-corpus-and-semantic-eval.plan.md
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-012-corpus-and-semantic-eval.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-012-corpus-and-semantic-eval.report.md
+commit: 74e5c79
 depends_on: [STORY-001, STORY-006, STORY-007]
 blocks: [STORY-015]
 skills: []

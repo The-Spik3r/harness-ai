@@ -3,7 +3,7 @@ story: STORY-012
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-012-corpus-and-semantic-eval.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: 74e5c79
 status: COMPLETE
 completed: 2026-12-20
 ---
@@ -11,7 +11,7 @@ completed: 2026-12-20
 # Implementation Report — STORY-012: Full evaluation corpus and the semantic_eval precision gate
 
 **Plan**: `.agents/plans/PRD-024-semantic-duplicates/completed/STORY-012-corpus-and-semantic-eval.plan.md`
-**Commit**: `pending`
+**Commit**: `74e5c79`
 
 ## Summary
 
