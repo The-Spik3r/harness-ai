@@ -38,6 +38,7 @@ As a security admin, I want a report of the requests shadow mode would have held
 - Follow the shape and CLI style of an existing script in `scripts/` that reads the DB (e.g. `scripts/measure_usage_latency.py` or another reporting script).
 - If the row's profile is not stored on `audit_logs`, find what is (ingress/profile column) and derive the per-profile threshold from it; document the choice.
 - Tests: `tests/test_semantic_shadow_report.py` against `temp_db` rows.
+- Orchestrator decision (STORY-008): `below` rows carry `semantic_match_id`/`semantic_similarity` (best survivor, else best vetoed); `error`/`skipped_*`/`no_candidates` carry neither. A fallback chain's failed attempts and its success row share the same `semantic_*` values (one decision per request), so count requests, not rows, or filter to the final row.
 
 ## Dependencies
 

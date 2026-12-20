@@ -40,6 +40,7 @@ As an end user, I want an obvious rephrasing of a question I was just answered t
 - The hold row goes through the same refusal-row helper the exact hold uses, with the semantic fields set.
 - Check any OpenAPI/schema snapshot tests and the chat UI's union handling: the chat UI bubble is STORY-010, but this story must not break the chat UI (an unknown result type must not crash it; verify with its existing tests).
 - Tests: extend `tests/test_semantic_pipeline.py`; `/v1` door tests beside the existing `duplicate_request` ones.
+- Orchestrator decision (STORY-008): step 4b is `_semantic_step(identity, messages, profile_name) -> _Semantic` in `app/services/query_pipeline.py`, called right after the exact hold; `enforce` currently returns outcome `shadow` at the `SemanticMatch` branch (comment cites STORY-009). Wire the hold there: outcome `blocked`, a hold row written through the same `log_query` + `**semantic.row_fields` pattern, and NO `_store_embedding` for the hold row (AC: never for holds). `_store_embedding` runs only after the pattern-block row and the step-8 success row. The AST guard `test_every_log_query_after_step_4b_passes_the_semantic_fields` asserts 10 `log_query` sites in `run_conversation`, 7 after 4b: a new hold row changes those counts. `dedup_parts` is computed inside the gated step, not at step 1. `AuditRef` now has `timestamp` (compare=False).
 
 ## Dependencies
 

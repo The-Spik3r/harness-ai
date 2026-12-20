@@ -42,6 +42,7 @@ As a security admin, I want a labelled corpus and a test that runs the real mode
 - Run `-m semantic_eval` locally once for the report (it needs the model; `scripts/fetch_semantic_model.py`, STORY-007).
 
 - Orchestrator note (STORY-001 spike): the seed has only 5 long-prefix and 5 entity-swap pairs and 3 `code` pairs; weight the additions toward those classes and the `code` profile (measure 0.97 for `code`). An AWS/Azure-style product swap scored above 0.92 on the seed: watch the entity class for OD4.
+- Orchestrator decision (STORY-008): `below` rows also carry `semantic_match_id`/`semantic_similarity` (the best survivor, else best vetoed), as do `vetoed` and `shadow`/`blocked`. PRD 6.5's table lists only blocked/shadow/vetoed: the docs must name `below` too. `error` and `skipped_*` rows carry neither.
 
 ## Dependencies
 
