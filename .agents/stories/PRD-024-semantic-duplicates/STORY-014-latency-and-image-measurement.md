@@ -7,17 +7,17 @@ type: technical
 priority: medium
 complexity: small
 phase: "4 - Evaluate, report, document"
-status: todo
+status: done
 labels: [scripts, performance, docker]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-014-latency-and-image-measurement.plan.md
+report: .agents/reports/PRD-024-semantic-duplicates/STORY-014-latency-and-image-measurement.report.md
+commit: pending
 depends_on: [STORY-001, STORY-007, STORY-008]
 blocks: [STORY-015]
 skills: []
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # STORY-014: scripts/measure_semantic_latency.py and the measured latency and image-size figures
