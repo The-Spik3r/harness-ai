@@ -1517,3 +1517,25 @@ def test_the_estimated_tokens_unit_reads_as_an_estimate():
     assert CONTEXT_LIMIT_DETAIL_TEMPLATE.format(unit=unit, actual=31000, maximum=8192) == (
         "estimated length 31000 of 8192"
     )
+
+
+def test_semantic_duplicate_copy_prd_024_f8():
+    """PRD-024 F8: the semantic hold's four strings, the F8 wording, and the
+    placeholders the formatter fills."""
+    from chat_ui.chat_ui.copy import (
+        SEMANTIC_DUPLICATE_CHANGE_NOTICE,
+        SEMANTIC_DUPLICATE_FALLBACK_TEXT,
+        SEMANTIC_DUPLICATE_RELATIVE_TIME_TEMPLATE,
+        SEMANTIC_DUPLICATE_UNPARSEABLE_TEMPLATE,
+    )
+
+    assert SEMANTIC_DUPLICATE_RELATIVE_TIME_TEMPLATE == (
+        "Very close to a question you asked {relative} ({absolute})."
+    )
+    assert SEMANTIC_DUPLICATE_CHANGE_NOTICE == (
+        "If you're asking something different, say what's different \u2014 a name, a number, a file."
+    )
+    assert SEMANTIC_DUPLICATE_FALLBACK_TEXT
+    assert "{absolute}" in SEMANTIC_DUPLICATE_UNPARSEABLE_TEMPLATE
+    # The exact hold's constants are untouched by this story.
+    assert DUPLICATE_CHANGE_NOTICE == "Change the wording before you send it again."

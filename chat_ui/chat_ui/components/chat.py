@@ -12,6 +12,7 @@ from chat_ui.components.bubbles import (
     render_injection,
     render_internal_error,
     render_pending_indicator,
+    render_semantic_duplicate,
     render_upstream_error,
     render_usage_limit,
     render_user,
@@ -32,12 +33,16 @@ def message_bubble(message, index=None) -> rx.Component:
 
     PRD-013 STORY-014's `usage_limit` was the eighth, one more arm again, and
     it sits beside `context_limit` for the same reason: a `BLOCKED` refusal,
-    not a fault."""
+    not a fault.
+
+    PRD-024 STORY-010's `semantic_duplicate` is one more arm, beside
+    `duplicate`: the same held card with the near-duplicate wording."""
     return rx.match(
         message.kind,
         ("user", render_user(message)),
         ("assistant", render_assistant(message, index)),
         ("duplicate", render_duplicate(message)),
+        ("semantic_duplicate", render_semantic_duplicate(message)),
         ("injection", render_injection(message)),
         ("forbidden", render_forbidden(message)),
         ("context_limit", render_context_limit(message)),

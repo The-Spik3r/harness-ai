@@ -170,6 +170,20 @@ DUPLICATE_RELATIVE_TIME_TEMPLATE = "Already sent {relative} ({absolute})"
 DUPLICATE_WINDOW_RELEASE_TEMPLATE = "24h window releases at {release}"
 DUPLICATE_FALLBACK_TEXT = "Already submitted recently."
 DUPLICATE_UNPARSEABLE_TEMPLATE = "Already sent at {absolute}"
+# PRD-024 F8: the semantic hold ("very close", not "already sent"). The notice
+# names what makes the retry work; the 24h window line is shared with the exact
+# hold (DUPLICATE_WINDOW_RELEASE_TEMPLATE). The last two are the empty and
+# unparseable first_query_at fallbacks, the pair the exact hold already has.
+SEMANTIC_DUPLICATE_RELATIVE_TIME_TEMPLATE = (
+    "Very close to a question you asked {relative} ({absolute})."
+)
+SEMANTIC_DUPLICATE_CHANGE_NOTICE = (
+    "If you're asking something different, say what's different \u2014 a name, a number, a file."
+)
+SEMANTIC_DUPLICATE_FALLBACK_TEXT = "Very close to a question you asked recently."
+SEMANTIC_DUPLICATE_UNPARSEABLE_TEMPLATE = (
+    "Very close to a question you asked at {absolute}."
+)
 
 # --- Block and failure cards --------------------------------------------
 INJECTION_PATTERN_LABEL = "Matched pattern"

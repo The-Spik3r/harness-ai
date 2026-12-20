@@ -7,10 +7,10 @@ type: feature
 priority: medium
 complexity: small
 phase: "3 - Pipeline, shadow first"
-status: todo
+status: in-progress
 labels: [chat-ui, copy]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
+plan: .agents/plans/PRD-024-semantic-duplicates/STORY-010-chat-ui-semantic-hold-bubble.plan.md
 report: null
 commit: null
 depends_on: [STORY-009]

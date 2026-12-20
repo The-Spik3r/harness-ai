@@ -270,6 +270,25 @@ def render_assistant(message, index=None) -> rx.Component:
 def render_duplicate(message) -> rx.Component:
     """Held, not rejected. The relative-time and window lines are precomputed
     by formatting.format_duplicate_info."""
+    return _render_held(
+        message,
+        notice=copy.DUPLICATE_CHANGE_NOTICE,
+        fallback=copy.DUPLICATE_FALLBACK_TEXT,
+    )
+
+
+def render_semantic_duplicate(message) -> rx.Component:
+    """PRD-024 F8: the same held card for a near-duplicate. Same tag, ink and
+    action as the exact hold; only the notice and the fallback line differ."""
+    return _render_held(
+        message,
+        notice=copy.SEMANTIC_DUPLICATE_CHANGE_NOTICE,
+        fallback=copy.SEMANTIC_DUPLICATE_FALLBACK_TEXT,
+    )
+
+
+def _render_held(message, *, notice: str, fallback: str) -> rx.Component:
+    """The one held card both duplicate kinds share (PRD-024 STORY-010)."""
     ink, tint = theme.INK_HELD, theme.TINT_HELD
     return _entry(
         message,
@@ -284,9 +303,7 @@ def render_duplicate(message) -> rx.Component:
                 _evidence(
                     message.duplicate_relative_info, color=ink, margin_top="0.5rem"
                 ),
-                _evidence(
-                    copy.DUPLICATE_FALLBACK_TEXT, color=ink, margin_top="0.5rem"
-                ),
+                _evidence(fallback, color=ink, margin_top="0.5rem"),
             ),
             rx.cond(
                 message.duplicate_release_info != "",
@@ -294,7 +311,7 @@ def render_duplicate(message) -> rx.Component:
                 rx.fragment(),
             ),
             rx.box(
-                copy.DUPLICATE_CHANGE_NOTICE,
+                notice,
                 font_family=theme.FONT_BODY,
                 font_size=theme.TEXT_DATA,
                 color=ink,
