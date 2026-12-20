@@ -12,7 +12,7 @@ labels: [backend, db, retention]
 epic_branch: epic/PRD-024-semantic-duplicates
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-005-embedding-insert-prune-purge.plan.md
 report: .agents/reports/PRD-024-semantic-duplicates/STORY-005-embedding-insert-prune-purge.report.md
-commit: null
+commit: a639c67
 depends_on: [STORY-004]
 blocks: [STORY-008]
 skills: []

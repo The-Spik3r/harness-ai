@@ -3,7 +3,7 @@ story: STORY-005
 prd: PRD-024
 plan: .agents/plans/PRD-024-semantic-duplicates/completed/STORY-005-embedding-insert-prune-purge.plan.md
 epic_branch: epic/PRD-024-semantic-duplicates
-commit: pending
+commit: a639c67
 status: COMPLETE
 completed: 2026-12-19
 ---
