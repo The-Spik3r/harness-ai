@@ -715,6 +715,25 @@ class Candidate:
     veto_hash: str
 
 
+@dataclass(frozen=True)
+class SemanticShadowRow:
+    """One request the semantic tier flagged `shadow` or `vetoed`, with the
+    matched row's preview, as list_semantic_shadow_rows() reads it (PRD-024
+    Section 4, F7). Previews are the stored (redacted) `prompt_preview`; the
+    embedding and `veto_hash` are never read.
+    """
+
+    audit_id: int
+    timestamp: str
+    user_id: str
+    profile: Optional[str]
+    outcome: str
+    similarity: Optional[float]
+    match_id: Optional[int]
+    prompt_preview: Optional[str]
+    match_preview: Optional[str]
+
+
 @dataclass
 class User:
     user_id: str

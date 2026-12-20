@@ -7,10 +7,10 @@ type: feature
 priority: medium
 complexity: small
 phase: "4 - Evaluate, report, document"
-status: todo
+status: in-progress
 labels: [scripts, admin]
 epic_branch: epic/PRD-024-semantic-duplicates
-plan: null
+plan: .agents/plans/PRD-024-semantic-duplicates/STORY-013-shadow-report-script.plan.md
 report: null
 commit: null
 depends_on: [STORY-004, STORY-008]

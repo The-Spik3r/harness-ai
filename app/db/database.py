@@ -64,6 +64,7 @@ from app.db.models import (
     AuditLog,
     Candidate,
     ChatSession,
+    SemanticShadowRow,
     StoredMessage,
     UsageAdmission,
     UsageDay,
@@ -1882,6 +1883,63 @@ def find_semantic_candidates(
         ]
 
     return _unit_of_work("find_semantic_candidates", StatementKind.READ, _op)
+
+
+def list_semantic_shadow_rows(
+    since: Optional[str] = None, until: Optional[str] = None
+) -> list[SemanticShadowRow]:
+    """Requests the semantic tier recorded as `shadow` or `vetoed` (PRD-024 F7).
+
+    One row per request: a fallback chain writes one audit row per attempt, all
+    with the same `semantic_*` values, so only the highest `id` of a
+    `request_id`'s flagged rows is kept (the window is not applied inside the
+    subquery, so a chain straddling `since` is still counted once). Rows with no
+    `request_id` are each their own request. `since` is inclusive and `until`
+    exclusive, compared as text against the stored `...Z` timestamps. The
+    matched row's preview comes from a LEFT JOIN: a matched row that is gone
+    yields `match_preview=None`. Embeddings and `veto_hash` are never read.
+    """
+    clauses = ["a.semantic_outcome IN ('shadow', 'vetoed')"]
+    params: list[str] = []
+    if since is not None:
+        clauses.append("a.timestamp >= ?")
+        params.append(since)
+    if until is not None:
+        clauses.append("a.timestamp < ?")
+        params.append(until)
+    clauses.append(
+        "(a.request_id IS NULL OR a.id = (SELECT MAX(x.id) FROM audit_logs x "
+        "WHERE x.request_id = a.request_id "
+        "AND x.semantic_outcome IN ('shadow', 'vetoed')))"
+    )
+    where = " AND ".join(clauses)
+
+    def _op(conn: _Connection) -> list[SemanticShadowRow]:
+        rows = conn.execute(
+            "SELECT a.id, a.timestamp, a.user_id, a.profile, "
+            "a.semantic_outcome, a.semantic_similarity, a.semantic_match_id, "
+            "a.prompt_preview, m.prompt_preview AS match_preview "
+            "FROM audit_logs a LEFT JOIN audit_logs m "
+            "ON m.id = a.semantic_match_id "
+            f"WHERE {where} ORDER BY a.timestamp, a.id",
+            tuple(params),
+        ).fetchall()
+        return [
+            SemanticShadowRow(
+                audit_id=row["id"],
+                timestamp=row["timestamp"],
+                user_id=row["user_id"],
+                profile=row["profile"],
+                outcome=row["semantic_outcome"],
+                similarity=row["semantic_similarity"],
+                match_id=row["semantic_match_id"],
+                prompt_preview=row["prompt_preview"],
+                match_preview=row["match_preview"],
+            )
+            for row in rows
+        ]
+
+    return _unit_of_work("list_semantic_shadow_rows", StatementKind.READ, _op)
 
 
 def insert_dedup_embedding(
