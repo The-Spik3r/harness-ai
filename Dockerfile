@@ -63,6 +63,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m spacy download en_core_web_lg \
     && rm -rf /root/.cache/pip
 
+# PRD-024 F2: the semantic-duplicate model (ONNX + tokenizer, ~90 MB) is baked in at
+# build time, like the spaCy model, so the container never downloads at startup. Only
+# the stdlib pins and the fetch script are copied first, so a code edit does not rerun
+# the download. /opt, not /app/models: a local models/ copied by `COPY . .` must not shadow it.
+COPY app/services/semantic_model.py app/services/semantic_model.py
+COPY scripts/fetch_semantic_model.py scripts/fetch_semantic_model.py
+RUN python scripts/fetch_semantic_model.py --dir /opt/models/minilm-l6-v2
+ENV DUPLICATE_SEMANTIC_MODEL_DIR=/opt/models/minilm-l6-v2
+
 COPY . .
 COPY --from=builder /srv /srv
 COPY Caddyfile /app/Caddyfile

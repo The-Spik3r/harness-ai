@@ -235,6 +235,10 @@ def _sweep_cases() -> list[dict]:
             values = ["", "flag", "block", "x"] + ([None] if optional else [])
         elif base is int:
             values = [0, 1] + ([None] if optional else [])
+        elif base is float:
+            # PRD-024 STORY-004: first float AuditLog field (semantic_similarity);
+            # the sweep's "no rule" failure is the hook for this.
+            values = [0.9375] + ([None] if optional else [])
         else:
             pytest.fail(f"the field sweep has no rule for AuditLog.{field.name}: {hint}")
         cases += [{field.name: v} for v in values]

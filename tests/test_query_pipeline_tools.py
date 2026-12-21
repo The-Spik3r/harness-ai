@@ -781,10 +781,12 @@ def test_deny_requires_has_tool_calls():
 
 
 def test_every_log_query_site_passes_has_tool_calls():
-    """D19: eleven `log_query` sites in the module, each states `has_tool_calls=` (record() is not one)."""
+    """D19: twelve `log_query` sites in the module, each states `has_tool_calls=` (record() is not one).
+
+    Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce)."""
     sources = _log_query_call_sources(inspect.getsource(query_pipeline))
 
-    assert len(sources) == 11
+    assert len(sources) == 12
     assert all("has_tool_calls=" in source for source in sources)
 
 

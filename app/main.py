@@ -28,6 +28,13 @@ async def lifespan(app: FastAPI):
     provider_registry.load()
     # PRD-022 STORY-009: after the registry, whose catalogue the chains resolve against.
     chain_config.load()
+    # PRD-024 F2, D10: a missing or corrupt model stops the boot like a malformed config
+    # file. Off imports nothing: the embedder (and onnxruntime) are never loaded. Before
+    # the bootstrap guard and the journal, so a refused boot leaks neither.
+    if settings.DUPLICATE_SEMANTIC_MODE != "off":
+        from app.services import embedder
+
+        embedder.warm_up(settings.DUPLICATE_SEMANTIC_MODEL_DIR)
     authz.check_bootstrap()
     # PRD-018 D11/D17: the journal opens only after init_db() succeeded and every
     # fail-fast check passed, so a refused startup leaks no journal or thread.

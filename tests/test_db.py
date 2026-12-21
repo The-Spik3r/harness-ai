@@ -1110,6 +1110,10 @@ def test_schema_has_no_ip_or_location_column(temp_db):
         "skipped_providers",
         "cache_read_tokens",
         "cache_write_tokens",
+        # PRD-024 STORY-004 (D4): the semantic tier's verdict columns.
+        "semantic_outcome",
+        "semantic_match_id",
+        "semantic_similarity",
     }
     assert set(columns) == expected
     # PRD-022 D10 (STORY-003): "ip" matched as a word, not a substring -- the
@@ -2306,7 +2310,9 @@ def test_audit_log_carries_session_id_without_breaking_construction():
     # STORY-009 (F7) four delivery columns, and PRD-022 STORY-003 (D10) seven
     # request-trail and cache columns. The claim is unchanged: the surrogate
     # key stays the trailing field.
-    assert names[-32:] == [
+    # PRD-024 STORY-004 (D4): three semantic_* fields follow cache_write_tokens,
+    # before id, so [-32:] -> [-35:].
+    assert names[-35:] == [
         "session_id", "dedup_key", "pattern_role", "pattern_action", "profile",
         "ingress", "message_count", "input_tokens", "output_tokens",
         "streamed", "has_tool_calls", "conversation_key", "limit_exceeded",
@@ -2316,7 +2322,8 @@ def test_audit_log_carries_session_id_without_breaking_construction():
         "streamed_realtime", "reasoning_shown", "stream_redaction_divergence",
         "completion_id",
         "request_id", "attempt", "route_model", "fallback_reason",
-        "skipped_providers", "cache_read_tokens", "cache_write_tokens", "id",
+        "skipped_providers", "cache_read_tokens", "cache_write_tokens",
+        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
     ]
 
 
@@ -3052,9 +3059,11 @@ def test_the_prd013_columns_are_declared_last_and_in_order():
     PRD-020 STORY-006 (D13) appended five provider columns after that, and
     PRD-021 STORY-009 (F7) four delivery columns, so they are the eight before
     the last eleven. PRD-022 STORY-003 (D10) appended seven more: the eight
-    are now before the last eighteen ([-19:-11] -> [-26:-18])."""
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-26:-18] == list(_PRD013_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-26:-18] == list(_PRD013_COLUMNS)
+    are now before the last eighteen ([-19:-11] -> [-26:-18]).
+    PRD-024 STORY-004 (D4) appended three semantic_* columns: [-26:-18] ->
+    [-29:-21]."""
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-29:-21] == list(_PRD013_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-29:-21] == list(_PRD013_COLUMNS)
 
 
 @pytest.mark.parametrize("name", list(_PRD013_COLUMNS))
@@ -3110,9 +3119,17 @@ def test_init_db_migrates_a_pre_prd013_database(uninitialized_db, db_connect, mo
         "ALTER TABLE audit_logs ADD COLUMN skipped_providers TEXT",
         "ALTER TABLE audit_logs ADD COLUMN cache_read_tokens INTEGER",
         "ALTER TABLE audit_logs ADD COLUMN cache_write_tokens INTEGER",
+        # PRD-024 STORY-004 (D4): the three semantic_* columns follow it.
+        "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
+        "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not sql.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for sql in statements
     ), statements
 
     statements.clear()
@@ -3125,7 +3142,7 @@ def test_init_db_migrates_a_pre_prd013_database(uninitialized_db, db_connect, mo
         raw = conn.execute(
             f"SELECT {', '.join(_PRD013_COLUMNS)} FROM audit_logs ORDER BY id"
         ).fetchall()
-    assert len(columns) == 50  # PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
+    assert len(columns) == 53  # PRD-024 STORY-004 (D4): + three semantic_* columns; PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
     for name in _PRD013_COLUMNS:
         assert columns.count(name) == 1, f"{name} present {columns.count(name)} times"
 
@@ -3272,9 +3289,12 @@ def test_audit_log_carries_the_prd013_fields_without_breaking_construction():
     # PRD-021 STORY-009 (F7): four delivery fields follow them, before id.
     # PRD-022 STORY-003 (D10): seven request-trail and cache fields follow
     # those, before id ([-20:] -> [-27:]).
-    assert names[-27:] == [
+    # PRD-024 STORY-004 (D4): three semantic_* fields follow, before id
+    # ([-27:] -> [-30:]).
+    assert names[-30:] == [
         *_PRD013_COLUMNS, "ignored_params", "write_id", *_PRD020_COLUMNS,
-        *_PRD021_COLUMNS, *_PRD022_COLUMNS, "id",
+        *_PRD021_COLUMNS, *_PRD022_COLUMNS,
+        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
     ]
 
 
@@ -3347,8 +3367,9 @@ def test_audit_logs_declares_ignored_params_in_both_places_last():
     # PRD-020 STORY-006 (D13): the five provider columns follow write_id.
     # PRD-021 STORY-009 (F7): and four delivery columns follow those.
     # PRD-022 STORY-003 (D10): seven more follow, so [-11] -> [-18].
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-18] == "ignored_params"
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-18] == "ignored_params"
+    # PRD-024 STORY-004 (D4): three semantic_* columns follow, [-18] -> [-21].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-21] == "ignored_params"
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-21] == "ignored_params"
 
 
 def test_init_db_creates_ignored_params_as_nullable_text(temp_db):
@@ -3391,9 +3412,17 @@ def test_init_db_migrates_a_pre_prd015_database(uninitialized_db, db_connect, mo
         "ALTER TABLE audit_logs ADD COLUMN skipped_providers TEXT",
         "ALTER TABLE audit_logs ADD COLUMN cache_read_tokens INTEGER",
         "ALTER TABLE audit_logs ADD COLUMN cache_write_tokens INTEGER",
+        # PRD-024 STORY-004 (D4): the three semantic_* columns follow it.
+        "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
+        "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not sql.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for sql in statements
     ), statements
 
     statements.clear()
@@ -3404,7 +3433,7 @@ def test_init_db_migrates_a_pre_prd015_database(uninitialized_db, db_connect, mo
     with get_connection() as conn:
         columns = _column_names(conn, "audit_logs")
         raw = conn.execute("SELECT ignored_params FROM audit_logs").fetchall()
-    assert len(columns) == 50  # PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
+    assert len(columns) == 53  # PRD-024 STORY-004 (D4): + three semantic_* columns; PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
     assert columns.count("ignored_params") == 1
     assert [row["ignored_params"] for row in raw] == [None]
 
@@ -5341,8 +5370,10 @@ def test_the_prd020_columns_are_declared_last_and_in_order():
     # PRD-020 block is the five just before the last four.
     # PRD-022 STORY-003 (D10): seven more follow those four, so [-9:-4] ->
     # [-16:-11].
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-16:-11] == list(_PRD020_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-16:-11] == list(_PRD020_COLUMNS)
+    # PRD-024 STORY-004 (D4): three semantic_* columns follow, [-16:-11] ->
+    # [-19:-14].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-19:-14] == list(_PRD020_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-19:-14] == list(_PRD020_COLUMNS)
 
 
 @pytest.mark.parametrize("name", list(_PRD020_COLUMNS))
@@ -5371,12 +5402,17 @@ def test_init_db_converges_an_older_database_to_the_prd020_columns(
 
     # PRD-021 STORY-009 (F7): the four delivery ALTERs now follow PRD-020's five.
     # PRD-022 STORY-003 (D10): seven ALTERs follow the four, so [-9:-4] -> [-16:-11].
-    assert [s for s in statements if "ADD COLUMN" in s.upper()][-16:-11] == [
+    # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-16:-11] -> [-19:-14].
+    assert [s for s in statements if "ADD COLUMN" in s.upper()][-19:-14] == [
         f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
         for name, ddl in _PRD020_COLUMNS.items()
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
 
     statements.clear()
@@ -5491,9 +5527,11 @@ def test_the_prd021_columns_are_declared_last_and_in_order():
     # PRD-022 STORY-003 (D10) appends seven columns after these four, so the
     # positional anchors move by seven: the same order claim, re-anchored
     # ([-4:] -> [-11:-7], [-5] -> [-12]). PRD-022's own block checks the tail.
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-11:-7] == list(_PRD021_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-11:-7] == list(_PRD021_COLUMNS)
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-12] == "usage_estimated"
+    # PRD-024 STORY-004 (D4): three semantic_* columns follow PRD-022's seven,
+    # so [-11:-7] -> [-14:-10] and [-12] -> [-15].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-14:-10] == list(_PRD021_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-14:-10] == list(_PRD021_COLUMNS)
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-15] == "usage_estimated"
 
 
 @pytest.mark.parametrize("name", list(_PRD021_COLUMNS))
@@ -5522,12 +5560,17 @@ def test_init_db_converges_an_older_database_to_the_prd021_columns(
     init_db()
 
     # PRD-022 STORY-003 (D10): seven ALTERs follow these four; [-4:] -> [-11:-7].
-    assert [s for s in statements if "ADD COLUMN" in s.upper()][-11:-7] == [
+    # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-11:-7] -> [-14:-10].
+    assert [s for s in statements if "ADD COLUMN" in s.upper()][-14:-10] == [
         f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
         for name, ddl in _PRD021_COLUMNS.items()
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
 
     statements.clear()
@@ -5659,11 +5702,16 @@ def test_audit_logs_declares_each_prd022_column_in_both_places(name, ddl):
 def test_the_prd022_columns_are_declared_last_and_in_order():
     """AC 1: after PRD-021's four (streamed_realtime ... completion_id), last
     in both lists and in the dataclass (before `id`)."""
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-7:] == list(_PRD022_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-7:] == list(_PRD022_COLUMNS)
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-8] == "completion_id"
+    # PRD-024 STORY-004 (D4): three semantic_* columns follow PRD-022's seven,
+    # so the PRD-022 block is [-10:-3] ([-7:] -> [-10:-3], [-8] -> [-11]).
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-10:-3] == list(_PRD022_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-10:-3] == list(_PRD022_COLUMNS)
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-11] == "completion_id"
     names = [field.name for field in dataclasses.fields(AuditLog)]
-    assert names[-8:] == [*_PRD022_COLUMNS, "id"]
+    assert names[-11:] == [
+        *_PRD022_COLUMNS, "semantic_outcome", "semantic_match_id",
+        "semantic_similarity", "id",
+    ]
 
 
 @pytest.mark.parametrize("name", list(_PRD022_COLUMNS))
@@ -5687,12 +5735,17 @@ def test_init_db_converges_an_older_database_to_the_prd022_columns(
 
     init_db()
 
-    assert [s for s in statements if "ADD COLUMN" in s.upper()][-7:] == [
+    # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-7:] -> [-10:-3].
+    assert [s for s in statements if "ADD COLUMN" in s.upper()][-10:-3] == [
         f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
         for name, ddl in _PRD022_COLUMNS.items()
     ]
+    # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
+    # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
     assert not any(
-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for s in statements
+        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        and not s.lstrip().upper().startswith("DELETE FROM DEDUP_EMBEDDINGS")
+        for s in statements
     ), statements
 
     statements.clear()

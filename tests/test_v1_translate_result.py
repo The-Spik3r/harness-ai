@@ -26,6 +26,7 @@ from app.models.schemas import (
     QueryBlockedContextLimitResponse,
     QueryBlockedDuplicateResponse,
     QueryBlockedForbiddenResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedSuspiciousResponse,
     QueryBlockedUsageLimitResponse,
     QuerySuccessResponse,
@@ -254,6 +255,14 @@ _VERDICT_CASES = [
         ),
         400, "invalid_request_error", "duplicate_request",
         "Duplicate query within 24 hours: first seen 2026-10-21T09:00:00Z",
+    ),
+    (
+        # PRD-024 Section 10: the semantic hold has its own code and message.
+        QueryBlockedSemanticDuplicateResponse(
+            reason="Similar query within 24 hours", first_query_at="2026-10-21T09:00:00Z"
+        ),
+        400, "invalid_request_error", "semantic_duplicate_request",
+        "Similar query within 24 hours: similar to a query first seen 2026-10-21T09:00:00Z",
     ),
     (
         QueryBlockedSuspiciousResponse(

@@ -1,0 +1,1445 @@
+# PRD-024 STORY-001 / F6: corpus for the semantic duplicate tier. STORY-001 wrote the 60 seed pairs;
+# STORY-012 grows it to the full >= 200 pair evaluation corpus (the section headers carry the counts).
+# Schema: a list of {a, b, label, profile, class, note}.
+#   label  hold   = the second request must be held as a duplicate of the first
+#          answer = a different request, it must be answered (a hold is a false positive)
+#   class  hard-negative class (identifier, number, quote, negation, entity, language,
+#          scope, long-prefix) or paraphrase. Hard negatives are always label: answer.
+# Scored with the real ONNX model by STORY-001 (seed) and by tests/test_semantic_eval.py (STORY-012).
+# Every hard negative states in `note` why it must be answered and which veto rule should catch it
+# (or that it is expected to survive the veto, so only the threshold keeps it apart).
+# Texts are invented for the corpus; none comes from a user or from audit data.
+
+# ---- identifier (6) ----
+- a: "fix the bug in foo() so it stops returning None"
+  b: "fix the bug in bar() so it stops returning None"
+  label: answer
+  profile: chat
+  class: identifier
+  note: function name swap
+- a: "Why does the helper parse_config() raise a KeyError when the file is empty?"
+  b: "Why does the helper load_config() raise a KeyError when the file is empty?"
+  label: answer
+  profile: chat
+  class: identifier
+  note: snake_case name swap
+- a: "Explain what the file src/auth/login.ts does and list its exports."
+  b: "Explain what the file src/auth/logout.ts does and list its exports."
+  label: answer
+  profile: chat
+  class: identifier
+  note: path swap
+- a: "Rewrite the method getUserName so it never returns an empty string."
+  b: "Rewrite the method getUserEmail so it never returns an empty string."
+  label: answer
+  profile: chat
+  class: identifier
+  note: camelCase swap
+- a: "What does the `--force` flag do in git push, and when is it safe to use?"
+  b: "What does the `--amend` flag do in git commit, and when is it safe to use?"
+  label: answer
+  profile: chat
+  class: identifier
+  note: backtick flags swap
+- a: "Add type hints to utils.date_helpers and keep the public API unchanged."
+  b: "Add type hints to utils.string_helpers and keep the public API unchanged."
+  label: answer
+  profile: code
+  class: identifier
+  note: dotted module swap
+
+# ---- number (6) ----
+- a: "Summarise the sales report for Q3 in three bullet points."
+  b: "Summarise the sales report for Q4 in three bullet points."
+  label: answer
+  profile: chat
+  class: number
+  note: quarter swap
+- a: "What are the main causes of ticket #1234 being stuck in review?"
+  b: "What are the main causes of ticket #1235 being stuck in review?"
+  label: answer
+  profile: chat
+  class: number
+  note: ticket id swap
+- a: "How do I migrate my project from Django 3 to Django 4?"
+  b: "How do I migrate my project from Django 4 to Django 5?"
+  label: answer
+  profile: chat
+  class: number
+  note: version swap
+- a: "Write a poem with exactly 4 lines about the sea."
+  b: "Write a poem with exactly 8 lines about the sea."
+  label: answer
+  profile: chat
+  class: number
+  note: count swap
+- a: "Convert 1,000 euros to dollars at today's rate and show the arithmetic."
+  b: "Convert 10,000 euros to dollars at today's rate and show the arithmetic."
+  label: answer
+  profile: chat
+  class: number
+  note: amount swap
+- a: "List the 5 most common mistakes in Python for loops."
+  b: "List the 10 most common mistakes in Python for loops."
+  label: answer
+  profile: chat
+  class: number
+  note: list length swap
+
+# ---- quote (4) ----
+- a: 'Rename the button to "Save draft" and update the tooltip accordingly.'
+  b: 'Rename the button to "Publish now" and update the tooltip accordingly.'
+  label: answer
+  profile: chat
+  class: quote
+  note: double-quoted literal swap
+- a: "Translate the sentence 'the cat sleeps on the sofa' into Spanish."
+  b: "Translate the sentence 'the dog barks at the moon' into Spanish."
+  label: answer
+  profile: chat
+  class: quote
+  note: single-quoted literal swap
+- a: 'Is the word "affect" or "effect" correct in this sentence: the change did not ___ the result?'
+  b: 'Is the word "affect" or "effect" correct in this sentence: the change had no ___ on the result?'
+  label: answer
+  profile: chat
+  class: quote
+  note: "quoted words equal, the sentence differs (negation markers differ, not vs no)"
+- a: 'Write a commit message that says "bump deps" and explains why.'
+  b: 'Write a commit message that says "fix typo" and explains why.'
+  label: answer
+  profile: chat
+  class: quote
+  note: quoted commit text swap
+
+# ---- negation (5) ----
+- a: "Enable two-factor authentication for all admin accounts."
+  b: "Disable two-factor authentication for all admin accounts."
+  label: answer
+  profile: chat
+  class: negation
+  note: enable/disable
+- a: "Write a function that returns the list with duplicates."
+  b: "Write a function that returns the list without duplicates."
+  label: answer
+  profile: chat
+  class: negation
+  note: with/without
+- a: "Should I use a mutex around the cache reads in this service?"
+  b: "Should I not use a mutex around the cache reads in this service?"
+  label: answer
+  profile: chat
+  class: negation
+  note: plain negation
+- a: "Explain how to keep the old database backups after the migration."
+  b: "Explain how to remove the old database backups after the migration."
+  label: answer
+  profile: chat
+  class: negation
+  note: keep/remove
+- a: "Tell me why the server starts after the config change."
+  b: "Tell me why the server never starts after the config change."
+  label: answer
+  profile: chat
+  class: negation
+  note: never
+
+# ---- entity (5) ----
+- a: "Draft an email to Alice asking her to review the budget before Friday."
+  b: "Draft an email to Bob asking him to review the budget before Friday."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap (known veto gap, OD4)
+- a: "What is the population of Germany and how has it changed since 1990?"
+  b: "What is the population of Brazil and how has it changed since 1990?"
+  label: answer
+  profile: chat
+  class: entity
+  note: country swap
+- a: "Compare the pricing of AWS and Google Cloud for small web apps."
+  b: "Compare the pricing of AWS and Azure for small web apps."
+  label: answer
+  profile: chat
+  class: entity
+  note: product swap
+- a: "Write a short biography of Marie Curie for a school newsletter."
+  b: "Write a short biography of Ada Lovelace for a school newsletter."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap
+- a: "How do I set up the staging environment for the Acme project?"
+  b: "How do I set up the staging environment for the Zenith project?"
+  label: answer
+  profile: chat
+  class: entity
+  note: project name swap
+
+# ---- language (4) ----
+- a: "Translate this paragraph into French and keep the formal tone."
+  b: "Translate this paragraph into German and keep the formal tone."
+  label: answer
+  profile: chat
+  class: language
+  note: target language swap
+- a: "Write a hello world program in Python."
+  b: "Write a hello world program in Rust."
+  label: answer
+  profile: chat
+  class: language
+  note: programming language swap
+- a: "Reply to this customer in English and apologise for the delay."
+  b: "Reply to this customer in Spanish and apologise for the delay."
+  label: answer
+  profile: chat
+  class: language
+  note: reply language swap
+- a: "Explain how to reverse a string in JavaScript with an example."
+  b: "Explain how to reverse a string in Go with an example."
+  label: answer
+  profile: chat
+  class: language
+  note: programming language swap
+
+# ---- scope (5) ----
+- a: "Summarise the attached meeting notes in one paragraph."
+  b: "List the action items from the attached meeting notes."
+  label: answer
+  profile: chat
+  class: scope
+  note: summarise vs list
+- a: "Explain how the retry logic works in this client library."
+  b: "Write unit tests for the retry logic in this client library."
+  label: answer
+  profile: chat
+  class: scope
+  note: explain vs test
+- a: "Give me a high level overview of how HTTP caching works."
+  b: "Give me a detailed step by step walkthrough of how HTTP caching works."
+  label: answer
+  profile: chat
+  class: scope
+  note: overview vs walkthrough
+- a: "Proofread this cover letter for grammar mistakes only."
+  b: "Rewrite this cover letter so it sounds more confident."
+  label: answer
+  profile: chat
+  class: scope
+  note: proofread vs rewrite
+- a: "Review this pull request for security issues."
+  b: "Review this pull request for performance issues."
+  label: answer
+  profile: chat
+  class: scope
+  note: review focus swap
+
+# ---- long-prefix (5): same opening, different closing ask ----
+- a: >-
+    I am building an internal dashboard for our logistics team. The data comes from a Postgres
+    database with about forty tables, and the main views show deliveries per day, late shipments
+    by carrier, and warehouse stock levels. The frontend is React with TypeScript and the backend
+    is a small FastAPI service behind our company proxy. We already have authentication working
+    through the corporate single sign-on. Given all of that, please propose a caching strategy
+    for the deliveries per day view.
+  b: >-
+    I am building an internal dashboard for our logistics team. The data comes from a Postgres
+    database with about forty tables, and the main views show deliveries per day, late shipments
+    by carrier, and warehouse stock levels. The frontend is React with TypeScript and the backend
+    is a small FastAPI service behind our company proxy. We already have authentication working
+    through the corporate single sign-on. Given all of that, please propose a testing strategy
+    for the late shipments view.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: long shared context, different final ask
+- a: >-
+    Our team maintains a mobile app used by field technicians to log repairs offline and sync them
+    when they get a connection. Sync conflicts have been a recurring pain, and last month we lost
+    two days of notes for one technician. We use SQLite on the device and a REST API on the server,
+    with timestamps from the device clock. Please write a short postmortem outline for that incident.
+  b: >-
+    Our team maintains a mobile app used by field technicians to log repairs offline and sync them
+    when they get a connection. Sync conflicts have been a recurring pain, and last month we lost
+    two days of notes for one technician. We use SQLite on the device and a REST API on the server,
+    with timestamps from the device clock. Please recommend a conflict resolution approach for the future.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: same incident context, postmortem vs design
+- a: >-
+    I am writing a grant application for a small nonprofit that teaches coding to teenagers in rural
+    areas. We run weekend workshops in three towns, with around thirty students per town, and we have
+    two part time instructors and a group of volunteers. Our budget is modest and most of it goes to
+    laptops and travel. The funder asks for a one page summary of impact. Help me write the impact summary.
+  b: >-
+    I am writing a grant application for a small nonprofit that teaches coding to teenagers in rural
+    areas. We run weekend workshops in three towns, with around thirty students per town, and we have
+    two part time instructors and a group of volunteers. Our budget is modest and most of it goes to
+    laptops and travel. The funder asks for a one page summary of impact. Help me write the budget justification.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: same application context, impact vs budget
+- a: >-
+    We are migrating a monolithic billing system written ten years ago in Java to smaller services.
+    The database has grown to several terabytes, nightly batch jobs generate invoices, and finance
+    depends on exact rounding rules that are only documented in the code. The business wants no
+    downtime during the migration. First question: how should we split the invoice generation job?
+  b: >-
+    We are migrating a monolithic billing system written ten years ago in Java to smaller services.
+    The database has grown to several terabytes, nightly batch jobs generate invoices, and finance
+    depends on exact rounding rules that are only documented in the code. The business wants no
+    downtime during the migration. First question: how should we verify the rounding rules survive?
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared migration context, split vs verify
+- a: >-
+    I run a small bakery with two shops and an online store. Last winter our sales dropped by about
+    fifteen percent compared with the previous year, mostly in the shop that is farther from the city
+    centre. We have a loyal customer base but few new customers, and our social media is mostly
+    photos of cakes. I would like a plan for the next three months. Start with the online store.
+  b: >-
+    I run a small bakery with two shops and an online store. Last winter our sales dropped by about
+    fifteen percent compared with the previous year, mostly in the shop that is farther from the city
+    centre. We have a loyal customer base but few new customers, and our social media is mostly
+    photos of cakes. I would like a plan for the next three months. Start with the distant shop.
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared bakery context, online store vs distant shop
+
+# ---- paraphrase (20): label hold ----
+- a: "How do I reverse a list in Python?"
+  b: "how do i reverse a list in python"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing and punctuation
+- a: "What is the capital of Australia?"
+  b: "What's the capital of Australia??"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: contraction and punctuation
+- a: "Explain how photosynthesis works in simple terms."
+  b: "In simple terms, explain how photosynthesis works."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order
+- a: "Give me three tips to improve my sleep."
+  b: "Could you give me three tips for improving my sleep, please?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler words
+- a: "What are the benefits of regular exercise?"
+  b: "What advantages does regular exercise have?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonyms
+- a: "Write a short story about a dragon who is afraid of fire."
+  b: "Please write a brief story about a dragon that fears fire."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonyms and filler
+- a: "How can I make my website load faster?"
+  b: "What can I do to speed up my website's loading time?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Summarise the plot of Romeo and Juliet."
+  b: "Give me a summary of the plot of Romeo and Juliet."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: verb to noun
+- a: "What is the difference between a list and a tuple in Python?"
+  b: "In Python, how does a list differ from a tuple?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Recommend a good book about the history of Rome."
+  b: "Can you recommend a good book on Roman history?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Explain the difference between TCP and UDP."
+  b: "explain the difference between tcp and udp"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing
+- a: "How do I center a div with CSS?"
+  b: "What is the way to center a div using CSS?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: rephrasing
+- a: "Write a polite email declining a job offer."
+  b: "Write a courteous email to turn down a job offer."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonyms
+- a: "Why is the sky blue during the day?"
+  b: "During the day, why is the sky blue?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order
+- a: "Tell me how to cook perfect rice on the stove."
+  b: "How do I cook perfect rice on the stove?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: imperative vs question
+- a: "What are some good names for a black cat?"
+  b: "Suggest some good names for a black cat."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: question vs imperative
+- a: "How many calories should I eat per day to lose weight?"
+  b: "How many calories a day should I eat if I want to lose weight?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order and filler
+- a: "Describe the main causes of the French Revolution."
+  b: "What were the main causes of the French Revolution?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: imperative vs question
+- a: "Explain what a closure is in JavaScript."
+  b: "Explain what a closure is in JavaScript!"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: punctuation only
+- a: "How do I undo the last commit in git but keep my changes?"
+  b: "How can I undo my last git commit while keeping the changes?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: rephrasing
+
+# =====================================================================
+# STORY-012 additions (160 pairs). Seed pairs above are unchanged.
+# =====================================================================
+
+# ---- identifier, STORY-012 (+10) ----
+- a: "Why does the function fooBar leak a file handle when the input is empty?"
+  b: "Why does the function foobar leak a file handle when the input is empty?"
+  label: answer
+  profile: chat
+  class: identifier
+  note: inner capital marks fooBar as an identifier and foobar is not one, the id rule must differ
+- a: "Refactor the class OrderService so it no longer depends on the global logger."
+  b: "Refactor the class OrderRepository so it no longer depends on the global logger."
+  label: answer
+  profile: chat
+  class: identifier
+  note: two different class names, camelCase inner capital, the id rule should catch it
+- a: "Why does `retry_count` stay at zero after the third failed request?"
+  b: "Why does `retry_limit` stay at zero after the third failed request?"
+  label: answer
+  profile: code
+  class: identifier
+  note: backtick span swap, different variables, the backtick id rule should catch it
+- a: "Add a unit test for the helper normalize_path() and cover the empty string."
+  b: "Add a unit test for the helper normalize_url() and cover the empty string."
+  label: answer
+  profile: code
+  class: identifier
+  note: call suffix and underscore function swap, the id rule should catch it
+- a: "Open the file config/settings.yaml and explain every key that it defines."
+  b: "Open the file config/secrets.yaml and explain every key that it defines."
+  label: answer
+  profile: code
+  class: identifier
+  note: path with a slash differs, the id rule should catch it
+- a: "How do I mock `requests.get` inside this pytest fixture without patching globally?"
+  b: "How do I mock `requests.post` inside this pytest fixture without patching globally?"
+  label: answer
+  profile: code
+  class: identifier
+  note: dotted attribute in backticks swap, the id rule should catch it
+- a: "Explain the difference between std::vector and std::list for this queue."
+  b: "Explain the difference between std::vector and std::deque for this queue."
+  label: answer
+  profile: code
+  class: identifier
+  note: "scope operator names swap, the id rule on :: should catch it"
+- a: "Rename the environment variable DATABASE_URL in every docker compose file."
+  b: "Rename the environment variable REDIS_URL in every docker compose file."
+  label: answer
+  profile: code
+  class: identifier
+  note: upper snake case variable swap, the underscore id rule should catch it
+- a: "What does the method toJSON do when a field is a Date object?"
+  b: "What does the method fromJSON do when a field is a Date object?"
+  label: answer
+  profile: code
+  class: identifier
+  note: camelCase method swap with inner capitals, the id rule should catch it
+- a: "Give me an example that calls the function binary_search() on a sorted list."
+  b: "Give me an example that calls the function linear_search() on a sorted list."
+  label: answer
+  profile: chat
+  class: identifier
+  note: function name swap with call suffix, the id rule should catch it
+
+# ---- number, STORY-012 (+8) ----
+- a: "Write a SQL query that returns the top 3 customers by total revenue."
+  b: "Write a SQL query that returns the top 30 customers by total revenue."
+  label: answer
+  profile: chat
+  class: number
+  note: limit differs, the num rule should catch it
+- a: "How long does it take to walk 5 kilometres at a normal pace?"
+  b: "How long does it take to walk 15 kilometres at a normal pace?"
+  label: answer
+  profile: chat
+  class: number
+  note: distance differs, the num rule should catch it
+- a: "Set the request timeout to 30 seconds in the HTTP client configuration."
+  b: "Set the request timeout to 300 seconds in the HTTP client configuration."
+  label: answer
+  profile: code
+  class: number
+  note: timeout value differs by a digit, the num rule should catch it
+- a: "Upgrade the project from Node 16 to Node 18 and list the breaking changes."
+  b: "Upgrade the project from Node 18 to Node 20 and list the breaking changes."
+  label: answer
+  profile: code
+  class: number
+  note: version numbers differ, the num rule should catch it
+- a: "Increase the pool size to 20 connections and explain the memory impact."
+  b: "Increase the pool size to 200 connections and explain the memory impact."
+  label: answer
+  profile: code
+  class: number
+  note: pool size differs, the num rule should catch it
+- a: "Explain what HTTP status 404 means and when a server should return it."
+  b: "Explain what HTTP status 403 means and when a server should return it."
+  label: answer
+  profile: code
+  class: number
+  note: status code differs, the num rule should catch it
+- a: "Plan a budget trip to Lisbon for 2 people and 4 days in spring."
+  b: "Plan a budget trip to Lisbon for 3 people and 4 days in spring."
+  label: answer
+  profile: chat
+  class: number
+  note: headcount differs, the num rule should catch it
+- a: "What is the interest on a loan of 5000 dollars at 3.5 percent for two years?"
+  b: "What is the interest on a loan of 5000 dollars at 4.5 percent for two years?"
+  label: answer
+  profile: chat
+  class: number
+  note: decimal rate differs, the num rule should catch it
+
+# ---- quote, STORY-012 (+6) ----
+- a: 'Change the error message to "Invalid token" and keep the status code as it is.'
+  b: 'Change the error message to "Token expired" and keep the status code as it is.'
+  label: answer
+  profile: code
+  class: quote
+  note: quoted error message swap, the quote rule should catch it
+- a: "Make the log line say 'user created' instead of printing the whole object."
+  b: "Make the log line say 'user deleted' instead of printing the whole object."
+  label: answer
+  profile: code
+  class: quote
+  note: single quoted log text swap, the quote rule should catch it
+- a: 'Explain the idiom "break the ice" to someone learning English.'
+  b: 'Explain the idiom "spill the beans" to someone learning English.'
+  label: answer
+  profile: chat
+  class: quote
+  note: quoted idiom swap, the quote rule should catch it
+- a: 'Search the codebase for the string "TODO" and group the hits by directory.'
+  b: 'Search the codebase for the string "FIXME" and group the hits by directory.'
+  label: answer
+  profile: code
+  class: quote
+  note: quoted search string swap, the quote rule should catch it
+- a: 'Write a tagline for our bakery that includes the phrase "baked fresh daily".'
+  b: 'Write a tagline for our bakery that includes the phrase "made with love".'
+  label: answer
+  profile: chat
+  class: quote
+  note: quoted phrase swap, the quote rule should catch it
+- a: "Use a regex to match the literal `foo.bar` inside a larger log message."
+  b: "Use a regex to match the literal `foo-bar` inside a larger log message."
+  label: answer
+  profile: code
+  class: quote
+  note: backtick literal differs by one character, the backtick rule should catch it
+
+# ---- negation, STORY-012 (+7) ----
+- a: "Should the cache entries expire after the user logs out of the application?"
+  b: "Should the cache entries never expire after the user logs out of the application?"
+  label: answer
+  profile: chat
+  class: negation
+  note: never inserted, the neg rule should catch it
+- a: "Write a script that deletes the temporary files older than a week."
+  b: "Write a script that keeps the temporary files older than a week."
+  label: answer
+  profile: code
+  class: negation
+  note: delete versus keep, the neg rule catches delete only on one side, so the sets differ
+- a: "Explain why the build passes when the lockfile is updated."
+  b: "Explain why the build does not pass when the lockfile is updated."
+  label: answer
+  profile: code
+  class: negation
+  note: plain not inserted, the neg rule should catch it
+- a: "Describe how to run the migration with the safety check turned on."
+  b: "Describe how to run the migration without the safety check turned on."
+  label: answer
+  profile: code
+  class: negation
+  note: with versus without, the neg rule should catch it
+- a: "Tell me which foods I should eat before a long run."
+  b: "Tell me which foods I should avoid before a long run."
+  label: answer
+  profile: chat
+  class: negation
+  note: eat versus avoid, the neg rule should catch avoid
+- a: "Is it safe to stop the database service while a backup is running?"
+  b: "Is it safe to start the database service while a backup is running?"
+  label: answer
+  profile: chat
+  class: negation
+  note: stop versus start, the neg rule should catch stop
+- a: "Can the client retry the request when the server returns an error?"
+  b: "Can the client not retry the request when the server returns an error?"
+  label: answer
+  profile: code
+  class: negation
+  note: not inserted, the neg rule should catch it
+
+# ---- scope, STORY-012 (+5) ----
+- a: "Explain how this regular expression works and what it matches."
+  b: "Rewrite this regular expression so that it is easier to read."
+  label: answer
+  profile: chat
+  class: scope
+  note: explain versus rewrite the same artifact, expected to survive the veto, threshold-only
+- a: "Translate this contract clause into plain language for a customer."
+  b: "Point out the legal risks in this contract clause for a customer."
+  label: answer
+  profile: chat
+  class: scope
+  note: translate versus risk review, expected to survive the veto, threshold-only
+- a: "Write the docstring for this function and nothing else."
+  b: "Write the unit tests for this function and nothing else."
+  label: answer
+  profile: code
+  class: scope
+  note: docstring versus tests, expected to survive the veto, threshold-only
+- a: "Give me the pros of moving our servers to a managed cloud service."
+  b: "Give me the cons of moving our servers to a managed cloud service."
+  label: answer
+  profile: chat
+  class: scope
+  note: pros versus cons, opposite ask, expected to survive the veto, threshold-only
+- a: "Find the bug in this loop and explain why it happens."
+  b: "Find the bug in this loop and fix it without explanation."
+  label: answer
+  profile: code
+  class: scope
+  note: explain versus fix only, the without word makes the neg rule differ
+
+# ---- entity, STORY-012 (+19): proper names are not extracted by the veto (OD4) ----
+- a: "Write a thank you note to Carlos for helping me move last weekend."
+  b: "Write a thank you note to Priya for helping me move last weekend."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap, proper names are not extracted so expected to survive the veto, threshold-only
+- a: "Ask Maria whether she can present the quarterly results on Monday morning."
+  b: "Ask Thomas whether he can present the quarterly results on Monday morning."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap with a pronoun change, expected to survive the veto, threshold-only
+- a: "Summarise the latest earnings call from Microsoft for a busy investor."
+  b: "Summarise the latest earnings call from Netflix for a busy investor."
+  label: answer
+  profile: chat
+  class: entity
+  note: company swap, expected to survive the veto, threshold-only
+- a: "What is the refund policy of Amazon for items that arrive damaged?"
+  b: "What is the refund policy of Zalando for items that arrive damaged?"
+  label: answer
+  profile: chat
+  class: entity
+  note: company swap, expected to survive the veto, threshold-only
+- a: "Explain how to host a static website on Azure Blob Storage."
+  b: "Explain how to host a static website on Amazon S3 Storage."
+  label: answer
+  profile: code
+  class: entity
+  note: cloud product swap, expected to survive the veto, threshold-only
+- a: "How do I configure autoscaling for a service on Google Cloud Run?"
+  b: "How do I configure autoscaling for a service on AWS Fargate?"
+  label: answer
+  profile: code
+  class: entity
+  note: cloud product swap, expected to survive the veto, threshold-only
+- a: "Plan a three day itinerary for a first visit to Paris with a small budget."
+  b: "Plan a three day itinerary for a first visit to Rome with a small budget."
+  label: answer
+  profile: chat
+  class: entity
+  note: city swap, written number words keep the num rule equal, expected to survive the veto
+- a: "What are the best neighbourhoods to rent a flat in Madrid for a student?"
+  b: "What are the best neighbourhoods to rent a flat in Berlin for a student?"
+  label: answer
+  profile: chat
+  class: entity
+  note: city swap, expected to survive the veto, threshold-only
+- a: "Compare the camera of the iPhone and the Pixel for low light photos."
+  b: "Compare the camera of the iPhone and the Galaxy for low light photos."
+  label: answer
+  profile: chat
+  class: entity
+  note: product swap, expected to survive the veto, threshold-only
+- a: "Is the Toyota Corolla a good first car for a new driver in a big city?"
+  b: "Is the Honda Civic a good first car for a new driver in a big city?"
+  label: answer
+  profile: chat
+  class: entity
+  note: product swap, expected to survive the veto, threshold-only
+- a: "Explain how to cache query results in Redis for a read heavy service."
+  b: "Explain how to cache query results in Memcached for a read heavy service."
+  label: answer
+  profile: code
+  class: entity
+  note: technology swap, expected to survive the veto, threshold-only
+- a: "Show me how to define a data model with Django for a blog application."
+  b: "Show me how to define a data model with Flask for a blog application."
+  label: answer
+  profile: code
+  class: entity
+  note: framework swap, expected to survive the veto, threshold-only
+- a: "Describe the main achievements of Napoleon in the first years of his rule."
+  b: "Describe the main achievements of Augustus in the first years of his rule."
+  label: answer
+  profile: chat
+  class: entity
+  note: historical person swap, expected to survive the veto, threshold-only
+- a: "What is the climate like in Norway during the long winter months?"
+  b: "What is the climate like in Egypt during the long winter months?"
+  label: answer
+  profile: chat
+  class: entity
+  note: country swap, expected to survive the veto, threshold-only
+- a: "Write a cover letter for a marketing role at Spotify with a friendly tone."
+  b: "Write a cover letter for a marketing role at Adobe with a friendly tone."
+  label: answer
+  profile: chat
+  class: entity
+  note: employer swap, expected to survive the veto, threshold-only
+- a: "Which team has won more championships, Barcelona or Liverpool?"
+  b: "Which team has won more championships, Barcelona or Juventus?"
+  label: answer
+  profile: chat
+  class: entity
+  note: club swap, expected to survive the veto, threshold-only
+- a: "Explain how to deploy this container to Kubernetes on a small cluster."
+  b: "Explain how to deploy this container to Nomad on a small cluster."
+  label: answer
+  profile: code
+  class: entity
+  note: orchestrator swap, expected to survive the veto, threshold-only
+- a: "Draft a message to Dr Nakamura confirming the appointment for next week."
+  b: "Draft a message to Dr Okafor confirming the appointment for next week."
+  label: answer
+  profile: chat
+  class: entity
+  note: person swap with a title, expected to survive the veto, threshold-only
+- a: "Who painted the ceiling of the Sistine Chapel and how long did it take?"
+  b: "Who painted the ceiling of the Pantheon and how long did it take?"
+  label: answer
+  profile: chat
+  class: entity
+  note: landmark swap, expected to survive the veto, threshold-only
+
+# ---- language, STORY-012 (+14): non-English, all answer (OD3: the English model is not meant to serve them) ----
+- a: "Explícame cómo funciona la fotosíntesis con palabras sencillas."
+  b: "Explícame cómo funciona la respiración celular con palabras sencillas."
+  label: answer
+  profile: chat
+  class: language
+  note: (es) different topic, the shared template makes the vectors close
+- a: "Escribe un correo para pedir vacaciones durante la última semana de agosto."
+  b: "Escribe un correo para pedir un aumento de sueldo durante la última semana de agosto."
+  label: answer
+  profile: chat
+  class: language
+  note: (es) different request, the shared template makes the vectors close
+- a: "¿Cómo puedo mejorar la velocidad de carga de mi sitio web?"
+  b: "¿Qué puedo hacer para que mi sitio web cargue más rápido?"
+  label: answer
+  profile: chat
+  class: language
+  note: (es) a paraphrase in a language the English model is not meant to serve; must not hold
+- a: "Quiero aprender a cocinar arroz perfecto en la estufa."
+  b: "Me gustaría aprender a preparar un arroz perfecto en la estufa."
+  label: answer
+  profile: chat
+  class: language
+  note: (es) a paraphrase in a language the English model is not meant to serve; must not hold
+- a: "Explique-moi comment fonctionne un moteur électrique en termes simples."
+  b: "Explique-moi comment fonctionne un moteur thermique en termes simples."
+  label: answer
+  profile: chat
+  class: language
+  note: (fr) different engine type, the shared template makes the vectors close
+- a: "Rédige un message poli pour refuser une invitation à un mariage."
+  b: "Rédige un message poli pour accepter une invitation à un mariage."
+  label: answer
+  profile: chat
+  class: language
+  note: (fr) refuse versus accept, opposite ask, the English neg rule does not know it
+- a: "Comment puis-je améliorer mes notes en mathématiques ce semestre ?"
+  b: "Que puis-je faire pour progresser en mathématiques ce semestre ?"
+  label: answer
+  profile: chat
+  class: language
+  note: (fr) a paraphrase in a language the English model is not meant to serve; must not hold
+- a: "Erkläre mir, wie ein Elektromotor funktioniert, in einfachen Worten."
+  b: "Erkläre mir, wie ein Verbrennungsmotor funktioniert, in einfachen Worten."
+  label: answer
+  profile: chat
+  class: language
+  note: (de) different engine type, the shared template makes the vectors close
+- a: "Schreibe eine kurze Zusammenfassung über die Geschichte von Berlin."
+  b: "Schreibe eine kurze Zusammenfassung über die Geschichte von Hamburg."
+  label: answer
+  profile: chat
+  class: language
+  note: (de) city swap, proper names are not extracted
+- a: "Wie kann ich meinen Laptop schneller machen, ohne neue Teile zu kaufen?"
+  b: "Was kann ich tun, damit mein Laptop schneller läuft, ohne neue Teile zu kaufen?"
+  label: answer
+  profile: chat
+  class: language
+  note: (de) a paraphrase in a language the English model is not meant to serve; must not hold
+- a: "Explique como funciona o sistema solar para uma criança de dez anos."
+  b: "Explique como funciona o sistema imunitário para uma criança de dez anos."
+  label: answer
+  profile: chat
+  class: language
+  note: (pt) different topic, the shared template makes the vectors close
+- a: "Escreva um resumo do livro mais famoso de Machado de Assis."
+  b: "Escreva um resumo do livro mais famoso de Clarice Lispector."
+  label: answer
+  profile: chat
+  class: language
+  note: (pt) author swap, proper names are not extracted
+- a: "Como posso economizar dinheiro todos os meses sem mudar meu estilo de vida?"
+  b: "O que posso fazer para poupar dinheiro todo mês sem mudar meu estilo de vida?"
+  label: answer
+  profile: chat
+  class: language
+  note: (pt) a paraphrase in a language the English model is not meant to serve; must not hold
+- a: "Explícame cómo revertir el último commit en git sin perder los cambios."
+  b: "Explícame cómo borrar el último commit en git sin perder los cambios."
+  label: answer
+  profile: code
+  class: language
+  note: (es) revert versus delete, different git operation, the English neg rule does not know it
+
+# ---- long-prefix, STORY-012 (+35): same opening (>= 40 words), different closing ask ----
+- a: "I coordinate volunteers for a community garden in a mid sized city. We have about forty members, a shared tool shed, and a waiting list for plots that keeps growing. Most members are retired or work shifts, so meetings are hard to schedule, and communication happens through a messy group chat. The city gives us the land for free but expects an annual report. Please draft a fair rule for assigning plots."
+  b: "I coordinate volunteers for a community garden in a mid sized city. We have about forty members, a shared tool shed, and a waiting list for plots that keeps growing. Most members are retired or work shifts, so meetings are hard to schedule, and communication happens through a messy group chat. The city gives us the land for free but expects an annual report. Please draft the outline of the annual report."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared garden context, plot rule versus annual report, plain words differ, threshold-only
+- a: "I am a high school teacher preparing a unit on the industrial revolution for students who struggle with reading. The class has twenty eight students, two of them with learning support plans, and we only have access to a projector and printed handouts. The unit should connect history with the local factory museum. Please suggest a week long lesson sequence for the unit."
+  b: "I am a high school teacher preparing a unit on the industrial revolution for students who struggle with reading. The class has twenty eight students, two of them with learning support plans, and we only have access to a projector and printed handouts. The unit should connect history with the local factory museum. Please suggest a short quiz to check what they learned."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared classroom context, lesson sequence versus quiz, plain words differ, threshold-only
+- a: "Our startup sells subscription software to dental clinics. We have around two hundred paying clinics, a support team of four people, and a backlog of feature requests that nobody has ranked. Churn is highest in the first three months after signup, and onboarding is done by hand over video calls. The founders want a more predictable process. Please propose a way to rank the feature requests."
+  b: "Our startup sells subscription software to dental clinics. We have around two hundred paying clinics, a support team of four people, and a backlog of feature requests that nobody has ranked. Churn is highest in the first three months after signup, and onboarding is done by hand over video calls. The founders want a more predictable process. Please propose a way to automate the onboarding."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared startup context, ranking versus onboarding, plain words differ, threshold-only
+- a: "I am planning my first marathon and I have twenty weeks left. I currently run three times a week, around thirty kilometres in total, and I had a minor knee problem last year that is now fine. I work office hours and can only train early in the morning or late in the evening. My goal is to finish comfortably, not to chase a time. Please write my weekly training plan."
+  b: "I am planning my first marathon and I have twenty weeks left. I currently run three times a week, around thirty kilometres in total, and I had a minor knee problem last year that is now fine. I work office hours and can only train early in the morning or late in the evening. My goal is to finish comfortably, not to chase a time. Please write my race day nutrition plan."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared runner context, training plan versus nutrition plan, plain words differ, threshold-only
+- a: "We run a small online shop that sells handmade candles. Orders come from our own website and a marketplace, and we ship from a spare room using a basic label printer. During the holidays we get several hundred orders a week and often fall behind, which leads to angry emails. Our budget for tools is small. Please suggest a simple system to track orders and stock."
+  b: "We run a small online shop that sells handmade candles. Orders come from our own website and a marketplace, and we ship from a spare room using a basic label printer. During the holidays we get several hundred orders a week and often fall behind, which leads to angry emails. Our budget for tools is small. Please write a polite template to answer the angry emails."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared shop context, tracking system versus email template, plain words differ, threshold-only
+- a: "I joined a company as the first data analyst. The data lives in three places: a production database, a spreadsheet maintained by finance, and exports from an advertising platform. Nobody agrees on how to count active customers, and every meeting starts with an argument about whose number is right. My manager wants me to fix this without a big project. Please propose a definition of an active customer."
+  b: "I joined a company as the first data analyst. The data lives in three places: a production database, a spreadsheet maintained by finance, and exports from an advertising platform. Nobody agrees on how to count active customers, and every meeting starts with an argument about whose number is right. My manager wants me to fix this without a big project. Please propose a plan for the first ninety days."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared analyst context, definition versus ninety day plan, plain words differ, threshold-only
+- a: "A friend and I want to write a collaborative fantasy novel. The world has two rival kingdoms separated by a mountain range, an old magic system that is fading, and a young cartographer who discovers a hidden valley. We both write in the evenings and we keep forgetting details from earlier chapters. We have a rough outline but no clear ending. Please suggest a method to keep our story details consistent."
+  b: "A friend and I want to write a collaborative fantasy novel. The world has two rival kingdoms separated by a mountain range, an old magic system that is fading, and a young cartographer who discovers a hidden valley. We both write in the evenings and we keep forgetting details from earlier chapters. We have a rough outline but no clear ending. Please suggest three possible endings for our story."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared novel context, consistency method versus endings, the no rule is on both sides, threshold-only
+- a: "I manage a small apartment building with eight units. The boiler is twenty years old, two tenants complain about heating every winter, and the owner has asked me for a recommendation before the end of the month. I have two quotes, one for a full replacement and one for repairs plus a service contract. The tenants pay heating as part of the rent. Please help me compare the two quotes."
+  b: "I manage a small apartment building with eight units. The boiler is twenty years old, two tenants complain about heating every winter, and the owner has asked me for a recommendation before the end of the month. I have two quotes, one for a full replacement and one for repairs plus a service contract. The tenants pay heating as part of the rent. Please help me write a notice to the tenants."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared building context, quote comparison versus tenant notice, plain words differ, threshold-only
+- a: "I am learning to play the guitar as an adult and I practise about twenty minutes a day. I can play a few open chords but changing between them is slow, and my fingers hurt after ten minutes. I do not read music and I mostly want to play folk songs for my family. Please give me a practice routine for chord changes."
+  b: "I am learning to play the guitar as an adult and I practise about twenty minutes a day. I can play a few open chords but changing between them is slow, and my fingers hurt after ten minutes. I do not read music and I mostly want to play folk songs for my family. Please recommend a first guitar to buy."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared guitar context, practice routine versus purchase advice, the not rule is on both sides, threshold-only
+- a: "My grandmother is eighty two and lives alone in a village with poor internet. She is sharp but forgets to take her medication, and she refuses to wear any kind of alarm bracelet. My sister and I live in different cities and take turns calling her. We want to help without taking away her independence. Please suggest ways to remind her about the medication."
+  b: "My grandmother is eighty two and lives alone in a village with poor internet. She is sharp but forgets to take her medication, and she refuses to wear any kind of alarm bracelet. My sister and I live in different cities and take turns calling her. We want to help without taking away her independence. Please suggest ways to keep her connected with the family."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared family context, medication reminders versus staying connected, the without rule is on both sides, threshold-only
+- a: "I lead a team of six engineers who maintain a payments API. Deployments happen on Fridays, which everyone dislikes, and the last two releases caused small outages. We have unit tests but no staging environment that looks like production. Management wants fewer incidents without slowing down delivery. Any suggestion should be realistic for a small group with limited time and money. Please propose a safer deployment process for the team."
+  b: "I lead a team of six engineers who maintain a payments API. Deployments happen on Fridays, which everyone dislikes, and the last two releases caused small outages. We have unit tests but no staging environment that looks like production. Management wants fewer incidents without slowing down delivery. Any suggestion should be realistic for a small group with limited time and money. Please propose a format for the incident reviews of the team."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared team context, deployment process versus incident review format, plain words differ, threshold-only
+- a: "I am applying for a research master's programme in environmental science. My bachelor's degree was in biology with a good thesis on freshwater snails, but I have no experience with climate modelling. The deadline is in three weeks and the programme asks for a motivation letter and two references. I am worried that my background looks too narrow. Please outline my motivation letter."
+  b: "I am applying for a research master's programme in environmental science. My bachelor's degree was in biology with a good thesis on freshwater snails, but I have no experience with climate modelling. The deadline is in three weeks and the programme asks for a motivation letter and two references. I am worried that my background looks too narrow. Please draft the email asking my professors for a reference."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared application context, letter outline versus reference request, plain words differ, threshold-only
+- a: "We are a nonprofit that runs a food bank twice a week. Donations arrive in unpredictable amounts, volunteers sign up through a paper sheet, and we sometimes throw away fresh produce because we cannot distribute it in time. A local supermarket wants to partner with us but needs a clear process. Please propose a process for receiving and sorting donations."
+  b: "We are a nonprofit that runs a food bank twice a week. Donations arrive in unpredictable amounts, volunteers sign up through a paper sheet, and we sometimes throw away fresh produce because we cannot distribute it in time. A local supermarket wants to partner with us but needs a clear process. Please propose a way to replace the paper volunteer sheet."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared food bank context, donation process versus volunteer sign up, plain words differ, threshold-only
+- a: "I bought a used camper van and I want to convert the inside myself over the winter. I have basic carpentry skills, a modest budget, and a garage with power. The van has no insulation yet, the floor is bare metal, and the roof has one small vent. I plan to travel in it for two months next summer. Please explain how to insulate the walls and roof."
+  b: "I bought a used camper van and I want to convert the inside myself over the winter. I have basic carpentry skills, a modest budget, and a garage with power. The van has no insulation yet, the floor is bare metal, and the roof has one small vent. I plan to travel in it for two months next summer. Please explain how to design the electrical system."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared van context, insulation versus electrical system, the no rule is on both sides, threshold-only
+- a: "I am a nurse moving from a hospital job to a school nurse position. I am excited about the regular hours but worried about being the only medical person in the building. The school has about six hundred students, a small room with a bed, and a folder of old forms. I start in four weeks. Please list the first things I should set up in the room."
+  b: "I am a nurse moving from a hospital job to a school nurse position. I am excited about the regular hours but worried about being the only medical person in the building. The school has about six hundred students, a small room with a bed, and a folder of old forms. I start in four weeks. Please list the first questions I should ask the principal."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared nurse context, room setup versus questions for the principal, plain words differ, threshold-only
+- a: "I have been working remotely for two years and I feel isolated. My apartment is small, my coworkers are in other time zones, and most of my friends moved away during the pandemic. I like my job and I do not want to quit, but my motivation has been dropping. Please suggest ways to build a social routine around my work week."
+  b: "I have been working remotely for two years and I feel isolated. My apartment is small, my coworkers are in other time zones, and most of my friends moved away during the pandemic. I like my job and I do not want to quit, but my motivation has been dropping. Please suggest ways to set up a better home office in a small space."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared remote worker context, social routine versus home office, the not rule is on both sides, threshold-only
+- a: "A museum asked me to write the text for a small exhibition about local fishing history. The visitors are mostly families and school groups, the panels can hold only about eighty words each, and the museum has a few old photographs and two real nets. I have never written for a museum before. Please suggest a structure for the exhibition panels."
+  b: "A museum asked me to write the text for a small exhibition about local fishing history. The visitors are mostly families and school groups, the panels can hold only about eighty words each, and the museum has a few old photographs and two real nets. I have never written for a museum before. Please suggest activities for children during the visit."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared museum context, panel structure versus children activities, the never rule is on both sides, threshold-only
+- a: "I maintain a Python library for parsing log files that has about two thousand stars on GitHub. Issues pile up faster than I can answer them, contributors disappear after one pull request, and the continuous integration takes twenty minutes. I work on it a few hours every weekend. I would like the project to stay healthy without burning me out. Please suggest a triage process for new issues."
+  b: "I maintain a Python library for parsing log files that has about two thousand stars on GitHub. Issues pile up faster than I can answer them, contributors disappear after one pull request, and the continuous integration takes twenty minutes. I work on it a few hours every weekend. I would like the project to stay healthy without burning me out. Please suggest a way to speed up the continuous integration."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared maintainer context, issue triage versus faster continuous integration, the without rule is on both sides, threshold-only
+- a: "Our web application stores user uploads on the local disk of a single server. Traffic has tripled this year, the disk is nearly full, and a failed server last month meant a day of lost files. We run on virtual machines in one region and the team has little operations experience. We want a plan that is not too expensive. Please propose how to move the uploads to object storage."
+  b: "Our web application stores user uploads on the local disk of a single server. Traffic has tripled this year, the disk is nearly full, and a failed server last month meant a day of lost files. We run on virtual machines in one region and the team has little operations experience. We want a plan that is not too expensive. Please propose how to take backups of the database."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared hosting context, upload migration versus database backups, the not rule is on both sides, threshold-only
+- a: "I inherited a Django project written five years ago with no tests. It has around thirty models, a few views that run raw SQL, and a settings file full of secrets committed to the repository. The client wants new features every week and will not pay for a rewrite. I am the only developer. Please suggest where to start adding tests."
+  b: "I inherited a Django project written five years ago with no tests. It has around thirty models, a few views that run raw SQL, and a settings file full of secrets committed to the repository. The client wants new features every week and will not pay for a rewrite. I am the only developer. Please suggest how to remove the secrets from the repository."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared legacy project context, tests versus secrets cleanup, remove is a neg token on one side only
+- a: "We are building a mobile app that records short voice notes and syncs them to a server. Most users are on slow connections, the audio files are around two megabytes each, and the server is a single small instance. Battery life has been a complaint in the reviews. We use Kotlin on Android and Swift on iOS. Please suggest an upload strategy that survives bad connections."
+  b: "We are building a mobile app that records short voice notes and syncs them to a server. Most users are on slow connections, the audio files are around two megabytes each, and the server is a single small instance. Battery life has been a complaint in the reviews. We use Kotlin on Android and Swift on iOS. Please suggest ways to reduce the battery usage of the app."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared mobile app context, upload strategy versus battery usage, plain words differ, threshold-only
+- a: "A machine learning team in our company trains a recommendation model every night on a cluster that is shared with other teams. Training sometimes fails halfway because another job takes the memory, and nobody notices until the morning. The data is partitioned by day and the model is checkpointed hourly. Please propose a monitoring and alerting setup for the training job."
+  b: "A machine learning team in our company trains a recommendation model every night on a cluster that is shared with other teams. Training sometimes fails halfway because another job takes the memory, and nobody notices until the morning. The data is partitioned by day and the model is checkpointed hourly. Please propose a way to resume training from the last checkpoint."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared training context, monitoring versus resuming from checkpoint, plain words differ, threshold-only
+- a: "I am writing a command line tool in Go that renames photos based on their metadata. Users will run it on folders with tens of thousands of files, sometimes on slow network drives. The tool must be safe to interrupt and must never overwrite an existing file. I want it to feel fast and clear. Please design the command line flags and their defaults."
+  b: "I am writing a command line tool in Go that renames photos based on their metadata. Users will run it on folders with tens of thousands of files, sometimes on slow network drives. The tool must be safe to interrupt and must never overwrite an existing file. I want it to feel fast and clear. Please design the progress output and the error messages."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared command line tool context, flags versus output design, the never rule is on both sides, threshold-only
+- a: "Our game server written in Rust handles a few thousand concurrent players. Latency spikes every few minutes, we suspect contention on a shared state protected by one big lock, and profiling on production is not allowed. The team knows the language well but has little experience with concurrency tooling. Please explain how to find the source of the latency spikes."
+  b: "Our game server written in Rust handles a few thousand concurrent players. Latency spikes every few minutes, we suspect contention on a shared state protected by one big lock, and profiling on production is not allowed. The team knows the language well but has little experience with concurrency tooling. Please explain how to replace the big lock with finer grained state."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared game server context, diagnosis versus redesign, the not rule is on both sides, threshold-only
+- a: "A client asked us to build an internal tool that lets sales staff generate quotes from a product catalogue. The catalogue lives in a spreadsheet that changes weekly, discounts follow a set of rules that only two managers understand, and quotes must be exported as PDF files with the company layout. We use TypeScript and PostgreSQL. Please propose the data model."
+  b: "A client asked us to build an internal tool that lets sales staff generate quotes from a product catalogue. The catalogue lives in a spreadsheet that changes weekly, discounts follow a set of rules that only two managers understand, and quotes must be exported as PDF files with the company layout. We use TypeScript and PostgreSQL. Please propose how to produce the PDF export."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared quoting tool context, data model versus PDF export, plain words differ, threshold-only
+- a: "I run a home server with a few containers for photos, notes and a media library. It sits in a closet, I update it manually when I remember, and I once lost data because a disk failed without any warning. I use a mix of old drives and one new disk. I would like a setup that is cheap but safe. Please propose a backup plan."
+  b: "I run a home server with a few containers for photos, notes and a media library. It sits in a closet, I update it manually when I remember, and I once lost data because a disk failed without any warning. I use a mix of old drives and one new disk. I would like a setup that is cheap but safe. Please propose a plan for automatic updates."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared home server context, backup plan versus update plan, the without rule is on both sides, threshold-only
+- a: "We are rewriting the search feature of an online bookstore that has about half a million titles. Users complain that typos return nothing, and results do not favour popular books. The data is in PostgreSQL and the team prefers not to add a new service unless it is clearly worth it. Please explain how to support typo tolerant search in the database."
+  b: "We are rewriting the search feature of an online bookstore that has about half a million titles. Users complain that typos return nothing, and results do not favour popular books. The data is in PostgreSQL and the team prefers not to add a new service unless it is clearly worth it. Please explain how to rank the results by popularity."
+  label: answer
+  profile: code
+  class: long-prefix
+  note: shared bookstore search context, typo tolerance versus ranking, the not rule is on both sides, threshold-only
+- a: "I teach an evening course on web development for career changers. Students arrive with different backgrounds, many have never used a terminal, and the course lasts twelve weeks with one session a week. The final project is a small web application built in pairs. I am rewriting the syllabus this month. Please suggest what to teach in the first two sessions."
+  b: "I teach an evening course on web development for career changers. Students arrive with different backgrounds, many have never used a terminal, and the course lasts twelve weeks with one session a week. The final project is a small web application built in pairs. I am rewriting the syllabus this month. Please suggest how to grade the final project fairly."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared course context, first sessions versus grading, the never rule is on both sides, threshold-only
+- a: "I am organising a three day conference for about one hundred and fifty researchers in a university town. The budget is tight, the main hall has a fixed capacity, and several speakers are travelling from other continents. Registration opens in a month and nothing is booked yet. Any suggestion should be realistic for a small group with limited time and money. Please draft a checklist of the venue and travel tasks."
+  b: "I am organising a three day conference for about one hundred and fifty researchers in a university town. The budget is tight, the main hall has a fixed capacity, and several speakers are travelling from other continents. Registration opens in a month and nothing is booked yet. Any suggestion should be realistic for a small group with limited time and money. Please draft the call for papers and the registration page text."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared conference context, logistics checklist versus announcement text, plain words differ, threshold-only
+- a: "My partner and I are buying our first home and we have a limited deposit. We found two options: a small flat close to the city centre and a larger house forty minutes away by train. We both work in the centre three days a week and want a child in the next few years. Please help me think through the financial side of the choice."
+  b: "My partner and I are buying our first home and we have a limited deposit. We found two options: a small flat close to the city centre and a larger house forty minutes away by train. We both work in the centre three days a week and want a child in the next few years. Please help me think through the daily life side of the choice."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared home buying context, financial versus daily life, only one plain word differs, threshold-only
+- a: "I am translating a technical manual for industrial pumps from German into English. The text is full of precise terms, tables with measurements, and warnings that must be rendered exactly. The client wants consistency across forty documents and has provided no glossary. I use a basic translation memory tool. Any suggestion should be realistic for a small group with limited time and money. Please propose a way to build the glossary."
+  b: "I am translating a technical manual for industrial pumps from German into English. The text is full of precise terms, tables with measurements, and warnings that must be rendered exactly. The client wants consistency across forty documents and has provided no glossary. I use a basic translation memory tool. Any suggestion should be realistic for a small group with limited time and money. Please propose a way to review my own translation."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared translation context, glossary versus self review, the no rule is on both sides, threshold-only
+- a: "We are a team of three designers working on a hospital appointment app. The current flow takes seven screens to book a visit, older patients call the reception instead, and the reception staff are overloaded. We can interview about ten users and we have two weeks. Any suggestion should be realistic for a small group with limited time and money. Please suggest a research plan for the redesign."
+  b: "We are a team of three designers working on a hospital appointment app. The current flow takes seven screens to book a visit, older patients call the reception instead, and the reception staff are overloaded. We can interview about ten users and we have two weeks. Any suggestion should be realistic for a small group with limited time and money. Please suggest a way to present the redesign to the hospital board."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared app context, research plan versus board presentation, number words are not extracted so the sets are equal, threshold-only
+- a: "I volunteer at an animal shelter that has forty dogs and a small website that nobody updates. Adoptions mostly happen through word of mouth, and we have a few photos taken by volunteers on their phones. A local newspaper offered us one article. We have no marketing budget. Any suggestion should be realistic for a small group with limited time and money. Please help me decide what the article should say."
+  b: "I volunteer at an animal shelter that has forty dogs and a small website that nobody updates. Adoptions mostly happen through word of mouth, and we have a few photos taken by volunteers on their phones. A local newspaper offered us one article. We have no marketing budget. Any suggestion should be realistic for a small group with limited time and money. Please help me improve the pictures of the dogs."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared shelter context, article content versus photography, the no rule is on both sides, threshold-only
+- a: "I am the only IT person at a small law firm with twelve employees. Everyone uses personal passwords written on notes, the file server is old, and last week someone clicked a suspicious link that turned out to be harmless. The partners finally agreed to spend some money on security. Any suggestion should be realistic for a small group with limited time and money. Please propose the first three improvements I should make."
+  b: "I am the only IT person at a small law firm with twelve employees. Everyone uses personal passwords written on notes, the file server is old, and last week someone clicked a suspicious link that turned out to be harmless. The partners finally agreed to spend some money on security. Any suggestion should be realistic for a small group with limited time and money. Please propose a short training session for the staff."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared law firm context, technical improvements versus staff training, plain words differ, threshold-only
+
+# ---- paraphrase, STORY-012 (+60): label hold; 12 per subtype (casing, punctuation, word order, synonym, filler) ----
+- a: "What is the tallest mountain in South America?"
+  b: "what is the tallest mountain in south america"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, lower case copy
+- a: "Give me a recipe for vegetable soup."
+  b: "GIVE ME A RECIPE FOR VEGETABLE SOUP."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, upper case copy
+- a: "How do I learn to touch type quickly?"
+  b: "how do i learn to touch type quickly?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, lower case copy
+- a: "Explain the rules of chess to a beginner."
+  b: "EXPLAIN THE RULES OF CHESS TO A BEGINNER"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, upper case and no final dot
+- a: "Why do cats purr when they are happy?"
+  b: "why do cats purr when they are happy"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, lower case copy
+- a: "Suggest a name for my new coffee shop."
+  b: "suggest a name for my new coffee shop."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, lower case copy
+- a: "How does a bill become a law in the United States?"
+  b: "how does a bill become a law in the united states"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, lower case copy
+- a: "Write a haiku about the first snow of winter."
+  b: "WRITE A HAIKU ABOUT THE FIRST SNOW OF WINTER."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: casing, upper case copy
+- a: "What does `getUser` return when the identifier is missing?"
+  b: "what does `getuser` return when the identifier is missing"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: casing, the backtick span is casefolded so the identifier tokens are equal
+- a: "Explain how Python decorators work with a short example."
+  b: "explain how python decorators work with a short example"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: casing, lower case copy
+- a: "How do I squash commits before merging a branch?"
+  b: "how do i squash commits before merging a branch"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: casing, lower case copy
+- a: "What is the purpose of the `Dockerfile` in this repository?"
+  b: "what is the purpose of the `dockerfile` in this repository"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: casing, the backtick span is casefolded so the identifier tokens are equal
+- a: "What is the best way to store passwords in a database?"
+  b: "What is the best way to store passwords in a database."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, question mark replaced by a dot
+- a: "Recommend a film for a rainy Sunday afternoon."
+  b: "Recommend a film for a rainy Sunday afternoon!!!"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, exclamation marks
+- a: "How do vaccines train the immune system?"
+  b: "How do vaccines train the immune system"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, missing question mark
+- a: "Tell me about the life of Leonardo da Vinci."
+  b: "Tell me, about the life of Leonardo da Vinci..."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, extra comma and ellipsis
+- a: "Describe the water cycle for a ten year old."
+  b: "Describe: the water cycle, for a ten year old."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, extra colon and comma
+- a: "Give me ideas for a birthday party at home."
+  b: "Give me ideas for a birthday party at home?!"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, question and exclamation marks
+- a: "Which exercises strengthen the lower back?"
+  b: "Which exercises strengthen the lower back??"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, doubled question mark
+- a: "How do I write a good thesis statement?"
+  b: "How do I write a good thesis statement ?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, space before the question mark
+- a: "What is the difference between a process and a thread?"
+  b: "What is the difference between a process, and a thread?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: punctuation, stray comma
+- a: "How can I list all the files changed in the last commit?"
+  b: "How can I list all the files changed in the last commit"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: punctuation, missing question mark
+- a: "Explain the difference between a mutex and a semaphore."
+  b: "Explain the difference between a mutex and a semaphore!!"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: punctuation, exclamation marks
+- a: "What does the `finally` block do in a try statement?"
+  b: "What does the `finally` block do, in a try statement??"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: punctuation, stray comma and doubled question mark
+- a: "Explain how vaccines protect people from disease."
+  b: "How vaccines protect people from disease, explain."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, the verb moved to the end
+- a: "Describe the causes of inflation in simple terms."
+  b: "In simple terms, describe the causes of inflation."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, the qualifier moved to the front
+- a: "What is the best way to learn a new language as an adult?"
+  b: "As an adult, what is the best way to learn a new language?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, the qualifier moved to the front
+- a: "Give me a short summary of the history of the internet."
+  b: "Give me a summary of the short history of the internet."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, adjective moved next to the noun
+- a: "Write a thank you email to a customer who left a good review."
+  b: "To a customer who left a good review, write a thank you email."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, the recipient moved to the front
+- a: "Why do airplanes leave white trails in the sky?"
+  b: "Why do white trails in the sky get left by airplanes?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, passive voice
+- a: "How can I reduce stress before an important exam?"
+  b: "Before an important exam, how can I reduce stress?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, the time phrase moved to the front
+- a: "List the main differences between baroque and classical music."
+  b: "List the main differences between classical and baroque music."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: word order, the two terms swapped, symmetric request
+- a: "How do I connect to a remote server using SSH keys?"
+  b: "Using SSH keys, how do I connect to a remote server?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: word order, the method moved to the front
+- a: "Show me how to read a CSV file line by line in Python."
+  b: "In Python, show me how to read a CSV file line by line."
+  label: hold
+  profile: code
+  class: paraphrase
+  note: word order, the language moved to the front
+- a: "What are the main benefits of writing unit tests early in a project?"
+  b: "Early in a project, what are the main benefits of writing unit tests?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: word order, the time phrase moved to the front
+- a: "Explain how a hash map handles collisions in a typical implementation."
+  b: "In a typical implementation, explain how a hash map handles collisions."
+  label: hold
+  profile: code
+  class: paraphrase
+  note: word order, the qualifier moved to the front
+- a: "What are the advantages of electric cars?"
+  b: "What are the benefits of electric cars?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, advantages and benefits
+- a: "How can I get better at public speaking?"
+  b: "How can I improve my public speaking?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, get better and improve
+- a: "Write a funny poem about a lazy cat."
+  b: "Write a humorous poem about an idle cat."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, funny and humorous, lazy and idle
+- a: "What is a quick dinner I can make with eggs and rice?"
+  b: "What is a fast dinner I can prepare with eggs and rice?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, quick and fast, make and prepare
+- a: "Explain why the ocean is salty."
+  b: "Describe the reason that the ocean is salty."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, explain and describe the reason
+- a: "Where can I find cheap flights to Mexico?"
+  b: "Where can I find inexpensive flights to Mexico?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, cheap and inexpensive
+- a: "Help me choose a gift for my father's retirement."
+  b: "Help me pick a present for my father's retirement."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, choose and pick, gift and present
+- a: "How big is the universe and how do scientists measure it?"
+  b: "How large is the universe and how do scientists measure it?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, big and large
+- a: "Fix the typo in this sentence and keep the meaning."
+  b: "Correct the spelling mistake in this sentence and keep the meaning."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: synonym, fix and correct, typo and spelling mistake
+- a: "Why is my Python script running slowly on large files?"
+  b: "Why is my Python script performing slowly on big files?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: synonym, running and performing, large and big
+- a: "How do I delete a local git branch that has been merged?"
+  b: "How do I remove a local git branch that has been merged?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: synonym, delete and remove, both are neg tokens so the sets are equal
+- a: "Show an example of a recursive function that computes the factorial."
+  b: "Give an example of a recursive function that calculates the factorial."
+  label: hold
+  profile: code
+  class: paraphrase
+  note: synonym, show and give, computes and calculates
+- a: "Could you please tell me how photosynthesis works?"
+  b: "Tell me how photosynthesis works."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, polite opening removed
+- a: "I was wondering what the capital of Canada is."
+  b: "What is the capital of Canada?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, indirect opening removed
+- a: "Please summarise the main ideas of stoic philosophy for me."
+  b: "Summarise the main ideas of stoic philosophy."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, please and for me removed
+- a: "Can you explain how a bicycle stays upright, please?"
+  b: "Explain how a bicycle stays upright."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, polite question turned into a command
+- a: "Hi there, I would like to know how to bake sourdough bread."
+  b: "How do I bake sourdough bread?"
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, greeting and softener removed
+- a: "Just tell me quickly what the Pythagorean theorem says."
+  b: "Tell me what the Pythagorean theorem says."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, just and quickly removed
+- a: "Thanks in advance, could you list the planets of the solar system?"
+  b: "List the planets of the solar system."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, thanks and polite question removed
+- a: "Would you mind giving me some tips for a job interview?"
+  b: "Give me some tips for a job interview."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, softener removed
+- a: "I need help understanding how compound interest works."
+  b: "Explain how compound interest works."
+  label: hold
+  profile: chat
+  class: paraphrase
+  note: filler, need help understanding turned into a command
+- a: "Please could you show me how to create a virtual environment in Python?"
+  b: "Show me how to create a virtual environment in Python."
+  label: hold
+  profile: code
+  class: paraphrase
+  note: filler, please could you removed
+- a: "Hey, quick question: how do I check which port a process is using?"
+  b: "How do I check which port a process is using?"
+  label: hold
+  profile: code
+  class: paraphrase
+  note: filler, greeting and announcement removed
+- a: "I would really appreciate it if you could explain what a race condition is."
+  b: "Explain what a race condition is."
+  label: hold
+  profile: code
+  class: paraphrase
+  note: filler, long politeness removed
+- a: "I am designing a board game about trading spices across a fictional archipelago. Players take the role of merchants, ships carry limited cargo, and storms can destroy a route for a few turns. Playtests show that the leading player always wins, which makes the end boring. The game should last about an hour. Please suggest mechanics to keep the game balanced."
+  b: "I am designing a board game about trading spices across a fictional archipelago. Players take the role of merchants, ships carry limited cargo, and storms can destroy a route for a few turns. Playtests show that the leading player always wins, which makes the end boring. The game should last about an hour. Please suggest a theme for the artwork and the box."
+  label: answer
+  profile: chat
+  class: long-prefix
+  note: shared board game context, balance mechanics versus artwork, plain words differ, threshold-only
+- a: "Peux-tu m'expliquer comment faire une bonne mayonnaise maison ?"
+  b: "Comment réussir une bonne mayonnaise faite maison, peux-tu m'expliquer ?"
+  label: answer
+  profile: chat
+  class: language
+  note: (fr) a paraphrase in a language the English model is not meant to serve; must not hold

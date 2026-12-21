@@ -21,6 +21,9 @@ from .copy import (
     DUPLICATE_RELATIVE_TIME_TEMPLATE,
     DUPLICATE_UNPARSEABLE_TEMPLATE,
     DUPLICATE_WINDOW_RELEASE_TEMPLATE,
+    SEMANTIC_DUPLICATE_FALLBACK_TEXT,
+    SEMANTIC_DUPLICATE_RELATIVE_TIME_TEMPLATE,
+    SEMANTIC_DUPLICATE_UNPARSEABLE_TEMPLATE,
     SESSION_ACTIVITY_UNKNOWN,
     SESSION_UNTITLED_TITLE,
     USAGE_LIMIT_NOTICES,
@@ -64,26 +67,40 @@ def humanize_compact(seconds: int) -> str:
     return f"{count}{short_unit} ago"
 
 
-def format_duplicate_info(first_query_at: str) -> tuple[str, str]:
+def format_duplicate_info(
+    first_query_at: str, *, semantic: bool = False
+) -> tuple[str, str]:
     """Returns (relative-time line, 24h-window-release line) for a duplicate block.
 
     Falls back to a plain notice when first_query_at is missing or unparseable,
     so a bad timestamp degrades the card instead of dropping it.
+
+    `semantic=True` (PRD-024 F8) picks the semantic hold's wording for the
+    relative line and both fallbacks; the parse, the humanized span and the
+    release line are the exact hold's. The default is byte-identical to before.
     """
+    if semantic:
+        fallback = SEMANTIC_DUPLICATE_FALLBACK_TEXT
+        relative_template = SEMANTIC_DUPLICATE_RELATIVE_TIME_TEMPLATE
+        unparseable = SEMANTIC_DUPLICATE_UNPARSEABLE_TEMPLATE
+    else:
+        fallback = DUPLICATE_FALLBACK_TEXT
+        relative_template = DUPLICATE_RELATIVE_TIME_TEMPLATE
+        unparseable = DUPLICATE_UNPARSEABLE_TEMPLATE
     if not first_query_at:
-        return DUPLICATE_FALLBACK_TEXT, ""
+        return fallback, ""
     try:
         dt = datetime.fromisoformat(first_query_at.replace("Z", "+00:00"))
         seconds = int((datetime.now(timezone.utc) - dt).total_seconds())
         release_str = (dt + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        main_text = DUPLICATE_RELATIVE_TIME_TEMPLATE.format(
+        main_text = relative_template.format(
             relative=_humanize(seconds), absolute=first_query_at
         )
         release_text = DUPLICATE_WINDOW_RELEASE_TEMPLATE.format(release=release_str)
         return main_text, release_text
     except Exception:
-        return DUPLICATE_UNPARSEABLE_TEMPLATE.format(absolute=first_query_at), ""
+        return unparseable.format(absolute=first_query_at), ""
 
 
 # The only reset time the token budget can have: `usage_limits._next_utc_midnight`

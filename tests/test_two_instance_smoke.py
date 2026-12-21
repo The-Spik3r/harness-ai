@@ -856,12 +856,15 @@ def test_both_instances_boot_simultaneously_against_one_database(instances):
         # Four tables since PRD-008 STORY-003 taught init_db() to create the
         # transcript pair; it was ["audit_logs", "users"] before. Five since
         # PRD-013 STORY-009 added the usage counters. Six since PRD-016
-        # STORY-015 added the action decision audit (D8).
+        # STORY-015 added the action decision audit (D8). Seven since PRD-024
+        # STORY-004 added the semantic embedding store (D4), created by both
+        # instances booting at once whatever the semantic mode.
         assert schema["tables"] == [
             "action_decisions",
             "audit_logs",
             "chat_messages",
             "chat_sessions",
+            "dedup_embeddings",
             "usage_daily",
             "users",
         ], instance.name

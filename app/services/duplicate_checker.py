@@ -85,6 +85,53 @@ def _has_tool_fields(turns) -> bool:
     return any(t.role == "tool" or getattr(t, "tool_calls", ()) for t in turns)
 
 
+@dataclass(frozen=True)
+class DedupParts:
+    """The two halves of a dedup key that the semantic tier reuses (PRD-024 6.2).
+
+    anchor_text is the raw text of the anchor turn; prefix_hash is the prefix
+    component of the key (empty string for a single turn).
+    """
+
+    anchor_text: str
+    prefix_hash: str
+
+
+def dedup_parts(user_id: str, turns: Sequence[DedupTurn]) -> DedupParts:
+    """Validate a conversation and split it into its anchor and prefix hash.
+
+    The one place the key's validation and both branches live (PRD-024 6.2);
+    `dedup_key` composes these halves without moving a byte. user_id is accepted
+    for symmetry with `dedup_key` and never influences the output: the key and
+    the context hash each add it themselves.
+    """
+    if not turns:
+        raise ValueError("dedup_key needs at least one turn")
+    if any(t.role not in _KEYED_ROLES for t in turns):
+        raise ValueError("dedup_key has no rule for this role")
+    if turns[-1].role not in ("user", "tool"):
+        raise ValueError("dedup_key keys on a final user turn or a final tool turn")
+    # user_id sits inside the key as well as in the lookup's WHERE clause: defence
+    # in depth (PRD-009 Section 6.2), so a lookup that forgets the column still
+    # cannot match across users. In the tool-free branch the last turn contributes
+    # the prompt_hash value; for a tool-final conversation the audit prompt_hash is
+    # the tool turn (PRD-017 D7) while the key's anchor is the last user turn (D4).
+    if not _has_tool_fields(turns):
+        *prefix, last = turns
+        prefix_hash = "" if not prefix else _sha256_json([[t.role, t.content] for t in prefix])
+        return DedupParts(anchor_text=last.content, prefix_hash=prefix_hash)
+    anchor_index = None
+    for i, t in enumerate(turns):
+        if t.role == "user":
+            anchor_index = i
+    if anchor_index is None:
+        raise ValueError("dedup_key needs a user turn to anchor on (PRD-017 D4)")
+    prefix_hash = _sha256_json(
+        [_ANCHOR if i == anchor_index else _frame(t) for i, t in enumerate(turns)]
+    )
+    return DedupParts(anchor_text=turns[anchor_index].content, prefix_hash=prefix_hash)
+
+
 def dedup_key(user_id: str, turns: Sequence[DedupTurn]) -> str:
     """Step 1's duplicate key over the whole conversation.
 
@@ -102,30 +149,16 @@ def dedup_key(user_id: str, turns: Sequence[DedupTurn]) -> str:
     Running `npm test` twice in one agent loop is not a duplicate: each loop
     request carries a longer prefix. A byte-identical resend is.
     """
-    if not turns:
-        raise ValueError("dedup_key needs at least one turn")
-    if any(t.role not in _KEYED_ROLES for t in turns):
-        raise ValueError("dedup_key has no rule for this role")
-    if turns[-1].role not in ("user", "tool"):
-        raise ValueError("dedup_key keys on a final user turn or a final tool turn")
-    # user_id sits inside the key as well as in the lookup's WHERE clause: defence
-    # in depth (PRD-009 Section 6.2), so a lookup that forgets the column still
-    # cannot match across users. In the tool-free branch the last turn contributes
-    # the prompt_hash value; for a tool-final conversation the audit prompt_hash is
-    # the tool turn (PRD-017 D7) while the key's anchor is the last user turn (D4).
-    if not _has_tool_fields(turns):
-        *prefix, last = turns
-        prefix_hash = "" if not prefix else _sha256_json([[t.role, t.content] for t in prefix])
-        return _sha256_json([DEDUP_KEY_VERSION, user_id, hash_prompt(last.content), prefix_hash])
-    anchor_index = None
-    for i, t in enumerate(turns):
-        if t.role == "user":
-            anchor_index = i
-    if anchor_index is None:
-        raise ValueError("dedup_key needs a user turn to anchor on (PRD-017 D4)")
-    prefix_hash = _sha256_json(
-        [_ANCHOR if i == anchor_index else _frame(t) for i, t in enumerate(turns)]
-    )
+    parts = dedup_parts(user_id, turns)
     return _sha256_json(
-        [DEDUP_KEY_VERSION, user_id, hash_prompt(turns[anchor_index].content), prefix_hash]
+        [DEDUP_KEY_VERSION, user_id, hash_prompt(parts.anchor_text), parts.prefix_hash]
     )
+
+
+# PRD-024 6.2 / D3: the semantic tier's scope key. The anchor is deliberately
+# absent, so two conversations that differ only in the anchor share it.
+SEMANTIC_CONTEXT_VERSION = "s1"
+
+
+def dedup_context_hash(user_id: str, parts: DedupParts) -> str:
+    return _sha256_json([SEMANTIC_CONTEXT_VERSION, user_id, parts.prefix_hash])

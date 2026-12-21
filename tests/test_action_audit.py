@@ -259,6 +259,12 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
         # PRD-023 STORY-008 (D21): the gateway correlation index is new; the
         # eleven columns come with the CREATE, so no ALTER on a fresh table.
         ("index", "idx_action_decisions_link"),
+        # PRD-024 STORY-004 (D4, D5): init_db() also creates the semantic
+        # embedding store and its two indexes, whatever the mode; nothing
+        # pre-existing is ALTERed, so the byte-identical check below holds.
+        ("table", "dedup_embeddings"),
+        ("index", "idx_dedup_embeddings_scope"),
+        ("index", "idx_dedup_embeddings_ts"),
     }
     assert {key: after[key] for key in before} == before  # byte-identical
     assert get_user("dana").role == "user"

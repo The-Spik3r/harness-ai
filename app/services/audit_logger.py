@@ -23,10 +23,16 @@ class AuditRef:
     `audit_id` is the committed row's id, or None when the row is only fsynced
     to the journal (released with `audit_id: null`, O2). `write_id` is always
     set: the row's key and the client-facing `audit_ref`.
+
+    `timestamp` is the committed row's own stamp (PRD-024 STORY-008): the
+    semantic tier's embedding insert derives its prune cutoff from it. None for
+    a journal-only row. `compare=False`, so a ref still equals
+    `AuditRef(audit_id, write_id)`.
     """
 
     audit_id: Optional[int]
     write_id: str
+    timestamp: Optional[str] = dataclasses.field(default=None, compare=False)
 
 
 def _new_write_id() -> str:
@@ -130,6 +136,11 @@ def log_query(
     skipped_providers: Optional[str] = None,
     cache_read_tokens: Optional[int] = None,
     cache_write_tokens: Optional[int] = None,
+    # PRD-024 STORY-004 (D4). The semantic tier's verdict, set by the pipeline
+    # in STORY-007; every other caller leaves them None (NULL, mode off).
+    semantic_outcome: Optional[str] = None,
+    semantic_match_id: Optional[int] = None,
+    semantic_similarity: Optional[float] = None,
     # PRD-018 D13. Step 8 of a request with tool decisions only: a journaled
     # row carries its decisions in the SAME journal entry, so the callable gets
     # the row's write_id and returns the decision rows keyed `<write_id>:<i>`.
@@ -188,6 +199,9 @@ def log_query(
         skipped_providers=skipped_providers,
         cache_read_tokens=cache_read_tokens,
         cache_write_tokens=cache_write_tokens,
+        semantic_outcome=semantic_outcome,
+        semantic_match_id=semantic_match_id,
+        semantic_similarity=semantic_similarity,
         # PRD-018 D4 (Section 6.4): minted once per call, beside the one
         # timestamp stamp and before the first attempt, so every retry (and,
         # from STORY-008, the journal entry and the drain) carries the same
@@ -217,4 +231,4 @@ def log_query(
             len(decisions),
         )
         return AuditRef(None, entry.write_id)
-    return AuditRef(audit_id, entry.write_id)
+    return AuditRef(audit_id, entry.write_id, entry.timestamp)

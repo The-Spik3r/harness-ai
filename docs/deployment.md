@@ -140,6 +140,26 @@ With [fallback chains](features.md#provider-fallback-and-anthropic) configured, 
 
 Deploy checklist: set `PROVIDERS_FILE` and `PROVIDER_CHAINS_FILE`; export each provider's `key_env` (for Anthropic, `ANTHROPIC_API_KEY`) to every instance; start the API and read the startup log for the `allow_lower_trust` WARNINGs; then `curl /providers/status` and check every provider is `closed`.
 
+### Semantic duplicate tier
+
+Optional (PRD-024), off by default. Read [Semantic matching](features.md#semantic-matching) first; this section is what changes when you turn it on.
+
+- **Image.** About +210 MB uncompressed (the Python layer +119 MB, the model +90.9 MB); `docker image inspect` reports +124.6 MB (665,326,415 to 789,907,351 bytes). The model is baked in at `/opt/models/minilm-l6-v2` and `DUPLICATE_SEMANTIC_MODEL_DIR` points there. Nothing is downloaded at runtime.
+- **Without Docker.** Run `python scripts/fetch_semantic_model.py`; it fills `models/minilm-l6-v2` (git-ignored), the default of `DUPLICATE_SEMANTIC_MODEL_DIR`.
+- **CPU.** One intra-op thread per inference (`app/services/embedder.py`), about 5 ms each. Parallelism comes from the pipeline workers (`PIPELINE_MAX_WORKERS`), not from the model.
+- **Boot.** With the mode `shadow` or `enforce`, a model that cannot load or fails its self-test stops the API. With `off` the directory is never read and `onnxruntime` is never imported.
+- **Retention.** Embeddings live in `dedup_embeddings` for up to 25 hours, pruned at the same user's next insert and at `init_db()`, and purged when the mode is `off`.
+- **Roll out in shadow first.** After a few days, read what it would have held:
+
+```bash
+python scripts/semantic_shadow_report.py
+python scripts/semantic_shadow_report.py --since 2026-12-01 --until 2026-12-15 --threshold 0.97
+python scripts/semantic_shadow_report.py --csv --out report.csv
+```
+
+  One line per request that was recorded `shadow` (would have been held) or `vetoed`, with both stored prompt previews (redacted text) and the similarity, for an admin to label. `blocked` and `below` rows are not listed. Raising `--threshold` is exact; lowering it cannot surface rows the tier did not already flag at the threshold that ran. Then decide whether to set `DUPLICATE_SEMANTIC_MODE=enforce`.
+- **Latency.** `python scripts/measure_semantic_latency.py` measures step 4b on your host. The figures in the features section are from a Windows development machine, not the Linux container, and miss their 30 ms p95 target at the default 200 candidates.
+
 ### What a database outage does
 
 With the local file gone, every `POST /query` makes network round trips it never used to. With [usage limits](features.md#usage-limits) on, the default, there are five statements per request — the identity read, the usage gate, the duplicate check, the usage charge and the audit write — about 16 ms of it (p50, same-host dev server) for the two usage statements; with `USAGE_LIMITS_ENABLED=false` there are three. This section says what the harness does when one of them fails (PRD-018). The short version: a blip is ridden out with a retry, a sustained outage is refused fast with a `503` and a `Retry-After`, and the one write that can be postponed, the audit row, goes to a local journal and is drained when the database is back. **No gate ever answers from a cache, the journal or a guess.**

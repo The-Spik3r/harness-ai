@@ -41,6 +41,16 @@ _POSITIVE_LIMIT_DESCRIPTIONS = {
         "there is no unbounded value; set a positive count instead, e.g. "
         "ACTION_MAX_ARGUMENT_CHARACTERS=100000 (the default)"
     ),
+    "DUPLICATE_SEMANTIC_MAX_CANDIDATES": (
+        "the most recent same-user, same-context prompts the semantic duplicate "
+        "tier compares a request against (PRD-024 D8), e.g. "
+        "DUPLICATE_SEMANTIC_MAX_CANDIDATES=200 (the default)"
+    ),
+    "DUPLICATE_SEMANTIC_MIN_WORDS": (
+        "the fewest words an anchor needs before the semantic duplicate tier "
+        "looks at it; shorter prompts are skipped (PRD-024 D8), e.g. "
+        "DUPLICATE_SEMANTIC_MIN_WORDS=4 (the default)"
+    ),
 }
 
 # The entity names Presidio's default English registry supports, at the
@@ -528,6 +538,20 @@ class Settings(BaseSettings):
     DRAIN_FILE: str = "/tmp/harness-drain"
     READY_DB_TIMEOUT_SECONDS: float = 2.0
 
+    # Semantic duplicate tier (PRD-024 Section 4, D6-D10). Read per request by
+    # the pipeline (STORY-008); settings never opens the model directory and
+    # never imports the embedder. MODE is "off" | "shadow" | "enforce" (checked
+    # by _validate_duplicate_semantic_mode); off is today's behaviour (D10).
+    # PROFILES is the raw comma list, read through semantic_profiles; its
+    # membership in the pattern policy is checked by pattern_config.load().
+    DUPLICATE_SEMANTIC_MODE: str = "off"
+    DUPLICATE_SEMANTIC_PROFILES: str = "chat"
+    DUPLICATE_SEMANTIC_THRESHOLD: float = 0.98  # PRD-024 STORY-012: raised from STORY-001's 0.95 by the full-corpus eval
+    DUPLICATE_SEMANTIC_THRESHOLD_CODE: Optional[float] = None
+    DUPLICATE_SEMANTIC_MAX_CANDIDATES: int = 200
+    DUPLICATE_SEMANTIC_MIN_WORDS: int = 4
+    DUPLICATE_SEMANTIC_MODEL_DIR: str = "models/minilm-l6-v2"
+
     @field_validator("DATABASE_URL")
     @classmethod
     def _validate_database_url(cls, value: str) -> str:
@@ -684,6 +708,8 @@ class Settings(BaseSettings):
         "PATTERN_MAX_SCAN_CHARACTERS",
         "PII_MAX_CHARACTERS_CODE",
         "ACTION_MAX_ARGUMENT_CHARACTERS",
+        "DUPLICATE_SEMANTIC_MAX_CANDIDATES",
+        "DUPLICATE_SEMANTIC_MIN_WORDS",
     )
     @classmethod
     def _validate_positive_limit(cls, value: int, info) -> int:
@@ -744,6 +770,42 @@ class Settings(BaseSettings):
                 "Example: DRAIN_FILE=/tmp/harness-drain."
             )
         return path
+
+    @field_validator("DUPLICATE_SEMANTIC_MODE")
+    @classmethod
+    def _validate_duplicate_semantic_mode(cls, value: str) -> str:
+        """A closed vocabulary; case-sensitive like the other enums here (PRD-024 D10)."""
+        if value not in ("off", "shadow", "enforce"):
+            raise ValueError(
+                f"DUPLICATE_SEMANTIC_MODE must be one of off|shadow|enforce, got {value!r}. "
+                "off disables the semantic duplicate tier, shadow records what it would "
+                "have held, enforce holds. Example: DUPLICATE_SEMANTIC_MODE=shadow."
+            )
+        return value
+
+    @field_validator("DUPLICATE_SEMANTIC_THRESHOLD")
+    @classmethod
+    def _validate_duplicate_semantic_threshold(cls, value: float) -> float:
+        """`> 0` and `<= 1`; the comparison also rejects NaN (PRD-024 D6, D7)."""
+        if not (0 < value <= 1):
+            raise ValueError(
+                f"DUPLICATE_SEMANTIC_THRESHOLD must be greater than 0 and at most 1, got {value}. "
+                "It is the cosine similarity at or above which two prompts count as "
+                "semantic duplicates. Example: DUPLICATE_SEMANTIC_THRESHOLD=0.95."
+            )
+        return value
+
+    @field_validator("DUPLICATE_SEMANTIC_THRESHOLD_CODE")
+    @classmethod
+    def _validate_duplicate_semantic_threshold_code(cls, value: Optional[float]) -> Optional[float]:
+        """Unset means the base threshold; a set value follows the same range (PRD-024 D7)."""
+        if value is not None and not (0 < value <= 1):
+            raise ValueError(
+                f"DUPLICATE_SEMANTIC_THRESHOLD_CODE must be greater than 0 and at most 1, got {value}. "
+                "It overrides DUPLICATE_SEMANTIC_THRESHOLD for the code profile; leave it "
+                "unset to use the base threshold. Example: DUPLICATE_SEMANTIC_THRESHOLD_CODE=0.98."
+            )
+        return value
 
     @field_validator("READY_DB_TIMEOUT_SECONDS")
     @classmethod
@@ -1080,6 +1142,36 @@ class Settings(BaseSettings):
                 "could be refused for lack of space (PRD-018 D10). Example: AUDIT_BUFFER_MAX_BYTES=67108864."
             )
         return self
+
+    @model_validator(mode="after")
+    def _validate_duplicate_semantic_profiles(self) -> "Settings":
+        """With the tier on, at least one profile must be named (PRD-024 D6, D10).
+
+        Needs MODE too, so it is a model validator. With mode off an empty
+        string is accepted: off reads nothing new. Membership in the pattern
+        policy is `pattern_config._check_semantic_profiles`, not ours (the
+        policy comes from PATTERNS_FILE and `pattern_config` imports this module).
+        """
+        if self.DUPLICATE_SEMANTIC_MODE != "off" and not self.semantic_profiles:
+            raise ValueError(
+                "DUPLICATE_SEMANTIC_PROFILES must name at least one profile when "
+                f"DUPLICATE_SEMANTIC_MODE={self.DUPLICATE_SEMANTIC_MODE}, got "
+                f"{self.DUPLICATE_SEMANTIC_PROFILES!r}. It is the comma-separated list of "
+                "pattern profiles the semantic duplicate tier runs for (PRD-024 D6). "
+                "Example: DUPLICATE_SEMANTIC_PROFILES=chat."
+            )
+        return self
+
+    @property
+    def semantic_profiles(self) -> frozenset[str]:
+        """The profiles the semantic tier runs for; exact-case names (PRD-024 D6)."""
+        return frozenset(_split_comma_list(self.DUPLICATE_SEMANTIC_PROFILES))
+
+    def semantic_threshold(self, profile: str) -> float:
+        """The cosine threshold for `profile`: the code override, else the base (PRD-024 D7)."""
+        if profile == "code" and self.DUPLICATE_SEMANTIC_THRESHOLD_CODE is not None:
+            return self.DUPLICATE_SEMANTIC_THRESHOLD_CODE
+        return self.DUPLICATE_SEMANTIC_THRESHOLD
 
     @property
     def pii_entities_list(self) -> list[str]:

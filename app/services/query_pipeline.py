@@ -2,11 +2,16 @@ import dataclasses
 import functools
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Literal, Optional, Sequence, Tuple, Union
 
 from app.config import settings
 from app.db import audit_journal
-from app.db.database import mark_audit_log_failed
+from app.db.database import (
+    find_semantic_candidates,
+    insert_dedup_embedding,
+    mark_audit_log_failed,
+)
 from app.db.errors import AuditUnavailableError, StorageError
 from app.models.messages import Message, ToolCallSpec, conversation_shape_violation
 from app.models.schemas import (
@@ -14,6 +19,7 @@ from app.models.schemas import (
     QueryBlockedContextLimitResponse,
     QueryBlockedDuplicateResponse,
     QueryBlockedForbiddenResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedSuspiciousResponse,
     QueryBlockedUsageLimitResponse,
     QuerySuccessResponse,
@@ -42,7 +48,13 @@ from app.services.authz import (
 )
 from app.services.conversation_key import conversation_key
 from app.services.delivery import DeliverySink, StageName, Visibility
-from app.services.duplicate_checker import check_duplicate, dedup_key
+from app.services.duplicate_checker import (
+    DuplicateCheckError,
+    check_duplicate,
+    dedup_context_hash,
+    dedup_key,
+    dedup_parts,
+)
 from app.services.identity import Identity
 from app.services import provider_registry
 from app.services.provider_registry import Route
@@ -77,6 +89,18 @@ from app.services.pattern_config import get_profile
 from app.services.pattern_detector import inspect, strip_fenced_blocks
 from app.services.pii_policy import PiiPolicy, get_pii_policy
 from app.services.pii_redactor import PiiRedactorError, redact, redact_for_policy
+# PRD-024 STORY-008: the semantic tier. `semantic_duplicates` and `semantic_model`
+# are stdlib-only, so importing them keeps the feature-off import graph free of
+# `app.services.embedder` and onnxruntime (D10). The embedder itself is bound
+# lazily by `_bind_embedder`, only when the mode is not off.
+from app.services.semantic_duplicates import (
+    SemanticMatch,
+    best_match,
+    eligibility,
+    encode_embedding,
+    veto_fingerprint,
+)
+from app.services.semantic_model import MODEL_VERSION
 # By name into this module, not `usage_limits.admit`: the suite replaces
 # `query_pipeline.admit` and `query_pipeline.charge` to spy on the gate and
 # the charge or fail them, the binding rule `_redact` documents for `redact`.
@@ -89,6 +113,8 @@ QueryPipelineResult = Union[
     QueryBlockedSuspiciousResponse,
     QueryBlockedForbiddenResponse,
     QueryBlockedContextLimitResponse,
+    # PRD-024 D11: mirrors `QueryResponse`, usage-limit stays last.
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedUsageLimitResponse,
 ]
 
@@ -99,6 +125,14 @@ ContextLimit = Literal["messages", "characters", "estimated_tokens"]
 Ingress = Literal["query", "chat", "v1"]
 
 logger = logging.getLogger(__name__)
+
+# PRD-024: rebindable by name, like `redact` and `admit`: a test replaces
+# `query_pipeline.embed` / `query_pipeline.token_count` (and MODEL_VERSION) with
+# fakes, and `_bind_embedder` then imports nothing. They stay None until the
+# first request that runs step 4b, so with the mode off `app.services.embedder`
+# (and onnxruntime) are never imported (D10).
+embed: Optional[Callable[[str], Any]] = None
+token_count: Optional[Callable[[str], int]] = None
 
 
 class InvalidConversationError(Exception):
@@ -441,6 +475,187 @@ def _route_fields(route: Optional[Route]) -> dict:
         "upstream_model": route.upstream_model,
         "provider_trust": route.provider.trust,
     }
+
+
+def _bind_embedder() -> None:
+    """Import the embedder on first use and bind its two functions by name.
+
+    Only `_semantic_step` calls this, after the mode gate, so feature-off never
+    reaches it. A name a test already replaced is kept (PRD-024 STORY-008).
+    The rebinding is idempotent; a race between two first requests is benign.
+    """
+    global embed, token_count
+    if embed is None or token_count is None:
+        from app.services import embedder
+
+        embed = embed or embedder.embed
+        token_count = token_count or embedder.token_count
+
+
+@dataclasses.dataclass(frozen=True)
+class _Semantic:
+    """What step 4b decided, computed once and threaded to every later row (PRD-024 6.7).
+
+    `outcome`/`match_id`/`similarity` are the three `semantic_*` columns; the
+    rest is the storage payload for `_store_embedding` and is set only when an
+    embedding was computed. Never logged: the vector and `veto_hash` are
+    derived from the raw prompt (T7).
+    """
+
+    outcome: Optional[str] = None
+    match_id: Optional[int] = None
+    similarity: Optional[float] = None
+    # Set only on outcome `blocked`: the matched row's timestamp, for the hold's
+    # body. Not a column, so not in `row_fields`.
+    first_query_at: Optional[str] = None
+    vector: Any = None
+    veto_hash: Optional[str] = None
+    context_hash: Optional[str] = None
+    model_version: Optional[str] = None
+
+    @property
+    def row_fields(self) -> dict:
+        return {
+            "semantic_outcome": self.outcome,
+            "semantic_match_id": self.match_id,
+            "semantic_similarity": self.similarity,
+        }
+
+
+#: Feature off, or a row written before step 4b: every `semantic_*` NULL.
+NO_SEMANTIC = _Semantic()
+
+
+def _semantic_step(
+    identity: Identity,
+    messages: Sequence[Message],
+    profile_name: str,
+) -> _Semantic:
+    """Step 4b (PRD-024 6.1, 6.5, D13): the semantic duplicate decision.
+
+    Runs after the exact hold missed and before patterns. Off returns NO_SEMANTIC
+    before anything else (no key work, no import, no inference, no lookup).
+    This decides and never writes: a match is `shadow` (answered) or, in
+    `enforce`, `blocked` with the matched row's timestamp, and `run_conversation`
+    writes the hold row (PRD-024 F8, D11).
+    `dedup_parts` is computed here, gated, rather than at step 1, so the off path
+    stays byte-identical; it cannot fail, because `dedup_key` already validated
+    the conversation.
+
+    A lookup `StorageError` raises DuplicateCheckError (fail closed, as the exact
+    tier). An inference error yields outcome `error` and the request continues.
+    """
+    if settings.DUPLICATE_SEMANTIC_MODE == "off":
+        return NO_SEMANTIC
+    parts = dedup_parts(identity.user_id, messages)
+    anchor = parts.anchor_text
+    profiles = settings.semantic_profiles
+    min_words = settings.DUPLICATE_SEMANTIC_MIN_WORDS
+    # Profile and short are decided without loading the tokenizer.
+    reason = eligibility(
+        settings.DUPLICATE_SEMANTIC_MODE, profile_name, profiles, anchor, min_words, 0
+    )
+    if reason is not None:
+        return _Semantic(outcome=reason)
+    try:
+        _bind_embedder()
+        reason = eligibility(
+            settings.DUPLICATE_SEMANTIC_MODE,
+            profile_name,
+            profiles,
+            anchor,
+            min_words,
+            token_count(anchor),
+        )
+        if reason is not None:
+            return _Semantic(outcome=reason)
+        vec = embed(anchor)
+    except Exception as exc:
+        # T7: the user and the exception type only, never text, vector or message.
+        logger.error(
+            "semantic embedding failed: user_id=%s error=%s",
+            identity.user_id,
+            type(exc).__name__,
+        )
+        return _Semantic(outcome="error")
+    context_hash = dedup_context_hash(identity.user_id, parts)
+    since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    try:
+        candidates = find_semantic_candidates(
+            identity.user_id,
+            context_hash,
+            MODEL_VERSION,
+            since,
+            settings.DUPLICATE_SEMANTIC_MAX_CANDIDATES,
+        )
+    except StorageError as exc:
+        raise DuplicateCheckError(f"Duplicate lookup failed: {exc}") from exc
+    decision = best_match(
+        vec, candidates, settings.semantic_threshold(profile_name), anchor
+    )
+    payload = dict(
+        vector=vec,
+        veto_hash=veto_fingerprint(anchor),
+        context_hash=context_hash,
+        model_version=MODEL_VERSION,
+    )
+    if isinstance(decision, SemanticMatch):
+        if settings.DUPLICATE_SEMANTIC_MODE == "enforce":
+            # The caller holds the request; the vector stays in the payload but
+            # is never stored for a hold (PRD-024 F8).
+            return _Semantic(
+                outcome="blocked",
+                match_id=decision.audit_id,
+                similarity=decision.similarity,
+                first_query_at=decision.timestamp,
+                **payload,
+            )
+        return _Semantic(
+            outcome="shadow",
+            match_id=decision.audit_id,
+            similarity=decision.similarity,
+            **payload,
+        )
+    return _Semantic(
+        outcome=decision.reason,
+        match_id=decision.audit_id,
+        similarity=decision.similarity,
+        **payload,
+    )
+
+
+def _store_embedding(user_id: str, audit_ref, semantic: _Semantic) -> None:
+    """Store the anchor's embedding beside its committed audit row (PRD-024 F5, D13).
+
+    Called only after the pattern-block row and the step-8 success row. A
+    journal-only row (`audit_id is None`) gets none. A failure is logged at
+    ERROR with ids only and never raised: the response is delivered.
+    """
+    if (
+        semantic.vector is None
+        or audit_ref.audit_id is None
+        or audit_ref.timestamp is None
+    ):
+        return
+    try:
+        insert_dedup_embedding(
+            audit_ref.audit_id,
+            user_id,
+            semantic.context_hash,
+            audit_ref.timestamp,
+            semantic.model_version,
+            semantic.veto_hash,
+            encode_embedding(semantic.vector),
+        )
+    except Exception as exc:
+        logger.error(
+            "semantic embedding insert failed: user_id=%s audit_id=%s error=%s",
+            user_id,
+            audit_ref.audit_id,
+            type(exc).__name__,
+        )
 
 
 class _SafeSink:
@@ -922,6 +1137,44 @@ def run_conversation(
             first_query_at=duplicate_result.first_query_at,
         )
 
+    # Step 4b (PRD-024 6.1): the semantic tier, after the exact hold missed and
+    # before patterns (in `shadow` a pattern block still wins and still stores
+    # its embedding; see the hold below). Every row from here on carries `semantic.row_fields`; the rows
+    # above it (denials, refusals, the exact hold) leave the columns NULL.
+    semantic = _semantic_step(identity, messages, profile_name)
+
+    # In `enforce` a semantic hold wins over a pattern block (PRD step order: 4b
+    # before 5); in `shadow` a pattern block still wins and stores its embedding.
+    # The hold is written like the exact one (same fields, `was_duplicate_blocked`)
+    # plus the semantic columns; it stores no embedding, so it is never a
+    # candidate and never extends the 24 h window (PRD-024 D11, F8).
+    if semantic.outcome == "blocked":
+        log_query(
+            **_route_fields(route),
+            request_id=request_id,
+            streamed_realtime=False,
+            reasoning_shown=False,
+            user_id=identity.user_id,
+            prompt=prompt,
+            device=device,
+            was_duplicate_blocked=True,
+            success=True,
+            session_id=session_id,
+            dedup_key=key,
+            profile=profile_name,
+            ingress=ingress,
+            message_count=message_count,
+            conversation_key=conv_key,
+            streamed=streamed,
+            ignored_params=ignored_params,
+            has_tool_calls=request_has_tool_turns,
+            **semantic.row_fields,
+        )
+        return QueryBlockedSemanticDuplicateResponse(
+            reason="Similar query within 24 hours",
+            first_query_at=semantic.first_query_at,
+        )
+
     # Step 5: patterns, over the whole conversation under the profile's role
     # matrix (PRD-011 Sections 6.1, 6.4, 7/F5). The position is unchanged:
     # after every authorization arm and the duplicate check, before redaction,
@@ -958,8 +1211,9 @@ def run_conversation(
         # `block.action` is always "block" here -- inspect() puts nothing
         # else in `.block` -- and is passed rather than spelled so the hit
         # stays the one source of what was done.
-        log_query(
+        block_ref = log_query(
             **_route_fields(route),
+            **semantic.row_fields,
             request_id=request_id,
             # PRD-021 F7: refused before the upstream opened: nothing was delivered.
             streamed_realtime=False,
@@ -981,6 +1235,9 @@ def run_conversation(
             ignored_params=ignored_params,
             has_tool_calls=request_has_tool_turns,
         )
+        # PRD-024 F5: a block row's anchor is stored too, so a resent paraphrase
+        # of a blocked prompt is recognised. Failure is logged, never raised.
+        _store_embedding(identity.user_id, block_ref, semantic)
         return QueryBlockedSuspiciousResponse(
             reason="Suspicious pattern detected",
             pattern=block.pattern,
@@ -1002,6 +1259,7 @@ def run_conversation(
         first_flag = inspection.flags[0]
         log_query(
             **_route_fields(route),
+            **semantic.row_fields,
             request_id=request_id,
             # PRD-021 F7: refused before the upstream opened: nothing was delivered.
             streamed_realtime=False,
@@ -1059,6 +1317,7 @@ def run_conversation(
     def _log_redaction_failed(route: Route, relaxed: bool, exc: PiiRedactorError) -> None:
         log_query(
             **_route_fields(route),
+            **semantic.row_fields,
             request_id=request_id,
             # PRD-021 F7: refused before the upstream opened: nothing was delivered.
             streamed_realtime=False,
@@ -1099,6 +1358,7 @@ def run_conversation(
     ) -> QueryBlockedContextLimitResponse:
         log_query(
             **_route_fields(route),
+            **semantic.row_fields,
             request_id=request_id,
             # PRD-021 F7: refused before the upstream opened: nothing was delivered.
             streamed_realtime=False,
@@ -1206,6 +1466,7 @@ def run_conversation(
     ) -> None:
         log_query(
             **_route_fields(route),
+            **semantic.row_fields,
             request_id=request_id,
             # PRD-022 F8, D10: a row written at or after step 7 is attempt 1 on the
             # requested catalogue id; the rows before it leave both NULL.
@@ -1700,6 +1961,7 @@ def run_conversation(
         except PiiRedactorError as exc:
             log_query(
                 **_route_fields(route),
+                **semantic.row_fields,
                 request_id=request_id,
                 # PRD-022 F8, D10: the answering attempt (1 on the requested id for a
                 # single call); the rows before step 7 leave these NULL.
@@ -1759,6 +2021,7 @@ def run_conversation(
     try:
         audit_ref = log_query(
             **_route_fields(route),
+            **semantic.row_fields,
             request_id=request_id,
             # PRD-022 F8, D10: the answering attempt (1 on the requested id for a
             # single call); the rows before step 7 leave these NULL.
@@ -1861,6 +2124,10 @@ def run_conversation(
             raise ActionAuditError(
                 "Action audit failed: decisions could not be recorded"
             ) from exc
+
+    # PRD-024 F5: the success row's anchor is stored after the action audit, so a
+    # row marked failed above (or never committed) stores nothing.
+    _store_embedding(identity.user_id, audit_ref, semantic)
 
     success = QuerySuccessResponse(
         response=content,

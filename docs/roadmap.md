@@ -12,6 +12,7 @@ What has shipped, what is next, and design notes for the planned work. The READM
 - [x] Prompt-injection blocking (pattern list)
 - [x] Full audit logging (Turso / libSQL)
 - [x] Chat UI
+- [x] Admin console — audit register, filters, summary, and later the Usage, Actions, Storage and Providers views
 - [x] PII redaction on input/output
 - [x] Role-based access control (RBAC)
 - [x] Chat sessions — persisted, per-conversation transcripts
@@ -22,6 +23,7 @@ What has shipped, what is next, and design notes for the planned work. The READM
 - [x] [Tool calling on /v1](features.md#tool-calling) — OpenCode and Cline in agent mode; every tool call decided by the action policy before the client sees it; off by default (`V1_TOOLS_ENABLED`)
 - [x] [Action policy rules](#action-policy-rules) — deny destructive SQL, shell, and filesystem operations. Built in [PRD-016](features.md#action-policy-rules) and decided on every `/v1` tool call since PRD-017
 - [x] [Audit fields and usage limits](features.md#usage-limits) — per-user token budget and rate limit, shared across instances; ingress, token split and conversation key on every audit row; `ADMIN_TOKEN` scoped by ingress
+- [x] [Provider registry](features.md#providers) — PRD-020: OpenRouter is no longer the core; with `PROVIDERS_FILE`, each model routes to the provider that lists it (local servers such as Ollama, vLLM or LM Studio, or any OpenAI-compatible cloud), with per-provider trust, BYOK, usage estimates and `max_context_tokens`. With no file, the legacy single OpenRouter provider is unchanged. Only LM Studio was run end to end
 - [x] [Real-time streaming](features.md#real-time-delivery) — PRD-021: opt-in per role (`stream:realtime`, `reasoning:view`) and off by default (`STREAMING_ENABLED`); text released while the model writes it, each segment redacted first, tool calls held until the action policy has decided them; the chat UI shows a progress line, a live answer and a reasoning block. Verified end to end with OpenCode 2.3.2 and Cline 3.0.74, both against the stub upstream, not a live model
 - [x] [Database resilience](deployment.md#what-a-database-outage-does) — retry and circuit breaker on the database path, an audit journal with a drainer, `503` with `Retry-After` on every ingress, `GET /storage/status` and an admin Storage page
 - [x] [Provider fallback and a native Anthropic adapter](features.md#provider-fallback-and-anthropic) — PRD-022: ordered fallback chains per model, a per-provider circuit breaker, `type: anthropic` providers, one audit row per attempt and `GET /providers/status`; off unless `PROVIDER_CHAINS_FILE` is set
@@ -34,13 +36,15 @@ Database resilience has shipped ([PRD-018](../.agents/PRDs/PRD-018-db-resilience
 - [x] **Retry and circuit breaker** on the database path, shipped in [PRD-018](../.agents/PRDs/PRD-018-db-resilience/PRD.md): a brief blip is ridden out instead of surfaced as a `500`, and a breaker that opens still refuses rather than waving requests through; the duplicate check and usage gate fail closed. See [What a database outage does](deployment.md#what-a-database-outage-does).
 - [x] **Offline buffering of audit writes**, shipped in [PRD-018](../.agents/PRDs/PRD-018-db-resilience/PRD.md): an audit row that cannot land is journaled and drained, so it is not lost to a storage blip. The gate checks are not buffered, by design. Not covered: a resend on another instance before the drain (T4), and a stalled driver call.
 - [x] **A second provider as fallback to OpenRouter**, shipped in [PRD-022](../.agents/PRDs/PRD-022-provider-fallback-and-native-adapters/PRD.md): ordered fallback chains per model with a per-provider circuit breaker, a native Anthropic adapter, one audit row per attempt and `GET /providers/status`. Trust, role, capability, bring-your-own-key and redaction are checked for every candidate, and nothing is retried after a stream has started. See [Provider fallback and Anthropic](features.md#provider-fallback-and-anthropic) and [Provider outages](deployment.md#provider-outages).
+- [x] **Semantic duplicate detection**, shipped in [PRD-024](../.agents/PRDs/PRD-024-semantic-duplicates/PRD.md): an optional in-process embedding tier behind the exact check, `off` by default and rolled out `shadow` before `enforce`, with a lexical veto. Shipped threshold 0.98: precision 1.00, recall 0.4625, a real cost. See [Semantic matching](features.md#semantic-matching) and [Semantic duplicate tier](deployment.md#semantic-duplicate-tier).
 - [x] **Websocket session affinity**, so the chat UI can run behind a load balancer. Shipped (PRD-019): a sticky, health-checked Caddy balancer in `docker-compose.lb.yml`, a `/ready` probe and a rolling restart script — see [Multiple instances](deployment.md#multiple-instances).
 
 ### Planned
 
-- [ ] Semantic (not just exact-match) duplicate detection
+- [ ] Make the semantic duplicate step meet its 30 ms p95 at the default 200 candidates (measured 32.88 ms): lower `DUPLICATE_SEMANTIC_MAX_CANDIDATES` or vectorise `best_match`. See [Semantic matching](features.md#semantic-matching)
+- [ ] The open items under [Real-time streaming](#openai-compatible-endpoint) and [MCP servers and agent skills](#mcp-servers-and-agent-skills) below
 
-Everything below this line is **intended direction, not current behavior**, except where a section says it has shipped. Ingresses today: `POST /query`, the chat UI and `POST /v1/chat/completions`.
+Everything below this line is **intended direction, not current behavior**, except where a section says it has shipped. Ingresses today: `POST /query`, the chat UI, `POST /v1/chat/completions` and, when `MCP_ENABLED`, `POST /mcp`.
 
 ### OpenAI-compatible endpoint
 

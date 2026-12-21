@@ -53,13 +53,18 @@ from app.db.models import (
     CREATE_CHAT_MESSAGES_TABLE,
     CREATE_CHAT_SESSIONS_TABLE,
     CREATE_CHAT_SESSIONS_USER_INDEX,
+    CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
+    CREATE_DEDUP_EMBEDDINGS_TABLE,
+    CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
     CREATE_USAGE_DAILY_TABLE,
     CREATE_USERS_TABLE,
     CREATE_USERS_TOKEN_HASH_INDEX,
     USERS_ADDED_COLUMNS,
     ActionDecisionRow,
     AuditLog,
+    Candidate,
     ChatSession,
+    SemanticShadowRow,
     StoredMessage,
     UsageAdmission,
     UsageDay,
@@ -1480,6 +1485,20 @@ def init_db() -> None:
     `chat_messages` pass's reason, which makes it the fourth table on this path.
     In steady state the cost is one more `PRAGMA table_info` and two
     `CREATE INDEX IF NOT EXISTS` no-ops.
+
+    PRD-024 STORY-004 adds `dedup_embeddings` and its two indexes (Section 4,
+    D5), a new table, so it arrives by CREATE alone with no added-columns
+    mapping, and `audit_logs.semantic_outcome`, `semantic_match_id` and
+    `semantic_similarity` ride the existing `audit_logs` pass: nullable, no
+    default, no backfill, not indexed. No other statement in this block reads
+    the new table, so its position is not load-bearing. In steady state the
+    cost is three more `CREATE ... IF NOT EXISTS` no-ops.
+
+    PRD-024 STORY-005 ends the block with the `dedup_embeddings` retention
+    (D5, F5, T6): with `DUPLICATE_SEMANTIC_MODE` off, `DELETE FROM
+    dedup_embeddings` empties the table; otherwise a global sweep deletes rows
+    older than `_DEDUP_EMBEDDING_RETENTION`. It rides the same session and the
+    same `DB_BOOTSTRAP_ENABLED` gate, and the off path reads no clock.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
@@ -1506,6 +1525,24 @@ def init_db() -> None:
         conn.execute(CREATE_ACTION_DECISIONS_WRITE_ID_INDEX)
         # PRD-023 STORY-008: after the added-columns pass (it indexes a new column).
         conn.execute(CREATE_ACTION_DECISIONS_LINK_INDEX)
+        # PRD-024 STORY-004: a new table by CREATE alone, indexes after it.
+        conn.execute(CREATE_DEDUP_EMBEDDINGS_TABLE)
+        conn.execute(CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX)
+        conn.execute(CREATE_DEDUP_EMBEDDINGS_TS_INDEX)
+        # PRD-024 STORY-005 (D5, F5, T6): retention at boot. Off purges the
+        # whole table, so a deployment that turns the feature off keeps no
+        # embeddings of users' prompts; any other mode sweeps by age across
+        # all users. Both are idempotent, so two instances booting at once
+        # are harmless.
+        if settings.DUPLICATE_SEMANTIC_MODE == "off":
+            conn.execute("DELETE FROM dedup_embeddings")
+        else:
+            cutoff = (
+                datetime.now(timezone.utc) - _DEDUP_EMBEDDING_RETENTION
+            ).strftime(_TIMESTAMP_FORMAT)
+            conn.execute(
+                "DELETE FROM dedup_embeddings WHERE timestamp < ?", (cutoff,)
+            )
 
 
 def _add_missing_columns(
@@ -1588,10 +1625,11 @@ _INSERT_AUDIT_LOG_SQL = """
                 streamed_realtime, reasoning_shown,
                 stream_redaction_divergence, completion_id,
                 request_id, attempt, route_model, fallback_reason,
-                skipped_providers, cache_read_tokens, cache_write_tokens
+                skipped_providers, cache_read_tokens, cache_write_tokens,
+                semantic_outcome, semantic_match_id, semantic_similarity
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -1697,6 +1735,9 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
             entry.skipped_providers,
             entry.cache_read_tokens,
             entry.cache_write_tokens,
+            entry.semantic_outcome,
+            entry.semantic_match_id,
+            entry.semantic_similarity,
         ),
     )
     if keyed:
@@ -1721,6 +1762,41 @@ def insert_audit_log(entry: AuditLog) -> int:
         return _insert_audit_row(conn, entry)
 
     return _unit_of_work("insert_audit_log", _keyed_kind([entry.write_id]), _op)
+
+
+# PRD-024 D3, Risk 6: the prior-query predicates, shared with the semantic tier.
+# find_semantic_candidates interpolates this text; the five columns exist only
+# on audit_logs, so it is unambiguous in that JOIN. find_duplicate_timestamp
+# below keeps its own literal of the same predicates, in the same order, because
+# two source-scanning tests read it verbatim (the overlay parity test in
+# tests/test_db_resilience_overlay.py and the SQL snapshot in tests/test_db.py).
+# tests/test_semantic_storage.py pins this text as contained in that literal and
+# in the SQL the semantic lookup runs, so editing one place alone fails there.
+# audit_journal._is_prior_query mirrors the exact tier only (PRD-018 D12).
+_PRIOR_QUERY_PREDICATES = (
+    "success = 1 "
+    "AND was_duplicate_blocked = 0 "
+    "AND denied_permission IS NULL "
+    "AND (pattern_action IS NULL OR pattern_action <> 'flag') "
+    "AND limit_exceeded IS NULL"
+)
+
+# PRD-024 D5, F5, T6: how long an embedding is kept, the 24 h duplicate window
+# plus 1 h of slack. insert_dedup_embedding prunes the writer's own rows past it
+# and init_db sweeps every user's rows past it.
+_DEDUP_EMBEDDING_RETENTION = timedelta(hours=25)
+
+_FIND_SEMANTIC_CANDIDATES_SQL = f"""
+    SELECT e.audit_id, a.timestamp, e.embedding, e.veto_hash
+    FROM dedup_embeddings e
+    JOIN audit_logs a ON a.id = e.audit_id
+    WHERE e.user_id = ? AND e.context_hash = ? AND e.model_version = ?
+      AND e.timestamp >= ?
+      AND a.user_id = e.user_id
+      AND {_PRIOR_QUERY_PREDICATES}
+    ORDER BY e.timestamp DESC, e.audit_id DESC
+    LIMIT ?
+"""
 
 
 def find_duplicate_timestamp(user_id: str, dedup_key: str, since: str) -> Optional[str]:
@@ -1772,6 +1848,145 @@ def find_duplicate_timestamp(user_id: str, dedup_key: str, since: str) -> Option
         return row["timestamp"] if row is not None else None
 
     return _unit_of_work("find_duplicate_timestamp", StatementKind.READ, _op)
+
+
+def find_semantic_candidates(
+    user_id: str, context_hash: str, model_version: str, since: str, limit: int
+) -> list[Candidate]:
+    """The caller's prior embedded rows inside the window, newest first (PRD-024 6.3).
+
+    Scope never widens (D3): the caller's own rows (`e.user_id` and the audit
+    row's agree), the same `context_hash` and `model_version`, at or after
+    `since`, and only rows that pass the exact tier's prior-query predicates
+    (`_PRIOR_QUERY_PREDICATES`). The predicates are evaluated on the JOINed
+    audit row, not on a copy, so a row `mark_audit_log_failed` flips to
+    `success = 0` after its embedding was written leaves the result at once
+    (D4), and an embedding whose audit row is gone matches nothing.
+
+    No catch: a `StorageError` propagates and the caller fails closed as the
+    exact tier does (D13). `embedding` and `veto_hash` are never logged.
+    """
+
+    def _op(conn: _Connection) -> list[Candidate]:
+        rows = conn.execute(
+            _FIND_SEMANTIC_CANDIDATES_SQL,
+            (user_id, context_hash, model_version, since, limit),
+        ).fetchall()
+        return [
+            Candidate(
+                audit_id=row["audit_id"],
+                timestamp=row["timestamp"],
+                embedding=bytes(row["embedding"]),
+                veto_hash=row["veto_hash"],
+            )
+            for row in rows
+        ]
+
+    return _unit_of_work("find_semantic_candidates", StatementKind.READ, _op)
+
+
+def list_semantic_shadow_rows(
+    since: Optional[str] = None, until: Optional[str] = None
+) -> list[SemanticShadowRow]:
+    """Requests the semantic tier recorded as `shadow` or `vetoed` (PRD-024 F7).
+
+    One row per request: a fallback chain writes one audit row per attempt, all
+    with the same `semantic_*` values, so only the highest `id` of a
+    `request_id`'s flagged rows is kept (the window is not applied inside the
+    subquery, so a chain straddling `since` is still counted once). Rows with no
+    `request_id` are each their own request. `since` is inclusive and `until`
+    exclusive, compared as text against the stored `...Z` timestamps. The
+    matched row's preview comes from a LEFT JOIN: a matched row that is gone
+    yields `match_preview=None`. Embeddings and `veto_hash` are never read.
+    """
+    clauses = ["a.semantic_outcome IN ('shadow', 'vetoed')"]
+    params: list[str] = []
+    if since is not None:
+        clauses.append("a.timestamp >= ?")
+        params.append(since)
+    if until is not None:
+        clauses.append("a.timestamp < ?")
+        params.append(until)
+    clauses.append(
+        "(a.request_id IS NULL OR a.id = (SELECT MAX(x.id) FROM audit_logs x "
+        "WHERE x.request_id = a.request_id "
+        "AND x.semantic_outcome IN ('shadow', 'vetoed')))"
+    )
+    where = " AND ".join(clauses)
+
+    def _op(conn: _Connection) -> list[SemanticShadowRow]:
+        rows = conn.execute(
+            "SELECT a.id, a.timestamp, a.user_id, a.profile, "
+            "a.semantic_outcome, a.semantic_similarity, a.semantic_match_id, "
+            "a.prompt_preview, m.prompt_preview AS match_preview "
+            "FROM audit_logs a LEFT JOIN audit_logs m "
+            "ON m.id = a.semantic_match_id "
+            f"WHERE {where} ORDER BY a.timestamp, a.id",
+            tuple(params),
+        ).fetchall()
+        return [
+            SemanticShadowRow(
+                audit_id=row["id"],
+                timestamp=row["timestamp"],
+                user_id=row["user_id"],
+                profile=row["profile"],
+                outcome=row["semantic_outcome"],
+                similarity=row["semantic_similarity"],
+                match_id=row["semantic_match_id"],
+                prompt_preview=row["prompt_preview"],
+                match_preview=row["match_preview"],
+            )
+            for row in rows
+        ]
+
+    return _unit_of_work("list_semantic_shadow_rows", StatementKind.READ, _op)
+
+
+def insert_dedup_embedding(
+    audit_id: int,
+    user_id: str,
+    context_hash: str,
+    timestamp: str,
+    model_version: str,
+    veto_hash: str,
+    embedding: bytes,
+) -> None:
+    """Store one embedding and prune the writer's expired ones (PRD-024 D5, F5).
+
+    A plain INSERT: a second row for the same `audit_id` raises instead of
+    replacing. The prune deletes only this `user_id`'s rows older than
+    `_DEDUP_EMBEDDING_RETENTION` before the row's own `timestamp`; another
+    user's rows are never touched. The cutoff derives from the argument, not
+    from a clock, and is computed before the unit so a retry reuses it (a
+    malformed `timestamp` raises `ValueError`: a caller bug). Both statements
+    run in one transaction, so a failed prune rolls the INSERT back.
+
+    No catch: a `StorageError` propagates and the caller fails open (D13).
+    `embedding` and `veto_hash` are never logged.
+    """
+    cutoff = (
+        datetime.strptime(timestamp, _TIMESTAMP_FORMAT) - _DEDUP_EMBEDDING_RETENTION
+    ).strftime(_TIMESTAMP_FORMAT)
+
+    def _op(conn: _Connection) -> None:
+        conn.execute(
+            """
+            INSERT INTO dedup_embeddings
+                (audit_id, user_id, context_hash, timestamp, model_version,
+                 veto_hash, embedding)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (audit_id, user_id, context_hash, timestamp, model_version,
+             veto_hash, embedding),
+        )
+        conn.execute(
+            "DELETE FROM dedup_embeddings WHERE user_id = ? AND timestamp < ?",
+            (user_id, cutoff),
+        )
+
+    return _unit_of_work(
+        "insert_dedup_embedding", StatementKind.NON_IDEMPOTENT, _op
+    )
 
 
 def mark_audit_log_failed(audit_id: int, error_message: str) -> None:

@@ -546,6 +546,24 @@ def _check_default_profile(profiles: Mapping[str, Profile], source: str, note: s
         )
 
 
+def _check_semantic_profiles(profiles: Mapping[str, Profile], source: str) -> None:
+    """Every `DUPLICATE_SEMANTIC_PROFILES` entry must name a defined profile (PRD-024 D6).
+
+    Lives here for the reason `_check_default_profile` does: the profiles come
+    from PATTERNS_FILE, which `Settings` never reads, and this module imports
+    `settings`. Skipped when the mode is off, so off reads nothing new (D10).
+    Names are exact-case, as everywhere else in the policy.
+    """
+    if settings.DUPLICATE_SEMANTIC_MODE == "off":
+        return
+    for name in sorted(settings.semantic_profiles):
+        if name not in profiles:
+            raise PatternConfigError(
+                f"DUPLICATE_SEMANTIC_PROFILES entry {name!r} names a profile {source} does "
+                f"not define (defined profiles: {_allowed(profiles)})"
+            )
+
+
 def load() -> None:
     """Read PATTERNS_FILE and replace the policy wholesale, or fail startup.
 
@@ -587,6 +605,7 @@ def load() -> None:
         _check_default_profile(
             BUILT_IN_POLICY.profiles, "the built-in policy", "; PATTERNS_FILE is unset"
         )
+        _check_semantic_profiles(BUILT_IN_POLICY.profiles, "the built-in policy")
         return
 
     try:
@@ -609,5 +628,6 @@ def load() -> None:
     lists = _parse_lists(path, document["lists"])
     profiles = _parse_profiles(path, document["profiles"], lists)
     _check_default_profile(profiles, f"PATTERNS_FILE '{path}'")
+    _check_semantic_profiles(profiles, f"PATTERNS_FILE '{path}'")
 
     _policy = PatternPolicy(lists=lists, profiles=profiles)

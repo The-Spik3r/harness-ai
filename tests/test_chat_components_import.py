@@ -32,6 +32,7 @@ _EXPECTED_RENDERERS = [
     "render_user",
     "render_assistant",
     "render_duplicate",
+    "render_semantic_duplicate",  # PRD-024 STORY-010
     "render_injection",
     "render_forbidden",
     "render_context_limit",
@@ -50,6 +51,7 @@ _KINDS = [
     "user",
     "assistant",
     "duplicate",
+    "semantic_duplicate",  # PRD-024 STORY-010
     "injection",
     "forbidden",
     "context_limit",

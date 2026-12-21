@@ -821,3 +821,62 @@ def test_examples_patterns_yaml_loads_to_the_built_in_policy(monkeypatch, _reset
     assert policy == BUILT_IN_POLICY
     assert list(policy.lists) == list(BUILT_IN_POLICY.lists)
     assert list(policy.profiles) == list(BUILT_IN_POLICY.profiles)
+
+
+# --- PRD-024 STORY-003: DUPLICATE_SEMANTIC_PROFILES membership (D6, D10) -----
+
+
+@pytest.fixture
+def _semantic_on(monkeypatch):
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_MODE", "shadow")
+
+
+def test_semantic_profile_not_in_policy_is_rejected_built_in(monkeypatch, _semantic_on, _reset_policy):
+    monkeypatch.setattr(settings, "PATTERNS_FILE", "")
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_PROFILES", "chat,nope")
+    before = pattern_config._policy
+
+    with pytest.raises(PatternConfigError) as exc_info:
+        pattern_config.load()
+
+    message = str(exc_info.value)
+    assert "DUPLICATE_SEMANTIC_PROFILES" in message
+    assert "'nope'" in message
+    assert "chat" in message
+    assert pattern_config._policy is before
+
+
+def test_semantic_profile_not_in_policy_is_rejected_file(tmp_path, monkeypatch, _semantic_on, _reset_policy):
+    monkeypatch.setattr(settings, "PATTERNS_FILE", _write(tmp_path, _VALID_FILE))
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_PROFILES", "chat,nope")
+    before = pattern_config._policy
+
+    with pytest.raises(PatternConfigError) as exc_info:
+        pattern_config.load()
+
+    message = str(exc_info.value)
+    assert "DUPLICATE_SEMANTIC_PROFILES" in message
+    assert "'nope'" in message
+    assert pattern_config._policy is before
+
+
+def test_semantic_profiles_defined_by_the_policy_load(tmp_path, monkeypatch, _semantic_on, _reset_policy):
+    monkeypatch.setattr(settings, "PATTERNS_FILE", "")
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_PROFILES", "chat,code")
+    pattern_config.load()
+
+    monkeypatch.setattr(settings, "PATTERNS_FILE", _write(tmp_path, _VALID_FILE))
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_PROFILES", "chat")
+    pattern_config.load()
+
+
+def test_semantic_profiles_unchecked_when_off(tmp_path, monkeypatch, _reset_policy):
+    """D10: with the mode off the list is not read at load()."""
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_MODE", "off")
+    monkeypatch.setattr(settings, "DUPLICATE_SEMANTIC_PROFILES", "nope")
+
+    monkeypatch.setattr(settings, "PATTERNS_FILE", "")
+    pattern_config.load()
+
+    monkeypatch.setattr(settings, "PATTERNS_FILE", _write(tmp_path, _VALID_FILE))
+    pattern_config.load()

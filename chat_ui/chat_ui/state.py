@@ -14,6 +14,7 @@ from app.models.schemas import (
     QueryBlockedContextLimitResponse,
     QueryBlockedDuplicateResponse,
     QueryBlockedForbiddenResponse,
+    QueryBlockedSemanticDuplicateResponse,
     QueryBlockedSuspiciousResponse,
     QueryBlockedUsageLimitResponse,
     QuerySuccessResponse,
@@ -153,7 +154,8 @@ def _to_chat_message(row: StoredMessage) -> ChatMessage:
     '2m ago' is wrong the moment it is read back") and are recomputed here
     through the same `format_duplicate_info` the live duplicate branch calls in
     `_do_send`, so "already sent 2m ago" reads correctly hours later. It is
-    called **only** for `kind == "duplicate"`: the function returns
+    called **only** for `kind in ("duplicate", "semantic_duplicate")` (PRD-024
+    STORY-010: the second takes the semantic wording): the function returns
     DUPLICATE_FALLBACK_TEXT rather than "" for an empty timestamp, so running
     every kind through it would put duplicate copy on a user bubble --
     invisible today, because only `render_duplicate` reads those fields, and a
@@ -172,8 +174,10 @@ def _to_chat_message(row: StoredMessage) -> ChatMessage:
     """
     relative_info = ""
     release_info = ""
-    if row.kind == "duplicate":
-        relative_info, release_info = format_duplicate_info(row.first_query_at or "")
+    if row.kind in ("duplicate", "semantic_duplicate"):
+        relative_info, release_info = format_duplicate_info(
+            row.first_query_at or "", semantic=row.kind == "semantic_duplicate"
+        )
 
     return ChatMessage(
         kind=row.kind,
@@ -1458,6 +1462,20 @@ class ChatState(rx.State):
                     # answer.
                     history_trimmed=trimmed,
                 )
+            elif isinstance(result, QueryBlockedSemanticDuplicateResponse):
+                # PRD-024 F8: a near-duplicate hold. Its own kind, so reload
+                # restores the semantic copy (the kind column has no CHECK).
+                relative_info, release_info = format_duplicate_info(
+                    result.first_query_at, semantic=True
+                )
+                bubble = ChatMessage(
+                    kind="semantic_duplicate",
+                    content=result.reason,
+                    prompt=text,
+                    first_query_at=result.first_query_at,
+                    duplicate_relative_info=relative_info,
+                    duplicate_release_info=release_info,
+                )
             elif isinstance(result, QueryBlockedDuplicateResponse):
                 relative_info, release_info = format_duplicate_info(
                     result.first_query_at
@@ -1532,10 +1550,11 @@ class ChatState(rx.State):
                     detail=format_usage_limit_notice(result.limit, result.resets_at),
                 )
             else:
-                # Unreachable: this chain now covers all six members of
+                # Unreachable: this chain now covers all seven members of
                 # QueryResponse (PRD-010 STORY-013 added the fifth, PRD-013
                 # STORY-011 the sixth, which STORY-014 gave its own
-                # `usage_limit` bubble). Kept so a seventh
+                # `usage_limit` bubble; PRD-024 STORY-009 the semantic hold,
+                # which STORY-010 gave its own `semantic_duplicate` bubble). Kept so an eighth
                 # member added later without updating the chain surfaces as a
                 # visible bubble instead of an unhandled exception -- the same
                 # "no silent drops" guarantee `render_fallback` makes at the

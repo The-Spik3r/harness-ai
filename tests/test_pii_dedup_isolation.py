@@ -19,6 +19,7 @@ import app.services.audit_logger as audit_logger
 import app.services.duplicate_checker as duplicate_checker
 import app.services.pattern_detector as pattern_detector
 import app.services.query_pipeline as query_pipeline
+import app.services.semantic_duplicates as semantic_duplicates
 from app.services.duplicate_checker import (
     DuplicateCheckResult,
     check_duplicate,
@@ -236,6 +237,14 @@ def test_duplicate_checker_has_no_redaction_dependency():
     assert "presidio" not in source
     assert set(vars(duplicate_checker)) & {"redact", "pii_redactor", "PiiRedactorError"} == set()
 
+    # PRD-024 STORY-006: the semantic tier is embedded from raw text and must not
+    # grow a redaction dependency either.
+    semantic_source = inspect.getsource(semantic_duplicates).lower()
+
+    assert "pii" not in semantic_source
+    assert "redact" not in semantic_source
+    assert "presidio" not in semantic_source
+
 
 def test_hash_prompt_is_plain_sha256_of_utf8_text():
     for text in (_PROMPT_A, _PROMPT_B, _REDACTED_BOTH, "", "acentuación y emoji 🙂"):
@@ -404,7 +413,10 @@ def test_hash_prompt_call_sites_are_exactly_the_three_audited_ones():
         # PRD-017 D4 (STORY-006): a second site, the tool-shaped key's anchor (the
         # last user turn). Same input rule: run_conversation passes the raw
         # conversation at step 1, before any redaction, so it hashes raw text only.
-        "app/services/duplicate_checker.py": 2,
+        # PRD-024 STORY-002 (6.2): back to one site. dedup_parts now returns the raw
+        # anchor text of both branches and dedup_key hashes it once; the input is
+        # still raw text only, and the key's bytes did not move.
+        "app/services/duplicate_checker.py": 1,
         # PRD-016 Section 6.10 (STORY-015): arguments_hash of an action decision. The
         # site receives raw text only: the tool call's full arguments string as the
         # agent sent it, never the redacted preview.

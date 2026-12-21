@@ -16,3 +16,6 @@ PyYAML
 sqlglot==30.27.0
 anthropic==2.11.0
 mcp==2.3.0
+# PRD-024 STORY-001: semantic duplicate tier (ONNX MiniLM inference); see .agents/PRDs/PRD-024-semantic-duplicates/SPIKE.md
+onnxruntime==1.32.0
+tokenizers==0.23.3
