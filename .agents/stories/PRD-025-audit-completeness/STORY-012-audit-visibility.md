@@ -38,6 +38,7 @@ As a security admin, I want open and incomplete streams visible and filterable, 
 - `app/routers/admin.py`, `app/models/schemas.py`, `list_audit_logs`; `chat_ui/chat_ui/admin_state.py` and the Register component, reusing the existing marker component.
 - frontend-design (verbatim): *"Let each element do exactly one job"*; quality floor *"visible keyboard focus, reduced motion respected"* for any new control (the marks add none).
 - The storage counters already shipped in STORY-002. Guards: `test_audit_endpoint_contract_has_no_preview_fields`, `tests/test_copy.py` census, `tests/test_admin_palette.py`.
+- Orchestrator decision (STORY-003): `derive_verdict` (`chat_ui/chat_ui/admin_formatting.py`) shows an `open` row as `fault` because `success=0`. The Register must show `OPEN` for a live stream, not a fault; an `incomplete` row stays a fault, with its mark.
 
 ## Dependencies
 

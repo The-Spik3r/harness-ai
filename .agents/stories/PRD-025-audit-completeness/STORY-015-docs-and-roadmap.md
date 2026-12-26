@@ -37,6 +37,7 @@ As an auditor, I want the remaining holes in the trail written down with their r
 
 - Figures come from the STORY-013 and STORY-014 reports; do not restate targets as results.
 - `CHANGELOG.md` and the version bump belong to the release PR, not to this story.
+- Orchestrator decision (STORY-003): document rolling back 0.7 to 0.6. Every 0.7 journal line carries the five new keys (as null even with all switches off), and 0.6.0 leaves a journal file with unknown keys on disk undrained (`held_back_files` +1), so drain first (`journal.entries` = 0 in `/storage/status`). Leftover `open` rows count as failed attempts under 0.6.0. `success_rate` dips while a stream is open.
 
 ## Dependencies
 
