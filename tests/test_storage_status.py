@@ -46,7 +46,12 @@ _JOURNAL_KEYS = {
 _COUNTER_KEYS = {
     "retries", "exhausted", "breaker_opens", "journal_appended", "journal_drained",
     "torn_tail_discarded",
+    # PRD-025 STORY-002: the four stream/stall counters (PRD Section 10).
+    "stream_rows_opened", "stream_rows_closed", "stream_rows_swept", "audit_writes_stalled",
 }
+_PRD_025_COUNTERS = (
+    "stream_rows_opened", "stream_rows_closed", "stream_rows_swept", "audit_writes_stalled",
+)
 
 
 @pytest.fixture
@@ -183,6 +188,8 @@ def test_endpoint_returns_every_prd_key_for_the_admin_token(monkeypatch):
     }
     assert set(body["journal"]) == _JOURNAL_KEYS
     assert set(body["counters"]) == _COUNTER_KEYS
+    # PRD-025 STORY-002: 0 on a fresh process, and the driver is forbidden above.
+    assert [body["counters"][name] for name in _PRD_025_COUNTERS] == [0, 0, 0, 0]
     assert body["breaker"]["state"] == "closed"
 
 
@@ -353,3 +360,38 @@ def test_circuit_breaker_knows_neither_database_nor_counters():
     )
     assert "storage_counters" not in source
     assert "app.db" not in source
+
+
+# --- PRD-025 STORY-002: stream and stall counters ------------------------------
+
+
+def test_stream_and_stall_counters_are_zero_after_reset():
+    storage_counters.stream_row_opened()
+    storage_counters.stream_row_closed()
+    storage_counters.stream_rows_swept(2)
+    storage_counters.audit_write_stalled()
+    storage_counters._reset()
+    snap = storage_counters.snapshot()
+    assert [getattr(snap, name) for name in _PRD_025_COUNTERS] == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "function, name",
+    [
+        ("stream_row_opened", "stream_rows_opened"),
+        ("stream_row_closed", "stream_rows_closed"),
+        ("audit_write_stalled", "audit_writes_stalled"),
+    ],
+)
+def test_one_call_counts_once_in_its_own_counter(function, name):
+    getattr(storage_counters, function)()
+    snap = storage_counters.snapshot()
+    assert {n: getattr(snap, n) for n in _PRD_025_COUNTERS} == {
+        n: int(n == name) for n in _PRD_025_COUNTERS
+    }
+
+
+def test_stream_rows_swept_adds_the_count():
+    storage_counters.stream_rows_swept(3)
+    storage_counters.stream_rows_swept(2)
+    assert storage_counters.snapshot().stream_rows_swept == 5
