@@ -3,7 +3,7 @@ story: STORY-002
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-002-settings-and-storage-counters.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: 93459ac
 status: COMPLETE
 completed: 2026-12-26
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-26
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-002-settings-and-storage-counters.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness` (committed on `wt/PRD-025/STORY-002`)
-**Commit**: `pending`
+**Commit**: `93459ac`
 
 ## Summary
 
