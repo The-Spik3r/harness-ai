@@ -12,7 +12,7 @@ labels: [backend, storage, research]
 epic_branch: epic/PRD-025-audit-completeness
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-001-spike-driver-and-runtime-facts.plan.md
 report: .agents/reports/PRD-025-audit-completeness/STORY-001-spike-driver-and-runtime-facts.report.md
-commit: null
+commit: 7906837
 depends_on: []
 blocks: [STORY-004]
 skills: []
