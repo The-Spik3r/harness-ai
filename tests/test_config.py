@@ -2114,3 +2114,99 @@ def test_semantic_threshold_code_override():
     # The override is for the literal profile "code" only.
     assert override.semantic_threshold("chat") == 0.9
     assert override.semantic_threshold("anything-else") == 0.9
+
+
+# --- PRD-025 STORY-002: audit completeness settings (Section 9.3, D13) ---
+#
+# Nothing reads these yet -- STORY-004, 005, 009 and 010 do.
+
+_AUDIT_COMPLETENESS_DEFAULTS = {
+    "AUDIT_STREAM_WRITE_AHEAD": False,
+    "AUDIT_STREAM_STALE_SECONDS": 3600,
+    "AUDIT_WRITE_DEADLINE_SECONDS": 0,
+    "MCP_AUDIT_DISCOVERY": False,
+}
+
+
+def test_audit_completeness_settings_default_off(monkeypatch):
+    for var in _AUDIT_COMPLETENESS_DEFAULTS:
+        monkeypatch.delenv(var, raising=False)
+
+    result = _settings(DATABASE_URL=_LOCAL_URL)
+
+    for var, default in _AUDIT_COMPLETENESS_DEFAULTS.items():
+        assert getattr(result, var) == default, var
+
+
+@pytest.mark.parametrize("value", [299, 0, -1])
+def test_audit_stream_stale_seconds_below_300_is_a_startup_error(value):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=_LOCAL_URL, AUDIT_STREAM_STALE_SECONDS=value)
+
+    message = str(exc_info.value)
+    assert "AUDIT_STREAM_STALE_SECONDS must be at least 300" in message
+    assert f"got {value}" in message
+    assert "Example" in message
+
+
+def test_audit_stream_stale_seconds_accepts_the_minimum():
+    result = _settings(DATABASE_URL=_LOCAL_URL, AUDIT_STREAM_STALE_SECONDS=300)
+
+    assert result.AUDIT_STREAM_STALE_SECONDS == 300
+
+
+@pytest.mark.parametrize("value", ["-1", "0.5", "60.1", "nan", "inf", "-inf"])
+def test_audit_write_deadline_out_of_range_is_a_startup_error(value):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=_LOCAL_URL, AUDIT_WRITE_DEADLINE_SECONDS=value)
+
+    message = str(exc_info.value)
+    assert "AUDIT_WRITE_DEADLINE_SECONDS must be 0 or between 1 and 60" in message
+    assert "Example" in message
+
+
+@pytest.mark.parametrize("value", [0, 1, 5, 60])
+def test_audit_write_deadline_accepts_off_and_the_range(value):
+    result = _settings(DATABASE_URL=_LOCAL_URL, AUDIT_WRITE_DEADLINE_SECONDS=value)
+
+    assert result.AUDIT_WRITE_DEADLINE_SECONDS == value
+
+
+def test_write_ahead_without_streaming_warns_and_starts(caplog):
+    with caplog.at_level("WARNING", logger="app.config"):
+        result = _settings(
+            DATABASE_URL=_LOCAL_URL, AUDIT_STREAM_WRITE_AHEAD=True, STREAMING_ENABLED=False
+        )
+
+    assert result.AUDIT_STREAM_WRITE_AHEAD is True
+    [record] = [r for r in caplog.records if r.name == "app.config"]
+    assert record.levelname == "WARNING"
+    assert "AUDIT_STREAM_WRITE_AHEAD" in record.getMessage()
+    assert "STREAMING_ENABLED" in record.getMessage()
+
+
+@pytest.mark.parametrize("write_ahead, streaming", [(True, True), (False, False), (False, True)])
+def test_no_write_ahead_warning_otherwise(caplog, write_ahead, streaming):
+    with caplog.at_level("WARNING", logger="app.config"):
+        _settings(
+            DATABASE_URL=_LOCAL_URL,
+            AUDIT_STREAM_WRITE_AHEAD=write_ahead,
+            STREAMING_ENABLED=streaming,
+        )
+
+    assert not [r for r in caplog.records if r.name == "app.config"]
+
+
+def test_mcp_audit_discovery_without_mcp_is_accepted():
+    result = _settings(DATABASE_URL=_LOCAL_URL, MCP_AUDIT_DISCOVERY=True, MCP_ENABLED=False)
+
+    assert result.MCP_AUDIT_DISCOVERY is True
+
+
+def test_env_example_documents_the_audit_completeness_settings():
+    lines = (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+
+    for var, default in _AUDIT_COMPLETENESS_DEFAULTS.items():
+        text = str(default).lower() if isinstance(default, bool) else str(default)
+        index = lines.index(f"{var}={text}")
+        assert lines[index - 1].startswith("#"), var

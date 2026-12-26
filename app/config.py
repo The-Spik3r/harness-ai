@@ -1,3 +1,4 @@
+import logging
 import re
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Optional
@@ -9,6 +10,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # One constant, owned by the journal (PRD-018 Section 9.3). audit_journal imports
 # no settings, so this import cannot form a cycle.
 from app.db.audit_journal import _JOURNAL_ENTRY_RESERVE_BYTES
+
+logger = logging.getLogger(__name__)
 
 # Accepted DATABASE_URL schemes (PRD-007 Section 4). Remote endpoints carry TLS
 # or the libSQL protocol and require a token; plaintext http:// is permitted
@@ -474,6 +477,10 @@ class Settings(BaseSettings):
     MCP_LINK_WINDOW_SECONDS: int = 300
     MCP_ALLOWED_ORIGINS: str = ""
 
+    # Audit rows for MCP discovery (`tools/list`) requests (PRD-025 Section 9.3,
+    # D11). Ignored unless MCP_ENABLED. Consumed by STORY-010.
+    MCP_AUDIT_DISCOVERY: bool = False
+
     # Tool calling on /v1 (PRD-017 Section 4, 9.3). The `/v1` router reads
     # both per request and passes them to the translator (STORY-008); step 7c
     # (STORY-010) will read them too. Per request is the _context_limit_exceeded
@@ -529,6 +536,20 @@ class Settings(BaseSettings):
     # minimum is two reserved entries per pipeline worker (model validator below).
     # Consumed by STORY-009 (open) and STORY-011 (headroom).
     AUDIT_BUFFER_MAX_BYTES: int = 67_108_864
+
+    # Audit completeness (PRD-025 Section 9.3). All off by default (D13).
+
+    # Record a streamed request's row before the first byte is released, and
+    # close it when the stream ends (D1). Consumed by STORY-004.
+    AUDIT_STREAM_WRITE_AHEAD: bool = False
+
+    # Seconds after which a row still `open` is taken as abandoned and marked
+    # incomplete (D5). Minimum 300. Consumed by STORY-005.
+    AUDIT_STREAM_STALE_SECONDS: int = 3600
+
+    # Deadline in seconds of one audit write before it goes to the journal (D7).
+    # 0 is off; otherwise 1 to 60. Consumed by STORY-009.
+    AUDIT_WRITE_DEADLINE_SECONDS: float = 0
 
     # Readiness (PRD-019 Section 9.3, D3, D5). `DRAIN_FILE`: while this file
     # exists `/ready` answers 503 `draining` (STORY-002 reads it). An absolute
@@ -816,6 +837,31 @@ class Settings(BaseSettings):
                 f"READY_DB_TIMEOUT_SECONDS must be greater than 0 and at most 10, got {value}. "
                 "It is the deadline in seconds of the SELECT 1 behind /ready and must stay "
                 "under the balancer's health timeout. Example: READY_DB_TIMEOUT_SECONDS=2.0."
+            )
+        return value
+
+    @field_validator("AUDIT_STREAM_STALE_SECONDS")
+    @classmethod
+    def _validate_audit_stream_stale_seconds(cls, value: int) -> int:
+        """At least 300, no upper bound (PRD-025 Section 9.3, D5)."""
+        if value < 300:
+            raise ValueError(
+                f"AUDIT_STREAM_STALE_SECONDS must be at least 300, got {value}. "
+                "It is the age in seconds after which a stream's open audit row is marked "
+                "incomplete, and must outlast any live stream. "
+                "Example: AUDIT_STREAM_STALE_SECONDS=3600."
+            )
+        return value
+
+    @field_validator("AUDIT_WRITE_DEADLINE_SECONDS")
+    @classmethod
+    def _validate_audit_write_deadline_seconds(cls, value: float) -> float:
+        """`0` or in [1, 60]; the comparisons also reject NaN (PRD-025 Section 9.3, D7)."""
+        if not (value == 0 or 1 <= value <= 60):
+            raise ValueError(
+                f"AUDIT_WRITE_DEADLINE_SECONDS must be 0 or between 1 and 60, got {value}. "
+                "It is the deadline in seconds of one audit write; 0 turns it off, and 5 is "
+                "the recommended value. Example: AUDIT_WRITE_DEADLINE_SECONDS=5."
             )
         return value
 
@@ -1140,6 +1186,19 @@ class Settings(BaseSettings):
                 f"got {self.AUDIT_BUFFER_MAX_BYTES}. It is the audit journal's capacity in bytes; "
                 "each pipeline worker needs a reserved entry plus room to spare, or a paid answer "
                 "could be refused for lack of space (PRD-018 D10). Example: AUDIT_BUFFER_MAX_BYTES=67108864."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _warn_write_ahead_without_streaming(self) -> "Settings":
+        """Write-ahead has nothing to act on with streaming off (PRD-025 Section 9.3).
+
+        A warning, not an error: startup continues.
+        """
+        if self.AUDIT_STREAM_WRITE_AHEAD and not self.STREAMING_ENABLED:
+            logger.warning(
+                "AUDIT_STREAM_WRITE_AHEAD=true has no effect while STREAMING_ENABLED=false: "
+                "no request is streamed, so no row is written ahead."
             )
         return self
 
