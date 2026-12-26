@@ -475,6 +475,11 @@ class StorageCountersResponse(BaseModel):
     journal_appended: int
     journal_drained: int
     torn_tail_discarded: int
+    # PRD-025 Section 10: stream rows recorded ahead, and stalled audit writes.
+    stream_rows_opened: int
+    stream_rows_closed: int
+    stream_rows_swept: int
+    audit_writes_stalled: int
 
 
 class StorageStatusResponse(BaseModel):

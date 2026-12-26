@@ -71,7 +71,11 @@ from .admin_copy import (
     STORAGE_LABEL_OLDEST,
     STORAGE_LABEL_SINCE,
     STORAGE_LABEL_SIZE,
+    STORAGE_LABEL_STALLED,
     STORAGE_LABEL_STATE,
+    STORAGE_LABEL_STREAM_CLOSED,
+    STORAGE_LABEL_STREAM_OPENED,
+    STORAGE_LABEL_STREAM_SWEPT,
     STORAGE_LABEL_TORN,
     STORAGE_NO,
     STORAGE_NO_JOURNAL,
@@ -642,6 +646,22 @@ def to_storage_view(status: "StorageStatus") -> StorageView:
             StorageFact(
                 label=STORAGE_LABEL_TORN,
                 value=format_count(counters.torn_tail_discarded),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STREAM_OPENED,
+                value=format_count(counters.stream_rows_opened),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STREAM_CLOSED,
+                value=format_count(counters.stream_rows_closed),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STREAM_SWEPT,
+                value=format_count(counters.stream_rows_swept),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STALLED,
+                value=format_count(counters.audit_writes_stalled),
             ),
         ],
         retries=_keyed_rows(counters.retries),

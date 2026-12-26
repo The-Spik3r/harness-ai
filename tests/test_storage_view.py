@@ -112,11 +112,21 @@ def test_counters_and_keyed_rows():
             exhausted={"admit_usage:outcome_unknown": 1},
             breaker_opens=4,
             journal_appended=1200,
+            # PRD-025 STORY-002: the four stream/stall counters.
+            stream_rows_opened=7,
+            stream_rows_closed=5,
+            stream_rows_swept=2,
+            audit_writes_stalled=3,
         )
     )
     counters = {fact.label: fact.value for fact in view.counters}
     assert counters[admin_copy.STORAGE_LABEL_BREAKER_OPENS] == "4"
     assert counters[admin_copy.STORAGE_LABEL_APPENDED] == "1,200"
+    # PRD-025 STORY-002: one row per new counter.
+    assert counters[admin_copy.STORAGE_LABEL_STREAM_OPENED] == "7"
+    assert counters[admin_copy.STORAGE_LABEL_STREAM_CLOSED] == "5"
+    assert counters[admin_copy.STORAGE_LABEL_STREAM_SWEPT] == "2"
+    assert counters[admin_copy.STORAGE_LABEL_STALLED] == "3"
     assert [(r.operation, r.failure_class, r.count) for r in view.retries] == [
         ("a_op", "dead_stream", "1"),
         ("b_op", "not_sent", "2"),
