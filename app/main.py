@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from app import __version__
 from app.config import settings
 from app.db import database, journal_drainer
 from app.db.database import init_db
@@ -48,7 +49,7 @@ async def lifespan(app: FastAPI):
     journal_drainer.stop()
 
 
-app = FastAPI(title="Harness IA", lifespan=lifespan)
+app = FastAPI(title="Harness IA", version=__version__, lifespan=lifespan)
 
 app.include_router(query_router.router)
 app.include_router(admin_router.router)

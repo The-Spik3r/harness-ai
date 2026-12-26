@@ -406,6 +406,7 @@ The deep reference lives in [`docs/`](docs/) — the README stays focused on wha
 | [Persistence & deployment](docs/deployment.md) | Where state lives, what is stored and who can read it, what a database outage does, running two instances behind a balancer (affinity, probes, timeouts, rolling restart), and migrating off SQLite. |
 | [Testing](docs/testing.md) | Running the suite, the libSQL diagnostics verdicts, and troubleshooting. |
 | [Roadmap](docs/roadmap.md) | Shipped, next up, and design notes for the planned work. |
+| [Changelog](CHANGELOG.md) | What changed in each release, from 0.1.0. |
 
 ---
 
