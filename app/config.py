@@ -540,7 +540,7 @@ class Settings(BaseSettings):
     # Audit completeness (PRD-025 Section 9.3). All off by default (D13).
 
     # Record a streamed request's row before the first byte is released, and
-    # close it when the stream ends (D1). Consumed by STORY-004.
+    # close it when the stream ends (D1). Consumed by STORY-006.
     AUDIT_STREAM_WRITE_AHEAD: bool = False
 
     # Seconds after which a row still `open` is taken as abandoned and marked
@@ -848,7 +848,7 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"AUDIT_STREAM_STALE_SECONDS must be at least 300, got {value}. "
                 "It is the age in seconds after which a stream's open audit row is marked "
-                "incomplete, and must outlast any live stream. "
+                "incomplete; a longer stream reads incomplete until it closes. "
                 "Example: AUDIT_STREAM_STALE_SECONDS=3600."
             )
         return value
