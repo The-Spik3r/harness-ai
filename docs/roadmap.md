@@ -42,6 +42,7 @@ Database resilience has shipped ([PRD-018](../.agents/PRDs/PRD-018-db-resilience
 ### Planned
 
 - [ ] Make the semantic duplicate step meet its 30 ms p95 at the default 200 candidates (measured 32.88 ms): lower `DUPLICATE_SEMANTIC_MAX_CANDIDATES` or vectorise `best_match`. See [Semantic matching](features.md#semantic-matching)
+- [ ] Audit completeness — [PRD-025](../.agents/PRDs/PRD-025-audit-completeness/PRD.md), draft with no stories yet: a write-ahead audit row for real-time streams, a deadline that journals a stalled audit write, reasoning evidence and optional MCP discovery rows, every switch off by default
 - [ ] The open items under [Real-time streaming](#openai-compatible-endpoint) and [MCP servers and agent skills](#mcp-servers-and-agent-skills) below
 
 Everything below this line is **intended direction, not current behavior**, except where a section says it has shipped. Ingresses today: `POST /query`, the chat UI, `POST /v1/chat/completions` and, when `MCP_ENABLED`, `POST /mcp`.

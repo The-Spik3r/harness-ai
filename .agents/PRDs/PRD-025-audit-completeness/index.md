@@ -1,0 +1,52 @@
+# PRD-025-audit-completeness: Audit Completeness — A Row for Every Release, Written Before the Text Leaves, and No Silent Holes — Story Board
+
+**PRD**: [PRD.md](./PRD.md)
+**Epic Branch**: `epic/PRD-025-audit-completeness` (base: `main`)
+**Status**: active
+
+## Progress
+
+0/15 stories done — 0%
+
+## Stories
+
+All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-story branches.
+
+| ID | Title | Type | Status | Complexity | Plan | Commit |
+|----|-------|------|--------|------------|------|--------|
+| STORY-001 | Spike: upsert WHERE, racing keyed inserts, generator close, kill mid-stream | spike | ⬜ todo | small | — | — |
+| STORY-002 | Four audit settings and the four stream/stall counters | feature | ⬜ todo | small | — | — |
+| STORY-003 | Five audit columns, the stream-state index, and the failed-attempts rule | feature | ⬜ todo | medium | — | — |
+| STORY-004 | One row per write_id: the closing upsert, journal supersede and drain precedence | feature | ⬜ todo | large | — | — |
+| STORY-005 | The stale-stream sweep, at boot and on the drainer thread | feature | ⬜ todo | small | — | — |
+| STORY-006 | Write-ahead row before the first real-time release, and every arm closes it | feature | ⬜ todo | large | — | — |
+| STORY-007 | Every exit after the upstream call writes a row | feature | ⬜ todo | medium | — | — |
+| STORY-008 | Reasoning hash and length on the row | feature | ⬜ todo | small | — | — |
+| STORY-009 | A stalled audit write is journaled after a deadline | feature | ⬜ todo | medium | — | — |
+| STORY-010 | Discovery rows for tools/list and prompts/get | feature | ⬜ todo | medium | — | — |
+| STORY-011 | GET /audit/discovery | feature | ⬜ todo | small | — | — |
+| STORY-012 | Stream state in GET /audit and the Register | feature | ⬜ todo | medium | — | — |
+| STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ⬜ todo | medium | — | — |
+| STORY-014 | Measure the first-token cost of write-ahead | technical | ⬜ todo | small | — | — |
+| STORY-015 | Docs, deployment notes and roadmap | technical | ⬜ todo | small | — | — |
+
+## Status Icons
+- ⬜ todo
+- 🟡 in-progress
+- ✅ done
+- 🔴 blocked
+
+## Dependencies
+
+- STORY-004 blocked by STORY-001, STORY-002, STORY-003
+- STORY-005 blocked by STORY-002, STORY-003
+- STORY-006 blocked by STORY-004, STORY-005
+- STORY-007 blocked by STORY-006
+- STORY-008 blocked by STORY-006
+- STORY-009 blocked by STORY-002, STORY-004
+- STORY-010 blocked by STORY-002, STORY-003
+- STORY-011 blocked by STORY-010
+- STORY-012 blocked by STORY-006, STORY-008, STORY-011
+- STORY-013 blocked by STORY-006, STORY-007, STORY-008, STORY-009, STORY-010
+- STORY-014 blocked by STORY-006
+- STORY-015 blocked by STORY-012, STORY-013, STORY-014

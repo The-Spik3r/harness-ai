@@ -1,0 +1,50 @@
+---
+id: STORY-009
+prd: PRD-025
+slug: audit-write-deadline
+title: "A stalled audit write is journaled after a deadline"
+type: feature
+priority: high
+complexity: medium
+phase: "4 - Stalls"
+status: todo
+labels: [backend, storage, resilience]
+epic_branch: epic/PRD-025-audit-completeness
+plan: null
+report: null
+commit: null
+depends_on: [STORY-002, STORY-004]
+blocks: [STORY-013]
+skills: []
+created: 2026-12-26
+updated: 2026-12-26
+---
+
+# STORY-009: A stalled audit write is journaled after a deadline
+
+## Description
+
+As a platform operator, I want an audit write that stalls to be journaled after a deadline, so that a silent database neither hides a paid answer's record nor holds the answer.
+
+## Acceptance Criteria
+
+- [ ] Given a deadline and a blocked insert, when `log_query` or `action_audit.record(..., audit_ref=...)` passes it, then the entry (decisions included) is journaled, a WARNING names user and `write_id`, `audit_writes_stalled` grows by 1, and the call returns as on `StorageUnavailableError`
+- [ ] Given the stalled insert lands later, before or after the drain, when both finish, then one row exists per `write_id`, and a late `open` never reverts a `closed`
+- [ ] Given the MCP pre-forward write with the deadline on, when it stalls, then the call is not forwarded until it returns and nothing is journaled
+- [ ] Given the deadline off, when writes run, then no executor thread is created and the write runs on the caller's thread; given it on and a healthy database, then nothing is journaled
+- [ ] Given `--run-chaos` and `docker pause` during step 8 with a 2 s deadline, when the buffered request finishes, then it is released within 2.5 s of step 8 and, after unpause, `COUNT(*) WHERE write_id=?` is 1, 5 of 5 runs
+
+## Technical Notes
+
+- Bounded executor of `PIPELINE_MAX_WORKERS` threads, lazily created; `cancel()` on expiry. An expiry is not reported to the breaker (OD4).
+- **Orchestrator decision (stories):** `tests/test_db_resilience_chaos.py` hard-codes the container `harness-libsql-dev`. The chaos container name must come from `HARNESS_LIBSQL_CONTAINER` (default `harness-libsql-dev`, the name `scripts/test-db-in-network.sh` already uses), so a parallel slot pauses its own server only.
+- When the journal append also fails after an expiry, `AuditUnavailableError` propagates as today.
+
+## Dependencies
+
+- **Blocked by**: STORY-002, STORY-004
+- **Blocks**: STORY-013
+
+## PRD Reference
+
+Source: [`PRD-025/PRD.md`](../../PRDs/PRD-025-audit-completeness/PRD.md) — Sections 4 (Stalled writes), 6.6, F3, D7, T7, T8
