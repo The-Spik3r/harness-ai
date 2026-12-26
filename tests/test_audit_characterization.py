@@ -132,6 +132,8 @@ FIELDS_ADDED_SINCE: frozenset[str] = frozenset({
     "skipped_providers", "cache_read_tokens", "cache_write_tokens",
     # PRD-024 STORY-004 (D4): the semantic tier's verdict columns.
     "semantic_outcome", "semantic_match_id", "semantic_similarity",
+    # PRD-025 STORY-003 (D1, D9): stream state and reasoning evidence.
+    "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
 })
 
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")

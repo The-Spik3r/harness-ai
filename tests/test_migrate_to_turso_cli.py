@@ -179,6 +179,7 @@ def test_dest_columns_match_the_ddl():
         "request_id", "attempt", "route_model", "fallback_reason",
         "skipped_providers", "cache_read_tokens", "cache_write_tokens",
         "semantic_outcome", "semantic_match_id", "semantic_similarity",
+        "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
         # session_id: PRD-008 STORY-002; dedup_key: PRD-009 STORY-002;
         # pattern_role, pattern_action: PRD-011 STORY-009 (D6);
         # profile: PRD-012 STORY-011 (D9)
@@ -189,6 +190,7 @@ def test_dest_columns_match_the_ddl():
         # streamed_realtime ... completion_id: PRD-021 STORY-009 (F7, D14, D17)
         # request_id ... cache_write_tokens: PRD-022 STORY-003 (F8, D10)
         # semantic_*: PRD-024 STORY-004 (D4)
+        # stream_state ... reasoning_chars: PRD-025 STORY-003 (D1, D9)
     ]
     assert migrate._ddl_columns(CREATE_USERS_TABLE) == [
         "user_id", "role", "token_hash", "active", "created_at",

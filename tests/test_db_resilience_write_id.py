@@ -251,6 +251,12 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
         "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
         "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
         "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
+        # PRD-025 STORY-003: the five stream and reasoning columns follow it.
+        "ALTER TABLE audit_logs ADD COLUMN stream_state TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN released_at TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN stream_owner TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN reasoning_hash TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN reasoning_chars INTEGER",
         "ALTER TABLE action_decisions ADD COLUMN write_id TEXT",
         # PRD-023 STORY-008 (D21): the eleven gateway columns follow write_id.
         "ALTER TABLE action_decisions ADD COLUMN surface TEXT NOT NULL DEFAULT 'v1'",
@@ -347,14 +353,17 @@ def test_existing_constructions_still_work_and_default_write_id_to_none():
     # audit fields follow completion_id, `id` still trailing.
     # PRD-024 STORY-004 (D4): three semantic_* fields follow cache_write_tokens,
     # before id, so [-18:] -> [-21:].
-    assert [f.name for f in dataclasses.fields(AuditLog)][-21:] == [
+    # PRD-025 STORY-003: five fields follow, before id ([-21:] -> [-26:]).
+    assert [f.name for f in dataclasses.fields(AuditLog)][-26:] == [
         "write_id", "provider", "upstream_model", "provider_trust",
         "pii_input_relaxed", "usage_estimated",
         "streamed_realtime", "reasoning_shown", "stream_redaction_divergence",
         "completion_id",
         "request_id", "attempt", "route_model", "fallback_reason",
         "skipped_providers", "cache_read_tokens", "cache_write_tokens",
-        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
+        "semantic_outcome", "semantic_match_id", "semantic_similarity",
+        "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+        "id",
     ]
     # PRD-023 STORY-008 (D21): the eleven gateway fields follow write_id; `id`
     # is still trailing.

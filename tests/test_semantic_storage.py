@@ -178,10 +178,14 @@ def test_semantic_columns_are_declared_in_both_places_and_last_before_id():
     for name, ddl in _SEMANTIC_COLUMNS.items():
         assert AUDIT_LOGS_ADDED_COLUMNS[name] == ddl
         assert f"{name} {ddl}" in CREATE_AUDIT_LOGS_TABLE
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-3:] == list(_SEMANTIC_COLUMNS)
-    assert _declared(CREATE_AUDIT_LOGS_TABLE)[-3:] == list(_SEMANTIC_COLUMNS)
+    # PRD-025 STORY-003: five columns follow these three, so [-3:] -> [-8:-5].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-8:-5] == list(_SEMANTIC_COLUMNS)
+    assert _declared(CREATE_AUDIT_LOGS_TABLE)[-8:-5] == list(_SEMANTIC_COLUMNS)
     names = [f.name for f in dataclasses.fields(AuditLog)]
-    assert names[-4:] == [*_SEMANTIC_COLUMNS, "id"]
+    assert names[-9:] == [
+        *_SEMANTIC_COLUMNS, "stream_state", "released_at", "stream_owner",
+        "reasoning_hash", "reasoning_chars", "id",
+    ]
 
 
 def test_the_table_and_index_ddl_are_idempotent_and_hold_no_text_column():

@@ -265,6 +265,9 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
         ("table", "dedup_embeddings"),
         ("index", "idx_dedup_embeddings_scope"),
         ("index", "idx_dedup_embeddings_ts"),
+        # PRD-025 STORY-003: the stream-state index. As with write_id, the
+        # legacy audit_logs already has the columns, so only the index is new.
+        ("index", "idx_audit_logs_stream_state"),
     }
     assert {key: after[key] for key in before} == before  # byte-identical
     assert get_user("dana").role == "user"
