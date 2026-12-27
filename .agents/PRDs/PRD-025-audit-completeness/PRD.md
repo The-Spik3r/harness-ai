@@ -138,7 +138,7 @@ Every known way for an attempt or a release to be missing from the record, on `m
 | H6 | `tools/list` / `prompts/get` release a catalogue and instructions with only an `INFO` line | PRD-023 O4; [mcp.py:186-202](../../../app/routers/mcp.py), [mcp_gateway.py:20](../../../app/services/mcp_gateway.py) | **Closed when enabled** (F6) |
 | H7 | A resend on another instance before this one drains is answered instead of held | PRD-018 T4 | **Accepted** (D12): both requests have rows, so the record is complete. The duplicate gap is measured |
 | H8 | The MCP outcome update is best effort, so an allowed, forwarded call can keep `outcome IS NULL` | [action_audit.py:401-426](../../../app/services/action_audit.py) | **Accepted**: the decision row exists and says "forwarded". NULL is documented as "outcome not recorded". Journaling updates needs a journal format change (Section 13) |
-| H9 | Requests refused because storage is unavailable write no row | PRD-018 O7 | **Accepted**: writing them would make the journal a traffic log. Counted in `/storage/status` |
+| H9 | Requests refused because storage is unavailable write no row | PRD-018 O7 | **Accepted**: writing them would make the journal a traffic log. The outage shows in `/storage/status`; refused requests are not counted one by one |
 | H10 | Refusals before the pipeline (`/v1` body validation, device header) write no row | [v1.py:465](../../../app/routers/v1.py) | **Accepted**: no identity-bound attempt reached a control. Logged |
 | H11 | A journaled row on a volume that never returns (an unshared volume, `docker compose down -v`) | PRD-018 Section 6.8; `docs/deployment.md:211` | **Accepted**, as in PRD-018 |
 

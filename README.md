@@ -229,6 +229,8 @@ Use [`tests/e2e/cline/action_policy.yaml`](tests/e2e/cline/action_policy.yaml) a
 
 Released text cannot be recalled, and reasoning is not checked as an answer: read [Real-time delivery](docs/features.md#real-time-delivery) for the visibility matrix, what the output gate costs (with the conditions it was measured under), the residual risks and the verified clients (OpenCode 2.3.2 and Cline 3.0.74, both run against the stub upstream, not a live model) before granting either permission.
 
+Three audit completeness switches (a row written before a stream's first byte, a deadline for a stalled audit write, rows for MCP discovery) are off by default: see [Turn on audit completeness](docs/deployment.md#turn-on-audit-completeness).
+
 ## MCP gateway and skills
 
 **Status: built and tested, behind `MCP_ENABLED` (default `false`).** Off, `/mcp` is not mounted and no MCP file is read. On, the harness fronts the MCP servers listed in `MCP_CONFIG_FILE` as one endpoint, `POST /mcp`, and a role sees only the tools of the skills it holds (`skill:<id>` in `RBAC_ROLES_FILE`). Each `tools/call` is decided by the [action policy](#action-policy-rules), the decision is recorded before the call is forwarded, and the result is inspected and never stored. The harness runs no tool code, but it forwards an allowed call to the server, which does.
