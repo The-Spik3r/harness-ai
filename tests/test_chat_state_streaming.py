@@ -22,6 +22,7 @@ import pytest
 
 from app.config import settings
 from app.db.database import insert_user
+from app.db.errors import WriteAheadError
 from app.db.models import User
 from app.models.schemas import QuerySuccessResponse
 from app.services import chat_sessions
@@ -278,6 +279,23 @@ async def test_a_mid_stream_fault_shows_the_upstream_error_bubble_and_no_partial
     assert rows
     for row in rows:
         assert "PARTIAL" not in repr(row)
+    assert _live(state) == _LIVE_DEFAULTS
+    assert state.pending is False
+
+
+@pytest.mark.asyncio
+async def test_a_refused_write_ahead_shows_the_audit_unavailable_notice(temp_db, monkeypatch):
+    """PRD-025 D3: the existing fixed copy, and nothing of the answer on screen."""
+
+    def _refused(sink):
+        sink.phase("thinking")
+        raise WriteAheadError("the write-ahead audit row could not be recorded")
+
+    monkeypatch.setattr(chat_state_mod, "run_query", lambda *a, sink=None, **k: _refused(sink))
+    state = _make_state()
+    await _send(state, "hello")
+
+    assert state.messages[-1].detail == chat_state_mod.AUDIT_UNAVAILABLE_NOTICE
     assert _live(state) == _LIVE_DEFAULTS
     assert state.pending is False
 

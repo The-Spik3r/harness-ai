@@ -150,6 +150,18 @@ class AuditUnavailableError(StorageError):
     """
 
 
+class WriteAheadError(AuditUnavailableError):
+    """A real-time answer's write-ahead row could not be recorded (PRD-025 D3, F1).
+
+    Raised only by `query_pipeline.run_conversation`, before the first release:
+    no content and no reasoning has reached the reader. It covers every
+    `StorageError` of that one write, a statement fault included, so each
+    ingress answers it as it answers an unrecordable request. The `/v1` stream
+    also tells it apart: it alone is followed by `[DONE]`. The message is fixed
+    text, never the driver's.
+    """
+
+
 class AuditHeadroomError(AuditUnavailableError):
     """The journal is above its admission headroom: refuse at pipeline entry (PRD-018 D10, 6.8 Bounds).
 

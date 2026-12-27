@@ -891,7 +891,8 @@ def test_every_log_query_call_site_in_the_pipeline_passes_profile():
 
     # Eleven since PRD-013 STORY-011 added the usage-limit arm (step 2c, D6),
     # which passes `profile_name` like the others. Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
-    assert len(calls) == 12, f"expected twelve log_query call sites, found {len(calls)}"
+    # Thirteen since PRD-025 D3 added the write-ahead `open` row (STORY-006).
+    assert len(calls) == 13, f"expected thirteen log_query call sites, found {len(calls)}"
 
     missing = [call for call in calls if "profile=" not in call]
     assert missing == [], f"log_query call sites not passing profile: {missing}"
@@ -904,7 +905,8 @@ def test_every_log_query_call_site_in_the_pipeline_passes_ignored_params():
     calls = _log_query_call_sources(inspect.getsource(query_pipeline))
 
     # Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
-    assert len(calls) == 12, f"expected twelve log_query call sites, found {len(calls)}"
+    # Thirteen since PRD-025 D3 added the write-ahead `open` row (STORY-006).
+    assert len(calls) == 13, f"expected thirteen log_query call sites, found {len(calls)}"
 
     missing = [call for call in calls if "ignored_params=" not in call]
     assert missing == [], f"log_query call sites not passing ignored_params: {missing}"

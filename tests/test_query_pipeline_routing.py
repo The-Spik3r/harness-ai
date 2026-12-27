@@ -405,6 +405,7 @@ def test_every_log_query_call_in_the_pipeline_passes_the_route_fields():
     calls = [m.start() for m in re.finditer(r"\blog_query\(", source)]
     # The import line has no "(": 11 call sites plus `_deny`'s, one `def _deny` helper.
     # Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
-    assert len(calls) == 12, len(calls)
+    # Thirteen since PRD-025 D3 added the write-ahead `open` row (STORY-006).
+    assert len(calls) == 13, len(calls)
     for start in calls:
         assert "_route_fields(route)" in source[start:start + 120], source[start:start + 80]
