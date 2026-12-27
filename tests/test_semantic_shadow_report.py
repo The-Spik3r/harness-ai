@@ -2,7 +2,7 @@
 
 The script reads `audit_logs` through `database.list_semantic_shadow_rows` and
 re-tests the stored similarity; it never calls the HTTP API. Rows are seeded
-with `insert_audit_log` against the real libSQL server, then `main([...])` runs
+with `insert_audit_log` against the real PostgreSQL server, then `main([...])` runs
 in-process and its output is read back with `capsys`.
 """
 

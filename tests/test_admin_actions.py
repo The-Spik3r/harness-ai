@@ -8,9 +8,9 @@ the entry has exactly the Section 10 fields with `classifications` decoded to a
 list of objects, and `/stats` reports `actions_denied`, `actions_flagged` and
 `actions_allowed`.
 
-Requesting `temp_db` makes these `db` tests: they run against the libSQL dev
+Requesting `temp_db` makes these `db` tests: they run against the PostgreSQL test
 server. If many of them error at fixture setup, restart the container
-(`docker restart harness-libsql-dev`) before suspecting code.
+(`docker restart harness-pg-test`) before suspecting code.
 
 PRD-017 STORY-013 adds `?audit_id=` (Section 10).
 """

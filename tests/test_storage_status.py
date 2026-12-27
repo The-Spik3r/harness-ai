@@ -33,8 +33,8 @@ from app.db.errors import AuditUnavailableError, StorageUnavailableError
 from app.db.models import AuditLog
 from app.main import app
 from app.services.circuit_breaker import CircuitBreaker
-from tests.db_faults import CONNECT_REFUSED, NAMESPACE_SHUTDOWN_503
-from tests.test_db_resilience_retry import _UNIQUE, _World
+from tests.db_fakes import UNIQUE_TOKEN_HASH, World
+from tests.db_faults import CONNECT_REFUSED, CONNECTION_LOST
 
 K = StatementKind
 F = FailureClass
@@ -46,7 +46,12 @@ _JOURNAL_KEYS = {
 _COUNTER_KEYS = {
     "retries", "exhausted", "breaker_opens", "journal_appended", "journal_drained",
     "torn_tail_discarded",
+    # PRD-025 STORY-002: the four stream/stall counters (PRD Section 10).
+    "stream_rows_opened", "stream_rows_closed", "stream_rows_swept", "audit_writes_stalled",
 }
+_PRD_025_COUNTERS = (
+    "stream_rows_opened", "stream_rows_closed", "stream_rows_swept", "audit_writes_stalled",
+)
 
 
 @pytest.fixture
@@ -132,15 +137,15 @@ def test_draining_truth_table(monkeypatch, journal, running, state, held, expect
     assert view.draining is expected
 
 
-# --- zero driver calls, never `_client_lock` (AC 1, AC 2) ------------------------
+# --- zero driver calls, never the pool (AC 1, AC 2) ------------------------
 
 
 def _forbid_driver(monkeypatch):
     def boom(*args, **kwargs):
         raise AssertionError("storage_status() reached the driver")
 
-    monkeypatch.setattr(database.libsql, "connect", boom)
-    monkeypatch.setattr(database, "_shared_client", boom)
+    monkeypatch.setattr(database, "_open_connection", boom)
+    monkeypatch.setattr(database, "_shared_pool", boom)
     monkeypatch.setattr(database, "get_connection", boom)
 
 
@@ -154,15 +159,15 @@ def test_storage_status_makes_no_driver_call_even_with_the_breaker_open(
     assert status.breaker.state == "open" and status.journal.entries == 1
 
 
-def test_storage_status_answers_while_the_client_lock_is_held(monkeypatch):
-    """The 21 s stall case: another thread sits inside `_client_lock`."""
+def test_storage_status_answers_while_the_pool_is_locked(monkeypatch):
+    """Whatever the pool is doing in another thread, this does not wait for it."""
     _forbid_driver(monkeypatch)
     answered = []
-    with database._client_lock:
+    with database._pool_lock:
         worker = threading.Thread(target=lambda: answered.append(storage_status()))
         worker.start()
         worker.join(timeout=5)
-        assert not worker.is_alive(), "storage_status() waited on _client_lock"
+        assert not worker.is_alive(), "storage_status() waited on the pool"
     assert len(answered) == 1
 
 
@@ -183,6 +188,8 @@ def test_endpoint_returns_every_prd_key_for_the_admin_token(monkeypatch):
     }
     assert set(body["journal"]) == _JOURNAL_KEYS
     assert set(body["counters"]) == _COUNTER_KEYS
+    # PRD-025 STORY-002: 0 on a fresh process, and the driver is forbidden above.
+    assert [body["counters"][name] for name in _PRD_025_COUNTERS] == [0, 0, 0, 0]
     assert body["breaker"]["state"] == "closed"
 
 
@@ -204,7 +211,7 @@ def test_endpoint_without_a_token_is_401():
 
 
 def test_one_retry_counts_once(monkeypatch):
-    world = _World(monkeypatch, {"execute": CONNECT_REFUSED})
+    world = World(monkeypatch, {"connect": CONNECT_REFUSED})
     assert world.run(K.READ, name="op") == "ok"
     snap = storage_counters.snapshot()
     assert snap.retries == {f"op:{F.NOT_SENT.value}": 1}
@@ -212,8 +219,8 @@ def test_one_retry_counts_once(monkeypatch):
 
 
 def test_a_spent_budget_counts_retries_then_one_exhausted(monkeypatch):
-    failing = {"execute": CONNECT_REFUSED}
-    world = _World(monkeypatch, failing, failing, failing, failing, failing)
+    failing = {"connect": CONNECT_REFUSED}
+    world = World(monkeypatch, failing, failing, failing, failing, failing)
     with pytest.raises(StorageUnavailableError):
         world.run(K.READ, name="op")
     snap = storage_counters.snapshot()
@@ -224,7 +231,7 @@ def test_a_spent_budget_counts_retries_then_one_exhausted(monkeypatch):
 
 def test_a_refused_retry_counts_in_exhausted_and_not_in_retries(monkeypatch):
     # Orchestrator ruling 1: refused retries share `exhausted` (PRD example).
-    world = _World(monkeypatch, {"execute": NAMESPACE_SHUTDOWN_503})
+    world = World(monkeypatch, {"commit": CONNECTION_LOST})
     with pytest.raises(StorageUnavailableError):
         world.run(K.NON_IDEMPOTENT, name="admit_usage")
     snap = storage_counters.snapshot()
@@ -233,7 +240,7 @@ def test_a_refused_retry_counts_in_exhausted_and_not_in_retries(monkeypatch):
 
 
 def test_a_statement_failure_counts_nothing(monkeypatch):
-    world = _World(monkeypatch, {"execute": _UNIQUE})
+    world = World(monkeypatch, {"execute": UNIQUE_TOKEN_HASH})
     with pytest.raises(Exception):
         world.run(K.READ, name="op")
     snap = storage_counters.snapshot()
@@ -353,3 +360,38 @@ def test_circuit_breaker_knows_neither_database_nor_counters():
     )
     assert "storage_counters" not in source
     assert "app.db" not in source
+
+
+# --- PRD-025 STORY-002: stream and stall counters ------------------------------
+
+
+def test_stream_and_stall_counters_are_zero_after_reset():
+    storage_counters.stream_row_opened()
+    storage_counters.stream_row_closed()
+    storage_counters.stream_rows_swept(2)
+    storage_counters.audit_write_stalled()
+    storage_counters._reset()
+    snap = storage_counters.snapshot()
+    assert [getattr(snap, name) for name in _PRD_025_COUNTERS] == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "function, name",
+    [
+        ("stream_row_opened", "stream_rows_opened"),
+        ("stream_row_closed", "stream_rows_closed"),
+        ("audit_write_stalled", "audit_writes_stalled"),
+    ],
+)
+def test_one_call_counts_once_in_its_own_counter(function, name):
+    getattr(storage_counters, function)()
+    snap = storage_counters.snapshot()
+    assert {n: getattr(snap, n) for n in _PRD_025_COUNTERS} == {
+        n: int(n == name) for n in _PRD_025_COUNTERS
+    }
+
+
+def test_stream_rows_swept_adds_the_count():
+    storage_counters.stream_rows_swept(3)
+    storage_counters.stream_rows_swept(2)
+    assert storage_counters.snapshot().stream_rows_swept == 5

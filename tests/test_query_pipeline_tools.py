@@ -111,7 +111,7 @@ def _audit_rows_since(before_id: int) -> list:
         ids = [
             row["id"]
             for row in conn.execute(
-                "SELECT id FROM audit_logs WHERE id > ? ORDER BY id", (before_id,)
+                "SELECT id FROM audit_logs WHERE id > %s ORDER BY id", (before_id,)
             )
         ]
     return [get_audit_log(i) for i in ids]
@@ -565,7 +565,7 @@ def _decision_rows(audit_id):
     with get_connection() as conn:
         return [
             dict(r) for r in conn.execute(
-                "SELECT * FROM action_decisions WHERE audit_id = ? ORDER BY id", (audit_id,)
+                "SELECT * FROM action_decisions WHERE audit_id = %s ORDER BY id", (audit_id,)
             )
         ]
 

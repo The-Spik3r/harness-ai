@@ -20,13 +20,14 @@ from app.db.database import (
     summary_snapshot,
 )
 from app.db.models import CREATE_AUDIT_LOGS_TABLE, AuditLog
+from tests.db_catalog import indexes, table_info
 
 _COLUMNS = {
-    "stream_state": "TEXT",
-    "released_at": "TEXT",
-    "stream_owner": "TEXT",
-    "reasoning_hash": "TEXT",
-    "reasoning_chars": "INTEGER",
+    "stream_state": 'TEXT COLLATE "C"',
+    "released_at": 'TEXT COLLATE "C"',
+    "stream_owner": 'TEXT COLLATE "C"',
+    "reasoning_hash": 'TEXT COLLATE "C"',
+    "reasoning_chars": "BIGINT",
 }
 _VALUES = {
     "stream_state": "closed",
@@ -44,23 +45,22 @@ def _entry(**fields) -> AuditLog:
     return AuditLog(**{"timestamp": _TS, "user_id": _USER, "prompt_hash": "h", **fields})
 
 
-def _schema() -> list[tuple]:
+def _schema() -> tuple[list, dict]:
     with get_connection() as conn:
-        rows = conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall()
-    return [(row["type"], row["name"], row["sql"]) for row in rows]
+        columns = [tuple(row) for row in table_info(conn, "audit_logs")]
+        return columns, {name: tuple(row) for name, row in indexes(conn, "audit_logs").items()}
 
 
 def _assert_stream_schema() -> None:
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
-        indexed = [row["name"] for row in conn.execute(f"PRAGMA index_info({_INDEX})")]
-        unique = {row["name"]: row["unique"] for row in conn.execute("PRAGMA index_list(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
+        index = indexes(conn, "audit_logs")[_INDEX]
     for name, ddl in _COLUMNS.items():
-        assert info[name]["type"] == ddl
+        assert info[name]["type"] == ddl.split(" ")[0]
         assert info[name]["notnull"] == 0
         assert info[name]["dflt_value"] is None
-    assert indexed == ["stream_state", "released_at"]
-    assert unique[_INDEX] == 0
+    assert index["columns"] == ["stream_state", "released_at"]
+    assert index["unique"] == 0
 
 
 # --- AC1: upgrade and fresh schema ------------------------------------------------
@@ -73,15 +73,15 @@ def test_a_pre_prd025_database_converges_and_a_second_boot_changes_nothing(
         line
         for line in CREATE_AUDIT_LOGS_TABLE.splitlines()
         if line.strip().split(" ")[0] not in _COLUMNS
-    ).replace("semantic_similarity REAL,", "semantic_similarity REAL")
+    ).replace("semantic_similarity DOUBLE PRECISION,", "semantic_similarity DOUBLE PRECISION")
     with db_connect(uninitialized_db) as legacy:
         legacy.execute(legacy_ddl)
         legacy.execute(
-            "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, ?, ?)",
+            "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, %s, %s)",
             (_TS, _USER, "h"),
         )
         legacy.commit()
-        before = {row["name"] for row in legacy.execute("PRAGMA table_info(audit_logs)")}
+        before = {row["name"] for row in table_info(legacy, "audit_logs")}
     assert not before & set(_COLUMNS)
 
     statements: list[str] = []
@@ -96,7 +96,7 @@ def test_a_pre_prd025_database_converges_and_a_second_boot_changes_nothing(
     init_db()
 
     assert [sql for sql in statements if "ADD COLUMN" in sql] == [
-        f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}" for name, ddl in _COLUMNS.items()
+        f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}" for name, ddl in _COLUMNS.items()
     ]
     assert not any(sql.lstrip().upper().startswith("UPDATE") for sql in statements)
     _assert_stream_schema()
@@ -132,7 +132,7 @@ def test_a_row_that_sets_none_stores_null(temp_db):
     audit_id = insert_audit_log(_entry())
 
     with get_connection() as conn:
-        row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (audit_id,)).fetchone()
+        row = conn.execute("SELECT * FROM audit_logs WHERE id = %s", (audit_id,)).fetchone()
     assert [row[name] for name in _COLUMNS] == [None] * len(_COLUMNS)
     read = get_audit_log(audit_id)
     assert [getattr(read, name) for name in _COLUMNS] == [None] * len(_COLUMNS)
@@ -141,12 +141,12 @@ def test_a_row_that_sets_none_stores_null(temp_db):
 def test_the_insert_is_built_from_one_column_tuple(temp_db):
     columns = database._AUDIT_LOG_INSERT_COLUMNS
     with get_connection() as conn:
-        declared = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        declared = [row["name"] for row in table_info(conn, "audit_logs")]
 
     assert len(columns) == len(set(columns))
     assert set(columns) == set(declared) - {"id"}
     assert list(columns[-5:]) == list(_COLUMNS)
-    assert database._INSERT_AUDIT_LOG_SQL.count("?") == len(columns)
+    assert database._INSERT_AUDIT_LOG_SQL.count("%s") == len(columns)
     assert database._INSERT_AUDIT_LOG_SQL.startswith("INSERT INTO audit_logs (timestamp, ")
 
 

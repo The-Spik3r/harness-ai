@@ -33,6 +33,11 @@ _breaker_opens = 0
 _journal_appended = 0
 _journal_drained = 0
 _torn_tail_discarded = 0
+# Stream and stall counters (PRD-025 Section 10).
+_stream_rows_opened = 0
+_stream_rows_closed = 0
+_stream_rows_swept = 0
+_audit_writes_stalled = 0
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,10 @@ class CounterSnapshot:
     journal_appended: int = 0
     journal_drained: int = 0
     torn_tail_discarded: int = 0
+    stream_rows_opened: int = 0
+    stream_rows_closed: int = 0
+    stream_rows_swept: int = 0
+    audit_writes_stalled: int = 0
 
 
 def retry(op: str, cls: str) -> None:
@@ -85,6 +94,34 @@ def torn_tail_discarded(count: int) -> None:
         _torn_tail_discarded += count
 
 
+def stream_row_opened() -> None:
+    """A stream's row was recorded ahead of the release (PRD-025 D1)."""
+    global _stream_rows_opened
+    with _lock:
+        _stream_rows_opened += 1
+
+
+def stream_row_closed() -> None:
+    """A stream's open row was closed with its final values (PRD-025 D2)."""
+    global _stream_rows_closed
+    with _lock:
+        _stream_rows_closed += 1
+
+
+def stream_rows_swept(count: int) -> None:
+    """`count` stale open rows were marked incomplete (PRD-025 D5)."""
+    global _stream_rows_swept
+    with _lock:
+        _stream_rows_swept += count
+
+
+def audit_write_stalled() -> None:
+    """An audit write passed its deadline (PRD-025 D7)."""
+    global _audit_writes_stalled
+    with _lock:
+        _audit_writes_stalled += 1
+
+
 def snapshot() -> CounterSnapshot:
     with _lock:
         return CounterSnapshot(
@@ -94,12 +131,17 @@ def snapshot() -> CounterSnapshot:
             journal_appended=_journal_appended,
             journal_drained=_journal_drained,
             torn_tail_discarded=_torn_tail_discarded,
+            stream_rows_opened=_stream_rows_opened,
+            stream_rows_closed=_stream_rows_closed,
+            stream_rows_swept=_stream_rows_swept,
+            audit_writes_stalled=_audit_writes_stalled,
         )
 
 
 def _reset() -> None:
     """Zero everything. Tests only (`tests/conftest.py::_fresh_storage_counters`)."""
     global _breaker_opens, _journal_appended, _journal_drained, _torn_tail_discarded
+    global _stream_rows_opened, _stream_rows_closed, _stream_rows_swept, _audit_writes_stalled
     with _lock:
         _retries.clear()
         _exhausted.clear()
@@ -107,3 +149,7 @@ def _reset() -> None:
         _journal_appended = 0
         _journal_drained = 0
         _torn_tail_discarded = 0
+        _stream_rows_opened = 0
+        _stream_rows_closed = 0
+        _stream_rows_swept = 0
+        _audit_writes_stalled = 0

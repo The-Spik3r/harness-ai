@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-os.environ.setdefault("DATABASE_URL", "http://127.0.0.1:8080")
+os.environ.setdefault("DATABASE_URL", "postgresql://postgres:harness@127.0.0.1:5433/harness_test")
 os.environ.setdefault("OPENROUTER_API_KEY", "measurement-stub-key")
 os.environ.setdefault("ADMIN_TOKEN", "measurement-admin-token")
 

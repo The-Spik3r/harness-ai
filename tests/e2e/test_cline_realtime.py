@@ -27,10 +27,10 @@ are redefined in the roles file.
 
 Run (skipped without `--run-e2e`):
 
-    docker run -d --name harness-libsql-e2e021-015 -p 8090:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8090 \\
+    docker run -d --name harness-pg-e2e021-015 -p 8090:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8090/postgres \\
         PYTHONUTF8=1 python -m pytest tests/e2e/test_cline_realtime.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e021-015
+    docker rm -f harness-pg-e2e021-015
 """
 
 import json
@@ -72,9 +72,9 @@ pytestmark = pytest.mark.e2e
 NONCE = secrets.token_hex(4)
 SENTINEL = f"RSN-{NONCE}"
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e021-015 -p 8090:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8090"
+    "docker run -d --name harness-pg-e2e021-015 -p 8090:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8090/postgres"
 )
 
 _REPORT_FIELDS = (

@@ -653,7 +653,7 @@ def _render_with_flag(value: str) -> dict:
         os.environ,
         PYTHONPATH=os.pathsep.join(_PYTHONPATH),
         CHAT_HISTORY_ENABLED=value,
-        DATABASE_URL=os.environ.get("DATABASE_URL", "http://127.0.0.1:8080"),
+        DATABASE_URL=os.environ.get("DATABASE_URL", "postgresql://postgres:harness@127.0.0.1:5433/harness_test"),
         OPENROUTER_API_KEY=os.environ.get("OPENROUTER_API_KEY", "test-key"),
         ADMIN_TOKEN=os.environ.get("ADMIN_TOKEN", "test-token"),
     )

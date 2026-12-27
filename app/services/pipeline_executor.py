@@ -12,7 +12,7 @@ request inside it.
 
 The executor is process-wide and created lazily, under a lock, on first use
 -- never at import -- so importing this module never reads `settings`
-(PRD Risk 5; mirrors `app/db/database.py`'s `_shared_client`/`_client_lock`
+(PRD Risk 5; mirrors `app/db/database.py`'s `_shared_pool`/`_pool_lock`
 pattern for the same reason). `shutdown()` is idempotent and is registered as
 a lifespan task in both `app/main.py` (plain uvicorn) and
 `chat_ui/chat_ui/chat_ui.py` (Reflex's `api_transformer` mount bypasses

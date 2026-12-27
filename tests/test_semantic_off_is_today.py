@@ -166,7 +166,7 @@ def test_six_outcomes_are_byte_identical_and_leave_no_semantic_trace(temp_db, mo
 def _first_timestamp(audit_id):
     with get_connection() as conn:
         return conn.execute(
-            "SELECT timestamp FROM audit_logs WHERE id = ?", (audit_id,)
+            "SELECT timestamp FROM audit_logs WHERE id = %s", (audit_id,)
         ).fetchone()["timestamp"]
 
 

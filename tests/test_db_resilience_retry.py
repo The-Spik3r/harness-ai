@@ -1,15 +1,12 @@
 """PRD-018 STORY-003 (D1, D3, D5, Sections 6.1 and 6.3): `_unit_of_work` and statement kinds.
 
 Covers the retry boundary: the kind x failure-class matrix, the budget (attempts,
-full-jitter waits, the start deadline), the fresh client, the rollback-masks-body
-rule of `_failure_of()`, the logs, `create_chat_session`'s duplicate-on-retry rule,
-and the pin that gives every public storage function a declared kind.
+full-jitter waits, the start deadline), the connection each attempt gets, the logs,
+`create_chat_session`'s duplicate-on-retry rule, and the pin that gives every public
+storage function a declared kind.
 
-Every test here is non-`db`: fake driver clients stand under the real
-`_Connection` / `_Cursor` / `_translated()` / `_session()`, a fake clock and sleep
-replace the module seams, and no storage fixture is requested, so nothing reaches
-a database and the module runs with Docker stopped (PRD-014's guard would fail any
-driver call). The `db` counterpart, against the real server, is
+Every test here is non-`db`: `tests/db_fakes.py` stands in for the server under the
+real pool, wrapper and retry loop. The `db` counterpart, against a real one, is
 `tests/test_db_resilience_faults.py`.
 """
 
@@ -24,6 +21,7 @@ import logging
 import re
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from app.config import settings
@@ -31,10 +29,6 @@ from app.db import database
 from app.db.database import (
     FailureClass,
     StatementKind,
-    _PHASES,
-    _failure_of,
-    _mark_phase,
-    _phase_of,
     _retryable,
     _unit_of_work,
 )
@@ -44,135 +38,20 @@ from app.db.errors import (
     StorageError,
     StorageUnavailableError,
 )
+from tests.db_fakes import NO_TABLE, UNIQUE_TOKEN_HASH, World
 from tests.db_faults import (
     CONNECT_REFUSED,
-    INVALID_BATON,
-    NAMESPACE_SHUTDOWN_503,
-    STREAM_EXPIRED,
+    CONNECTION_LOST,
+    DEADLOCK,
+    NO_ANSWER,
+    STATEMENT_TIMEOUT,
     UNIQUE_SESSION_ID,
-    UNRECOGNISED,
 )
 
 K = StatementKind
 F = FailureClass
 
-_UNIQUE = (
-    'Hrana: `stream error: `Error { message: "SQLite error: UNIQUE constraint failed: '
-    'users.token_hash", code: "SQLITE_CONSTRAINT" }``'
-)
-_NO_TABLE = (
-    'Hrana: `stream error: `Error { message: "SQLite error: no such table: users", '
-    'code: "SQLITE_UNKNOWN" }``'
-)
 _LOG = "app.db.database"
-
-
-# --- fakes -------------------------------------------------------------------
-
-
-class _FakeCursor:
-    description = (("n",),)
-
-    def __init__(self, client):
-        self._client = client
-
-    def fetchone(self):
-        self._client._maybe("fetchone")
-        return (1,)
-
-    def fetchall(self):
-        self._client._maybe("fetchall")
-        return [(1,)]
-
-
-class _Client:
-    """A driver client that raises `ValueError(text)` from the ops named in `fail`."""
-
-    def __init__(self, fail=None):
-        self.fail = dict(fail or {})
-        self.executes = []  # (sql, parameters)
-        self.commits = 0
-        self.rollbacks = 0
-
-    def _maybe(self, op):
-        text = self.fail.get(op)
-        if text is not None:
-            raise ValueError(text)
-
-    def execute(self, sql, *parameters):
-        self.executes.append((sql, parameters))
-        self._maybe("execute")
-        return _FakeCursor(self)
-
-    def commit(self):
-        self.commits += 1
-        self._maybe("commit")
-
-    def rollback(self):
-        self.rollbacks += 1
-        self._maybe("rollback")
-
-
-class _World:
-    """One fake client per attempt, a fake clock, and the retry seams patched.
-
-    `scripts[i]` is the `fail` mapping of the client built for attempt `i + 1`;
-    clients after the last script are healthy. `jitter` is handed the cap.
-    """
-
-    def __init__(self, monkeypatch, *scripts, jitter=lambda cap: cap):
-        self.scripts = list(scripts)
-        self.clients = []
-        self.invalidations = []
-        self.sleeps = []
-        self.caps = []
-        self.now = 0.0
-        self.runs = 0
-        self._jitter = jitter
-        monkeypatch.setattr(database, "_client", object())
-        monkeypatch.setattr(database, "_client_key", "sentinel-key")
-        monkeypatch.setattr(database, "_shared_client", self._shared_client)
-        real_invalidate = database._invalidate_client
-
-        def spy(stale=None):
-            self.invalidations.append(stale)
-            real_invalidate(stale)
-
-        monkeypatch.setattr(database, "_invalidate_client", spy)
-        monkeypatch.setattr(database, "_retry_sleep", self._sleep)
-        monkeypatch.setattr(database, "_retry_clock", lambda: self.now)
-        monkeypatch.setattr(database, "_retry_jitter", self._jitter_of)
-
-    def _shared_client(self):
-        index = len(self.clients)
-        client = _Client(self.scripts[index] if index < len(self.scripts) else {})
-        self.clients.append(client)
-        return client
-
-    def _sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-    def _jitter_of(self, cap):
-        self.caps.append(cap)
-        return self._jitter(cap)
-
-    def fn(self, advance=0.0):
-        """A re-runnable unit body: one execute, one fetchone. `advance` moves the clock."""
-
-        def body(conn):
-            self.runs += 1
-            self.now += advance
-            conn.execute("SELECT 1").fetchone()
-            return "ok"
-
-        return body
-
-    def run(self, kind, fn=None, name="op"):
-        return _unit_of_work(name, kind, fn or self.fn())
-
-    def invalidated_clients(self):
-        return [stale for stale in self.invalidations if stale is not None]
 
 
 def _records(caplog):
@@ -186,20 +65,19 @@ def _capture(caplog):
 
 # --- AC 1, AC 2: the kind x class matrix -------------------------------------
 
-# name -> (text, failing op, retried for READ, IDEMPOTENT, NON_IDEMPOTENT)
+# name -> (failure, failing op, retried for READ, IDEMPOTENT, NON_IDEMPOTENT)
 _MATRIX = {
-    "not_sent_on_execute": (CONNECT_REFUSED, "execute", True, True, True),
-    # Orchestrator decision of 2026-11-17 (PRD 6.2 amended, spike V1): a dead stream
-    # on `commit` is NOT_SENT, so a NON_IDEMPOTENT unit IS retried. This supersedes
-    # the story's AC 2 wording ("DEAD_STREAM@commit is not retried").
-    "dead_stream_on_commit_is_not_sent": (STREAM_EXPIRED, "commit", True, True, True),
-    "dead_stream_on_execute": (INVALID_BATON, "execute", True, True, True),
-    "dead_stream_on_fetch": (INVALID_BATON, "fetchone", True, True, False),
-    "outcome_unknown_on_execute": (NAMESPACE_SHUTDOWN_503, "execute", True, True, False),
-    "outcome_unknown_on_commit": (NAMESPACE_SHUTDOWN_503, "commit", True, True, False),
-    "unrecognised_text": (UNRECOGNISED, "execute", True, True, False),
-    "statement_constraint": (_UNIQUE, "execute", False, False, False),
-    "statement_missing_relation": (_NO_TABLE, "execute", False, False, False),
+    "not_sent": (CONNECT_REFUSED, "connect", True, True, True),
+    "lost_on_execute": (CONNECTION_LOST, "execute", True, True, True),
+    "no_answer_on_execute": (NO_ANSWER, "execute", True, True, True),
+    "deadlock": (DEADLOCK, "execute", True, True, True),
+    "statement_timeout": (STATEMENT_TIMEOUT, "execute", True, True, True),
+    "deadlock_on_commit": (DEADLOCK, "commit", True, True, True),
+    # The one question a replay can get wrong: was the COMMIT applied?
+    "lost_on_commit": (CONNECTION_LOST, "commit", True, True, False),
+    "no_answer_on_commit": (NO_ANSWER, "commit", True, True, False),
+    "statement_constraint": (UNIQUE_TOKEN_HASH, "execute", False, False, False),
+    "statement_missing_relation": (NO_TABLE, "execute", False, False, False),
 }
 _CASES = [
     pytest.param(name, kind, retried, id=f"{name}-{kind.value}")
@@ -211,32 +89,31 @@ _CASES = [
 @pytest.mark.parametrize("name, kind, retried", _CASES)
 def test_the_kind_by_class_matrix(monkeypatch, name, kind, retried):
     """AC 1 / AC 2: each kind retries exactly the classes PRD 6.3 allows."""
-    text, op, *_ = _MATRIX[name]
-    world = _World(monkeypatch, {op: text})
+    make, op, *_ = _MATRIX[name]
+    world = World(monkeypatch, {op: make})
     if retried:
         assert world.run(kind) == "ok"
-        assert world.runs == 2
-        assert len(world.clients) == 2
+        assert len(world.lent) == 2
         assert world.sleeps == [0.05]
         return
     with pytest.raises(StorageError) as raised:
         world.run(kind)
-    assert world.runs == 1 and len(world.clients) == 1 and world.sleeps == []
-    # AC 2: "today's exception type and message" is what `_session()` alone raises.
-    direct_world = _World(monkeypatch, {op: text})
+    assert len(world.lent) == 1 and world.sleeps == []
+    # AC 2: the exception type and message are what the connection alone raises.
+    direct_world = World(monkeypatch, {op: make})
     with pytest.raises(StorageError) as direct:
-        with database._session() as conn:
+        with database.get_connection() as conn:
             direct_world.fn()(conn)
     if name.startswith("statement"):
         assert type(raised.value) is type(direct.value)
     else:
         # PRD-018 D7 / PRD 6.1 (STORY-005): an infrastructure failure leaves
-        # _unit_of_work as StorageUnavailableError raised from today's exception;
+        # _unit_of_work as StorageUnavailableError raised from the original;
         # the message is unchanged.
         assert type(raised.value) is StorageUnavailableError
         assert type(raised.value.__cause__) is type(direct.value)
         assert raised.value.retry_after_seconds == 1
-    assert str(raised.value) == str(direct.value) == text
+    assert str(raised.value) == str(direct.value)
     if name == "statement_constraint":
         assert type(raised.value) is IntegrityError
     if name == "statement_missing_relation":
@@ -244,30 +121,25 @@ def test_the_kind_by_class_matrix(monkeypatch, name, kind, retried):
 
 
 def test_a_statement_failure_leaves_the_client_alone(monkeypatch):
-    """6.2 rule 2: STATEMENT is never retried and never costs a client."""
-    world = _World(monkeypatch, {"execute": _UNIQUE})
+    """6.2 rule 2: STATEMENT is never retried and never costs a connection."""
+    world = World(monkeypatch, {"execute": UNIQUE_TOKEN_HASH})
     with pytest.raises(IntegrityError):
         world.run(K.READ)
-    assert world.invalidations == []
+    assert not world.opened[0].closed
 
 
-_FAILURES = (F.NOT_SENT, F.DEAD_STREAM, F.OUTCOME_UNKNOWN, F.STATEMENT)
-
-
-@pytest.mark.parametrize("phase", [None, *_PHASES])
-@pytest.mark.parametrize("failure", _FAILURES)
+@pytest.mark.parametrize("failure", list(F))
 @pytest.mark.parametrize("kind", list(K))
-def test_retryable_over_the_whole_table(kind, failure, phase):
+def test_retryable_over_the_whole_table(kind, failure):
     """D3, as an explicit table rather than a restatement of the code."""
-    if failure is F.STATEMENT or (
-        failure is F.OUTCOME_UNKNOWN and kind is K.NON_IDEMPOTENT
-    ):
-        expected = False
-    elif kind is K.NON_IDEMPOTENT and failure is F.DEAD_STREAM:
-        expected = phase == "execute"  # a fetch-phase dead stream is not proof
-    else:
-        expected = True
-    assert _retryable(kind, failure, phase) is expected
+    expected = {
+        F.NOT_SENT: True,
+        F.DEAD_STREAM: True,
+        F.ROLLED_BACK: True,
+        F.OUTCOME_UNKNOWN: kind is not K.NON_IDEMPOTENT,
+        F.STATEMENT: False,
+    }[failure]
+    assert _retryable(kind, failure) is expected
 
 
 # --- AC 1: the budget --------------------------------------------------------
@@ -284,13 +156,13 @@ def test_the_budget_constants():
 
 
 def test_a_persistent_dead_stream_runs_three_times_and_raises_the_last(monkeypatch):
-    world = _World(monkeypatch, *[{"execute": INVALID_BATON}] * 5)
+    world = World(monkeypatch, *[{"execute": CONNECTION_LOST}] * 5)
     with pytest.raises(StorageError) as raised:
         world.run(K.READ)
     assert world.runs == 3
-    assert len(world.clients) == 3
+    assert len(world.opened) == 3
     assert world.sleeps == [0.05, 0.2]  # worst-case jitter
-    assert str(raised.value) == INVALID_BATON
+    assert "server closed the connection unexpectedly" in str(raised.value)
     assert raised.value.__cause__ is not None
 
 
@@ -301,7 +173,7 @@ def test_full_jitter_is_uniform_up_to_the_cap():
 
 
 def test_jitter_is_asked_for_the_caps_in_order(monkeypatch):
-    world = _World(monkeypatch, *[{"execute": INVALID_BATON}] * 3, jitter=lambda cap: 0.0)
+    world = World(monkeypatch, *[{"execute": CONNECTION_LOST}] * 3, jitter=lambda cap: 0.0)
     with pytest.raises(StorageError):
         world.run(K.READ)
     assert world.caps == [0.05, 0.2]
@@ -310,16 +182,16 @@ def test_jitter_is_asked_for_the_caps_in_order(monkeypatch):
 
 def test_an_attempt_started_inside_the_deadline_is_allowed(monkeypatch):
     """1.99 s into the first attempt with no wait: the second still starts."""
-    world = _World(
-        monkeypatch, {"execute": INVALID_BATON}, jitter=lambda cap: 0.0
+    world = World(
+        monkeypatch, {"execute": CONNECTION_LOST}, jitter=lambda cap: 0.0
     )
     assert world.run(K.READ, world.fn(advance=1.99)) == "ok"
     assert world.runs == 2
 
 
 def test_no_attempt_starts_past_the_deadline(monkeypatch, caplog):
-    world = _World(
-        monkeypatch, {"execute": INVALID_BATON}, jitter=lambda cap: 0.0
+    world = World(
+        monkeypatch, {"execute": CONNECTION_LOST}, jitter=lambda cap: 0.0
     )
     with pytest.raises(StorageError):
         world.run(K.READ, world.fn(advance=2.01), name="slow_op")
@@ -333,7 +205,7 @@ def test_no_attempt_starts_past_the_deadline(monkeypatch, caplog):
 
 def test_the_start_check_projects_the_wait(monkeypatch):
     """1.96 s + a 50 ms wait would start at 2.01 s: refused, not slept into."""
-    world = _World(monkeypatch, {"execute": INVALID_BATON})
+    world = World(monkeypatch, {"execute": CONNECTION_LOST})
     with pytest.raises(StorageError):
         world.run(K.READ, world.fn(advance=1.96))
     assert world.runs == 1
@@ -341,142 +213,55 @@ def test_the_start_check_projects_the_wait(monkeypatch):
 
 
 def test_a_stalled_first_attempt_is_never_followed_by_a_retry(monkeypatch):
-    """Spike F2: a connect to a black hole takes ~21 s; the deadline cannot cut it
-    but must refuse to start another one after it."""
-    world = _World(monkeypatch, {"execute": CONNECT_REFUSED})
+    """A server that stopped answering costs one statement timeout, not three: the
+    deadline cannot cut the first attempt but must refuse to start another after it."""
+    world = World(monkeypatch, {"execute": NO_ANSWER})
     with pytest.raises(StorageError):
         world.run(K.READ, world.fn(advance=21.0))
     assert world.runs == 1
 
 
-# --- fresh client ------------------------------------------------------------
+# --- the connection of each attempt --------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "text, op",
+    "make, op, fresh",
     [
-        (CONNECT_REFUSED, "execute"),
-        (INVALID_BATON, "execute"),
-        (NAMESPACE_SHUTDOWN_503, "execute"),
+        (CONNECTION_LOST, "execute", True),
+        (CONNECTION_LOST, "commit", True),
+        (NO_ANSWER, "execute", True),
+        (DEADLOCK, "execute", False),
+        (STATEMENT_TIMEOUT, "execute", False),
     ],
-    ids=["not_sent", "dead_stream", "outcome_unknown"],
 )
-def test_every_infrastructure_class_gets_a_fresh_client(monkeypatch, text, op):
-    world = _World(monkeypatch, {op: text})
+def test_a_retry_gets_a_new_connection_when_the_old_one_is_lost(monkeypatch, make, op, fresh):
+    """After a deadlock or a statement timeout the connection is fine and is used again."""
+    world = World(monkeypatch, {op: make})
     assert world.run(K.READ) == "ok"
-    first, second = world.clients
-    assert first is not second
-    assert any(stale is first for stale in world.invalidated_clients())
-    assert [sql for sql, _ in second.executes] == ["SELECT 1"]
+    first, second = world.lent
+    assert (first is not second) is fresh
+    assert first.closed is fresh
 
 
-# --- the rollback rule (D-4) -------------------------------------------------
-
-
-def _masked(body_text, body_op):
-    """A client whose body failure is followed by a rollback that dies on a baton."""
-    return {body_op: body_text, "rollback": INVALID_BATON}
-
-
-@pytest.mark.parametrize(
-    "script, kind, retried",
-    [
-        # body OUTCOME_UNKNOWN@execute hidden behind a baton rollback: the baton alone
-        # would read as a harmless DEAD_STREAM and replay a landed write
-        (_masked(NAMESPACE_SHUTDOWN_503, "execute"), K.NON_IDEMPOTENT, False),
-        (_masked(NAMESPACE_SHUTDOWN_503, "execute"), K.READ, True),
-        # a tie goes to the body, so its phase decides: execute is proof ...
-        (_masked(INVALID_BATON, "execute"), K.NON_IDEMPOTENT, True),
-        # ... and a fetch is not
-        (_masked(INVALID_BATON, "fetchone"), K.NON_IDEMPOTENT, False),
-    ],
-    ids=["unknown-non", "unknown-read", "dead-execute-non", "dead-fetch-non"],
-)
-def test_a_rollback_that_masks_the_body_is_judged_pessimistically(
-    monkeypatch, script, kind, retried
-):
-    world = _World(monkeypatch, script)
-    if retried:
-        assert world.run(kind) == "ok"
-        assert world.runs == 2
-        return
-    with pytest.raises(StorageError) as raised:
-        world.run(kind)
-    assert world.runs == 1
-    # what propagates is unchanged: the rollback's own error, as before this story
-    assert str(raised.value) == INVALID_BATON
-    # PRD-018 D7 (STORY-005): the infrastructure failure now propagates as a
-    # StorageUnavailableError; the rollback's own error is its __cause__.
-    assert _phase_of(raised.value.__cause__) == "rollback"
-
-
-def test_a_non_driver_body_error_behind_a_dead_rollback_is_outcome_unknown(monkeypatch):
-    world = _World(monkeypatch, {"rollback": INVALID_BATON})
-
-    def body(conn):
-        world.runs += 1
-        raise KeyError("our own bug, mid-block")
-
-    with pytest.raises(StorageError):
-        world.run(K.NON_IDEMPOTENT, body)
-    assert world.runs == 1  # nothing was proven, so nothing is replayed
-    world = _World(monkeypatch, {"rollback": INVALID_BATON})
-    assert world.run(K.READ, body_that_fails_once(world)) == "ok"
-
-
-def body_that_fails_once(world):
-    def body(conn):
-        world.runs += 1
-        if world.runs == 1:
-            raise KeyError("our own bug, mid-block")
-        return "ok"
-
-    return body
-
-
-def _driver(text, phase):
-    exc = ValueError(text)
-    _mark_phase(exc, phase)
-    return exc
-
-
-def test_failure_of_reads_the_nested_translated_shape():
-    """`find_user_by_token_hash` nests `_translated()`: the body is a StorageError."""
-    inner = StorageError(INVALID_BATON)
-    inner.__cause__ = _driver(INVALID_BATON, "execute")
-    rollback = _driver(INVALID_BATON, "rollback")
-    rollback.__context__ = inner
-    outer = StorageError(INVALID_BATON)
-    outer.__cause__ = rollback
-    assert _failure_of(outer) == (F.DEAD_STREAM, "execute")
-
-
-def test_failure_of_takes_the_more_pessimistic_and_ties_go_to_the_body():
-    rollback = _driver(INVALID_BATON, "rollback")
-    rollback.__context__ = _driver(NAMESPACE_SHUTDOWN_503, "execute")
-    assert _failure_of(rollback) == (F.OUTCOME_UNKNOWN, "execute")
-    tie = _driver(INVALID_BATON, "rollback")
-    tie.__context__ = _driver(INVALID_BATON, "fetchone")
-    assert _failure_of(tie) == (F.DEAD_STREAM, "fetchone")
-    refused = _driver(INVALID_BATON, "rollback")
-    refused.__context__ = IntegrityError("users.user_id", _UNIQUE)
-    assert _failure_of(refused)[0] is F.STATEMENT
-
-
-def test_failure_of_without_a_body_or_off_the_rollback_phase_is_plain():
-    alone = _driver(INVALID_BATON, "rollback")
-    assert _failure_of(alone) == (F.DEAD_STREAM, "rollback")
-    execute = _driver(INVALID_BATON, "execute")
-    execute.__context__ = _driver(NAMESPACE_SHUTDOWN_503, "execute")
-    assert _failure_of(execute) == (F.DEAD_STREAM, "execute")  # context ignored
+def test_one_loss_spares_the_other_attempts_the_same_discovery(monkeypatch):
+    """A restarted server killed every pooled connection: the first loss drops them all."""
+    world = World(monkeypatch)
+    lent = [world.pool.acquire() for _ in range(3)]
+    for connection in lent:
+        world.pool.release(connection)
+    world.lent.clear()
+    world.scripts = [{"execute": CONNECTION_LOST}]
+    assert world.run(K.NON_IDEMPOTENT) == "ok"
+    assert world.runs == 2
+    assert all(connection.closed for connection in lent)
 
 
 # --- pass-through ------------------------------------------------------------
 
 
 def test_our_own_storage_error_is_not_classified_or_retried(monkeypatch, caplog):
-    """`append_chat_message`'s ownership refusal carries no `Hrana:` prefix."""
-    world = _World(monkeypatch)
+    """`append_chat_message`'s ownership refusal is not a driver failure."""
+    world = World(monkeypatch)
     refusal = StorageError("chat session not available for this owner")
 
     def body(conn):
@@ -487,7 +272,7 @@ def test_our_own_storage_error_is_not_classified_or_retried(monkeypatch, caplog)
         world.run(K.NON_IDEMPOTENT, body)
     assert raised.value is refusal
     assert world.runs == 1
-    assert world.invalidations == []
+    assert not world.opened
     assert _records(caplog) == []
 
 
@@ -495,7 +280,7 @@ def test_our_own_storage_error_is_not_classified_or_retried(monkeypatch, caplog)
     "error", [KeyError("bug"), ValueError("not the driver's")], ids=["key", "value"]
 )
 def test_a_non_driver_exception_passes_through_as_the_same_object(monkeypatch, error):
-    world = _World(monkeypatch)
+    world = World(monkeypatch)
 
     def body(conn):
         world.runs += 1
@@ -511,7 +296,7 @@ def test_a_non_driver_exception_passes_through_as_the_same_object(monkeypatch, e
 
 
 def test_one_info_line_per_retry(monkeypatch, caplog):
-    world = _World(monkeypatch, {"execute": INVALID_BATON}, {"execute": INVALID_BATON})
+    world = World(monkeypatch, {"execute": CONNECTION_LOST}, {"execute": CONNECTION_LOST})
     assert world.run(K.READ, name="get_user") == "ok"
     records = _records(caplog)
     assert [r.levelno for r in records] == [logging.INFO, logging.INFO]
@@ -521,7 +306,7 @@ def test_one_info_line_per_retry(monkeypatch, caplog):
 
 
 def test_an_exhausted_budget_logs_one_warning(monkeypatch, caplog):
-    world = _World(monkeypatch, *[{"execute": INVALID_BATON}] * 3)
+    world = World(monkeypatch, *[{"execute": CONNECTION_LOST}] * 3)
     with pytest.raises(StorageError):
         world.run(K.READ, name="get_user")
     records = _records(caplog)
@@ -533,63 +318,53 @@ def test_an_exhausted_budget_logs_one_warning(monkeypatch, caplog):
     )
 
 
-@pytest.mark.parametrize(
-    "text, op, expected_class",
-    [
-        (NAMESPACE_SHUTDOWN_503, "execute", "outcome_unknown"),
-        (NAMESPACE_SHUTDOWN_503, "commit", "outcome_unknown"),
-        (INVALID_BATON, "fetchone", "dead_stream"),
-    ],
-)
-def test_a_refused_retry_on_an_infrastructure_class_logs_one_warning(
-    monkeypatch, caplog, text, op, expected_class
-):
+@pytest.mark.parametrize("make", [CONNECTION_LOST, NO_ANSWER])
+def test_a_refused_retry_on_an_infrastructure_class_logs_one_warning(monkeypatch, caplog, make):
     """Orchestrator decision 4: a NON_IDEMPOTENT refusal is visible in the logs."""
-    world = _World(monkeypatch, {op: text})
+    world = World(monkeypatch, {"commit": make})
     with pytest.raises(StorageError):
         world.run(K.NON_IDEMPOTENT, name="admit_usage")
     records = _records(caplog)
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
     assert re.match(
-        rf"^retry refused op=admit_usage class={expected_class} "
+        r"^retry refused op=admit_usage class=outcome_unknown "
         r"kind=non_idempotent detail=",
         records[0].getMessage(),
     )
 
 
-@pytest.mark.parametrize("text", [_UNIQUE, _NO_TABLE], ids=["constraint", "relation"])
-def test_a_statement_failure_logs_nothing(monkeypatch, caplog, text):
-    world = _World(monkeypatch, {"execute": text})
+@pytest.mark.parametrize("make", [UNIQUE_TOKEN_HASH, NO_TABLE], ids=["constraint", "relation"])
+def test_a_statement_failure_logs_nothing(monkeypatch, caplog, make):
+    world = World(monkeypatch, {"execute": make})
     with pytest.raises(StorageError):
         world.run(K.NON_IDEMPOTENT)
     assert _records(caplog) == []
 
 
 def test_logs_carry_neither_the_credential_nor_echoed_sql(monkeypatch, caplog):
-    monkeypatch.setattr(settings, "TURSO_AUTH_TOKEN", "s3cr3t-token-value")
-    leaking = (
-        "Hrana: `api error: `status=503 Service Unavailable, "
-        "body=denied for s3cr3t-token-value``"
+    monkeypatch.setattr(
+        settings, "DATABASE_URL", "postgresql://harness:s3cr3t-password@db.example/harness"
     )
-    echoing = 'Hrana: `stream error: near "SELECT secret_column": syntax error`'
-    escaped = 'Hrana: `stream error: near \\"SELECT secret_column\\": syntax error`'
-    world = _World(
-        monkeypatch, {"execute": leaking}, {"execute": echoing}, {"execute": escaped}
-    )
+
+    def leaking():
+        return psycopg.OperationalError("connection failed: denied for s3cr3t-password")
+
+    def echoing():
+        return psycopg.errors.InternalError_('at or near "SELECT secret_column"')
+
+    world = World(monkeypatch, {"connect": leaking}, {"execute": leaking}, {"execute": echoing})
     with pytest.raises(StorageError):
         world.run(K.READ)
     text = "\n".join(r.getMessage() for r in _records(caplog))
-    assert "s3cr3t-token-value" not in text
+    assert "s3cr3t-password" not in text
     assert "***" in text
     assert "secret_column" not in text
-    assert 'near "<elided>"' in text
     assert "SELECT 1" not in text  # the unit's own SQL never reaches a log
 
 
 def test_a_long_detail_is_cut(monkeypatch, caplog):
-    long_text = "Hrana: `unrecognised " + "x" * 2000 + "`"
-    world = _World(monkeypatch, {"execute": long_text})
+    world = World(monkeypatch, {"execute": lambda: psycopg.OperationalError("x" * 2000)})
     world.run(K.READ)
     assert len(_records(caplog)[0].getMessage()) < 800
 
@@ -599,26 +374,26 @@ def test_a_long_detail_is_cut(monkeypatch, caplog):
 
 def test_a_duplicate_session_id_on_a_retry_is_success(monkeypatch):
     """PRD 6.3 row 11: attempt 1's commit response was lost; attempt 2 finds the row."""
-    world = _World(
+    world = World(
         monkeypatch,
-        {"commit": NAMESPACE_SHUTDOWN_503},
+        {"commit": CONNECTION_LOST},
         {"execute": UNIQUE_SESSION_ID},
     )
     session_id = database.create_chat_session("u1", "title")
-    first, second = world.clients
+    first, second = world.lent
     assert first.executes[0][1] == second.executes[0][1]  # same id, same timestamps
-    assert session_id == first.executes[0][1][0][0]
+    assert session_id == first.executes[0][1][0]
 
 
 def test_a_duplicate_session_id_on_the_first_attempt_is_raised(monkeypatch):
-    world = _World(monkeypatch, {"execute": UNIQUE_SESSION_ID})
+    world = World(monkeypatch, {"execute": UNIQUE_SESSION_ID})
     with pytest.raises(IntegrityError):
         database.create_chat_session("u1", "title")
-    assert len(world.clients) == 1
+    assert len(world.lent) == 1
 
 
 def test_a_different_constraint_on_a_retry_is_raised(monkeypatch):
-    _World(monkeypatch, {"commit": NAMESPACE_SHUTDOWN_503}, {"execute": _UNIQUE})
+    World(monkeypatch, {"commit": CONNECTION_LOST}, {"execute": UNIQUE_TOKEN_HASH})
     with pytest.raises(IntegrityError):
         database.create_chat_session("u1", "title")
 
@@ -692,7 +467,7 @@ _PER_CALL_KIND = {
     "insert_audit_log": "_keyed_kind([entry.write_id])",
     "insert_action_decisions": "_keyed_kind([row.write_id for row in rows])",
 }
-# D17: the boot path keeps its direct session and fails fast; `get_connection` is the
+# D17: the boot path keeps its direct transaction and fails fast; `get_connection` is the
 # raw transaction handle thirteen test modules open themselves.
 # PRD-018 STORY-012: `storage_status` reads memory only (D16), so it runs no unit.
 # PRD-019 STORY-001 (D5): `check_ready` is the boot check's runtime twin, outside the
@@ -779,18 +554,15 @@ def test_the_expected_kind_of_a_keyed_unit_is_what_keyed_kind_returns():
 
 
 def test_nothing_opens_a_session_outside_the_unit_and_the_boot_path():
-    """A future function that opens its own session fails here, even a private one."""
+    """A future function that opens its own transaction fails here, even a private one."""
     functions = _top_level_functions()
-    assert {n for n, f in functions.items() if _calls_to(f, "_session")} == {
+    # `_select_one` is the one statement `check_database_reachable` and `check_ready`
+    # run; the probe is the breaker's. None of them moves the breaker as a sample.
+    assert {n for n, f in functions.items() if _calls_to(f, "get_connection")} == {
         "_unit_of_work",
         "init_db",
-    }
-    # PRD-019 STORY-001 (D5): `check_ready`'s bounded SELECT 1 opens the raw handle
-    # like the boot check, outside `_unit_of_work`, so probes never move the breaker.
-    assert {n for n, f in functions.items() if _calls_to(f, "get_connection")} == {
-        "_session",
-        "check_database_reachable",
-        "check_ready",
+        "_select_one",
+        "_probe_fresh_connection",
     }
 
 

@@ -159,7 +159,7 @@ def test_alias_resolution_adds_no_database_read(monkeypatch):
     def boom(*a, **k):
         raise AssertionError("alias resolution must not touch the database")
 
-    for name in ("get_connection", "_session", "_unit_of_work"):
+    for name in ("get_connection", "_shared_pool", "_unit_of_work"):
         monkeypatch.setattr(database, name, boom)
     assert _one(_RAW, _SELECT).decision == "allow"
     _mcp_on(monkeypatch)

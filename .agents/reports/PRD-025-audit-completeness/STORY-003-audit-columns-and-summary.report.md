@@ -84,3 +84,11 @@ when both instances run `init_db()` at once. It also reproduces on the untouched
 - [x] They survive the journal; a 0.6.0 line decodes with `None`
 - [x] `open` is not a failed attempt; `incomplete`, `closed` failed and legacy failed are
 - [x] `_PRIOR_QUERY_PREDICATES` and `find_duplicate_timestamp` unchanged; an `open` row is never a prior query
+
+## Port to PostgreSQL (orchestrator, 2026-12-27)
+
+The story was written against libSQL. After `main` moved to PostgreSQL (PR #39) it was merged and ported here:
+column types (`TEXT COLLATE "C"`, `BIGINT`), `%s` placeholders, the index registered in `_SCHEMA`, and the schema tests
+read through `tests/db_catalog.py`. The migration test expects the five columns as NULL when copying an old database.
+`tests/test_migrate_to_turso_cli.py` is gone from `main`, so its change was dropped. Counts: 543 passed and 3 skipped
+in one part; 355 passed and 6 failed in the other, the six being that migration test, which passes since the fix.

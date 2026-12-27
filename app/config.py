@@ -1,7 +1,8 @@
+import logging
 import re
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -10,16 +11,33 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # no settings, so this import cannot form a cycle.
 from app.db.audit_journal import _JOURNAL_ENTRY_RESERVE_BYTES
 
-# Accepted DATABASE_URL schemes (PRD-007 Section 4). Remote endpoints carry TLS
-# or the libSQL protocol and require a token; plaintext http:// is permitted
-# only for the local development server, which takes no token (PRD Section 9,
-# and the endpoint recorded in STORY-001's driver decision).
-_REMOTE_SCHEMES = ("libsql://", "https://")
-_LOCAL_SCHEME = "http://"
+logger = logging.getLogger(__name__)
 
-# Matches every spelling of the file URL this PRD removes: sqlite:///relative,
+# Accepted DATABASE_URL schemes: the two spellings libpq itself accepts.
+_POSTGRES_SCHEMES = ("postgresql://", "postgres://")
+
+# Schemes this application used before it moved to PostgreSQL. Each is a startup
+# error with its own message: a deployment that upgrades without migrating its
+# data must be told so, not shown "unsupported scheme".
+_LIBSQL_SCHEMES = ("libsql://", "https://", "http://", "wss://", "ws://")
+
+# Matches every spelling of the file URL PRD-007 removed: sqlite:///relative,
 # sqlite:////absolute, and sqlite:///:memory:.
 _SQLITE_SCHEME = "sqlite:"
+
+_DATABASE_URL_EXAMPLE = "postgresql://harness:<password>@postgres:5432/harness"
+
+# The `sslmode` values that refuse a plaintext connection. `prefer`, libpq's
+# default, silently falls back to plaintext, so for a remote host it does not count.
+_TLS_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
+
+# Host names that reach this machine from inside a container. Dotted, so the
+# "single label" rule of `_is_local_database_host` does not cover them.
+_DOCKER_HOST_ALIASES = frozenset({"host.docker.internal", "gateway.docker.internal"})
+
+# How many connections the pool may hold beyond one per pipeline worker: the
+# journal drainer, the readiness probe and the admin reads run on other threads.
+_POOL_HEADROOM = 4
 
 # What each setting that bounds a resource controls, quoted by its validator
 # so the message says why 0 or a negative value is rejected, not just that
@@ -110,16 +128,29 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 def _scheme_of(url: str) -> str:
     """The scheme part of a URL, and the only part of one any message quotes.
 
-    A libSQL endpoint may carry `?authToken=...`, and PRD-007 Section 9 requires
+    A PostgreSQL URL carries `user:password@`, and PRD-007 Section 9 requires
     the credential to be "never logged, never echoed in error messages". Quoting
     the scheme alone makes that structural rather than something every `raise`
-    below has to remember. This is the one place the module deliberately does
-    not mirror `app/db/database.py:25`, which echoes the whole URL.
+    below has to remember.
     """
     head, separator, _ = url.partition("://")
     if separator:
         return head + separator
     return f"{url.split(':', 1)[0]}:" if ":" in url else ""
+
+
+def _is_local_database_host(host: str) -> bool:
+    """Whether the password may travel to `host` without TLS.
+
+    True for loopback, for a single-label name (a compose service such as
+    `postgres`, which only resolves on a private Docker network) and for the
+    names Docker gives the machine it runs on. Everything else, a private
+    address included, is a network this application knows nothing about.
+    """
+    name = host.lower()
+    return name in _LOOPBACK_HOSTS or name in _DOCKER_HOST_ALIASES or (
+        "." not in name and ":" not in name
+    )
 
 
 def _split_comma_list(value: str) -> list[str]:
@@ -235,13 +266,35 @@ class Settings(BaseSettings):
     OPENROUTER_API_KEY: str = ""
     ADMIN_TOKEN: str
 
-    # Turso / libSQL (PRD-007). DATABASE_URL names a network endpoint, not a
-    # file, and carries no default: a default that silently creates a local
-    # database nobody reads and nobody backs up is the failure mode this PRD
-    # removes. TURSO_AUTH_TOKEN is required for a remote endpoint and unused
-    # against the local dev server.
+    # PostgreSQL. DATABASE_URL names a server, not a file, and carries no
+    # default: a default that silently creates a local database nobody reads and
+    # nobody backs up is the failure mode PRD-007 removed. The password travels in
+    # the URL, percent-encoded; a remote host must also ask for TLS (`sslmode`).
     DATABASE_URL: str
+
+    # Read by docker compose for its `postgres` service, never by the application.
+    # Declared because pydantic refuses an unknown name in `.env`, which would stop
+    # `scripts/manage_users.py` and a server run on the host next to that file.
+    POSTGRES_PASSWORD: str = ""
+
+    # The libSQL token of the storage this application used before PostgreSQL. The
+    # application ignores it. It stays declared because pydantic refuses an unknown
+    # name in `.env`, and an upgraded deployment still has it there, needed both by
+    # scripts/migrate_to_postgres.py and to roll back.
     TURSO_AUTH_TOKEN: str = ""
+
+    # The most connections one process opens. Unset means one per pipeline worker
+    # plus `_POOL_HEADROOM`; see `db_pool_max_size`. Every process has its own pool,
+    # so the server's max_connections must cover instances x this value.
+    DB_POOL_MAX_SIZE: Optional[int] = None
+
+    # How long a new connection, or a wait for a free pooled one, may take.
+    DB_CONNECT_TIMEOUT_SECONDS: int = 5
+
+    # How long one statement may run. The server enforces it (statement_timeout),
+    # and app/db/database.py enforces it again on its own clock one second later,
+    # because a server that stopped answering cannot enforce anything.
+    DB_STATEMENT_TIMEOUT_SECONDS: float = 5.0
 
     # Whether startup touches the database at all -- STORY-008's reachability
     # guard and the schema migration behind it. The only sanctioned `False` is
@@ -474,6 +527,10 @@ class Settings(BaseSettings):
     MCP_LINK_WINDOW_SECONDS: int = 300
     MCP_ALLOWED_ORIGINS: str = ""
 
+    # Audit rows for MCP discovery (`tools/list`) requests (PRD-025 Section 9.3,
+    # D11). Ignored unless MCP_ENABLED. Consumed by STORY-010.
+    MCP_AUDIT_DISCOVERY: bool = False
+
     # Tool calling on /v1 (PRD-017 Section 4, 9.3). The `/v1` router reads
     # both per request and passes them to the translator (STORY-008); step 7c
     # (STORY-010) will read them too. Per request is the _context_limit_exceeded
@@ -530,6 +587,20 @@ class Settings(BaseSettings):
     # Consumed by STORY-009 (open) and STORY-011 (headroom).
     AUDIT_BUFFER_MAX_BYTES: int = 67_108_864
 
+    # Audit completeness (PRD-025 Section 9.3). All off by default (D13).
+
+    # Record a streamed request's row before the first byte is released, and
+    # close it when the stream ends (D1). Consumed by STORY-006.
+    AUDIT_STREAM_WRITE_AHEAD: bool = False
+
+    # Seconds after which a row still `open` is taken as abandoned and marked
+    # incomplete (D5). Minimum 300. Consumed by STORY-005.
+    AUDIT_STREAM_STALE_SECONDS: int = 3600
+
+    # Deadline in seconds of one audit write before it goes to the journal (D7).
+    # 0 is off; otherwise 1 to 60. Consumed by STORY-009.
+    AUDIT_WRITE_DEADLINE_SECONDS: float = 0
+
     # Readiness (PRD-019 Section 9.3, D3, D5). `DRAIN_FILE`: while this file
     # exists `/ready` answers 503 `draining` (STORY-002 reads it). An absolute
     # path, POSIX or Windows. `READY_DB_TIMEOUT_SECONDS`: the deadline of the one
@@ -555,41 +626,103 @@ class Settings(BaseSettings):
     @field_validator("DATABASE_URL")
     @classmethod
     def _validate_database_url(cls, value: str) -> str:
-        """A libSQL endpoint, or a startup error -- never a file (PRD-007)."""
+        """A PostgreSQL URL, or a startup error -- never a file (PRD-007).
+
+        No message quotes more than the scheme or the `sslmode`: the URL holds the
+        password (see `_scheme_of`).
+        """
         url = value.strip()
         scheme = _scheme_of(url).lower()
 
         if scheme.startswith(_SQLITE_SCHEME):
             raise ValueError(
-                "DATABASE_URL must name a libSQL endpoint, not a file. Replace the "
-                "'sqlite:' URL with 'libsql://<database>-<org>.turso.io' (or "
-                "'http://127.0.0.1:8080' for the local dev server). PRD-007 removed "
+                "DATABASE_URL must name a PostgreSQL server, not a file. Replace the "
+                f"'sqlite:' URL with '{_DATABASE_URL_EXAMPLE}'. PRD-007 removed "
                 "the file fallback deliberately: a local database file is written to "
                 "an ephemeral container layer, read by nobody, and backed up by nobody."
             )
 
-        if scheme not in _REMOTE_SCHEMES + (_LOCAL_SCHEME,):
+        if scheme in _LIBSQL_SCHEMES:
             raise ValueError(
-                f"Unsupported DATABASE_URL scheme: {scheme!r}. Expected one of: "
-                "libsql://, https://, http:// (local dev server only)."
+                f"DATABASE_URL must name a PostgreSQL server; {scheme!r} is a libSQL / "
+                "Turso endpoint, which this version no longer uses. Copy the data with "
+                "scripts/migrate_to_postgres.py (docs/deployment.md), then set "
+                f"DATABASE_URL={_DATABASE_URL_EXAMPLE}."
             )
+
+        if scheme not in _POSTGRES_SCHEMES:
+            raise ValueError(
+                f"Unsupported DATABASE_URL scheme: {scheme!r}. Expected postgresql://. "
+                f"Example: DATABASE_URL={_DATABASE_URL_EXAMPLE}."
+            )
+
+        try:
+            parts = urlsplit(url)
+            host, _ = parts.hostname, parts.port
+        except ValueError:
+            host = None
+        if not host or not parts.path.strip("/"):
+            raise ValueError(
+                "DATABASE_URL must name a host and a database, and any '@', ':', '/' or "
+                "'#' in the password must be percent-encoded. "
+                f"Example: DATABASE_URL={_DATABASE_URL_EXAMPLE}."
+            )
+
+        if not _is_local_database_host(host):
+            sslmode = parse_qs(parts.query).get("sslmode", ["(not set)"])[-1]
+            if sslmode not in _TLS_SSLMODES:
+                raise ValueError(
+                    "DATABASE_URL names a remote host, so it must require TLS: add "
+                    "sslmode=verify-full (or verify-ca, or require, which encrypts but does "
+                    f"not check who answered); sslmode is {sslmode!r}. Only loopback and a "
+                    "single-label name such as a compose service may go without. Example: "
+                    "DATABASE_URL=postgresql://harness:<password>@db.example.com:5432/harness"
+                    "?sslmode=verify-full&sslrootcert=system."
+                )
+            if not parts.password:
+                raise ValueError(
+                    "DATABASE_URL names a remote host but carries no password. Put it in the "
+                    "URL, percent-encoded. Example: DATABASE_URL="
+                    "postgresql://harness:<password>@db.example.com:5432/harness"
+                    "?sslmode=verify-full&sslrootcert=system."
+                )
 
         return url
 
-    @model_validator(mode="after")
-    def _require_token_for_remote_endpoint(self) -> "Settings":
-        """A remote endpoint without its credential is a startup error, not a retry.
-
-        Both fields are needed, so this cannot be a field validator.
-        """
-        is_remote = self.DATABASE_URL.lower().startswith(_REMOTE_SCHEMES)
-        if is_remote and not self.TURSO_AUTH_TOKEN.strip():
+    @field_validator("DB_POOL_MAX_SIZE")
+    @classmethod
+    def _validate_db_pool_max_size(cls, value: Optional[int]) -> Optional[int]:
+        if value is not None and value < 1:
             raise ValueError(
-                "TURSO_AUTH_TOKEN is required when DATABASE_URL names a remote "
-                "endpoint (libsql:// or https://). The local libSQL dev server on "
-                "http:// takes no token."
+                f"DB_POOL_MAX_SIZE must be at least 1, got {value}. It is the most database "
+                "connections one process opens; leave it unset for one per pipeline worker "
+                f"plus {_POOL_HEADROOM}. Example: DB_POOL_MAX_SIZE=20."
             )
-        return self
+        return value
+
+    @field_validator("DB_CONNECT_TIMEOUT_SECONDS")
+    @classmethod
+    def _validate_db_connect_timeout_seconds(cls, value: int) -> int:
+        """2 is the driver's own floor: a smaller value would be raised to it silently."""
+        if not (2 <= value <= 60):
+            raise ValueError(
+                f"DB_CONNECT_TIMEOUT_SECONDS must be between 2 and 60, got {value}. It is how "
+                "long opening a database connection, or waiting for a free one, may take. "
+                "Example: DB_CONNECT_TIMEOUT_SECONDS=5."
+            )
+        return value
+
+    @field_validator("DB_STATEMENT_TIMEOUT_SECONDS")
+    @classmethod
+    def _validate_db_statement_timeout_seconds(cls, value: float) -> float:
+        """The comparison also rejects NaN. 0 would mean "no limit" to the server."""
+        if not (0.1 <= value <= 600):
+            raise ValueError(
+                f"DB_STATEMENT_TIMEOUT_SECONDS must be between 0.1 and 600, got {value}. It is "
+                "how long one database statement may run before it is cancelled; there is no "
+                "value for unlimited. Example: DB_STATEMENT_TIMEOUT_SECONDS=5."
+            )
+        return value
 
     @field_validator("CHAT_SESSION_LIMIT")
     @classmethod
@@ -816,6 +949,31 @@ class Settings(BaseSettings):
                 f"READY_DB_TIMEOUT_SECONDS must be greater than 0 and at most 10, got {value}. "
                 "It is the deadline in seconds of the SELECT 1 behind /ready and must stay "
                 "under the balancer's health timeout. Example: READY_DB_TIMEOUT_SECONDS=2.0."
+            )
+        return value
+
+    @field_validator("AUDIT_STREAM_STALE_SECONDS")
+    @classmethod
+    def _validate_audit_stream_stale_seconds(cls, value: int) -> int:
+        """At least 300, no upper bound (PRD-025 Section 9.3, D5)."""
+        if value < 300:
+            raise ValueError(
+                f"AUDIT_STREAM_STALE_SECONDS must be at least 300, got {value}. "
+                "It is the age in seconds after which a stream's open audit row is marked "
+                "incomplete; a longer stream reads incomplete until it closes. "
+                "Example: AUDIT_STREAM_STALE_SECONDS=3600."
+            )
+        return value
+
+    @field_validator("AUDIT_WRITE_DEADLINE_SECONDS")
+    @classmethod
+    def _validate_audit_write_deadline_seconds(cls, value: float) -> float:
+        """`0` or in [1, 60]; the comparisons also reject NaN (PRD-025 Section 9.3, D7)."""
+        if not (value == 0 or 1 <= value <= 60):
+            raise ValueError(
+                f"AUDIT_WRITE_DEADLINE_SECONDS must be 0 or between 1 and 60, got {value}. "
+                "It is the deadline in seconds of one audit write; 0 turns it off, and 5 is "
+                "the recommended value. Example: AUDIT_WRITE_DEADLINE_SECONDS=5."
             )
         return value
 
@@ -1144,6 +1302,19 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _warn_write_ahead_without_streaming(self) -> "Settings":
+        """Write-ahead has nothing to act on with streaming off (PRD-025 Section 9.3).
+
+        A warning, not an error: startup continues.
+        """
+        if self.AUDIT_STREAM_WRITE_AHEAD and not self.STREAMING_ENABLED:
+            logger.warning(
+                "AUDIT_STREAM_WRITE_AHEAD=true has no effect while STREAMING_ENABLED=false: "
+                "no request is streamed, so no row is written ahead."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_duplicate_semantic_profiles(self) -> "Settings":
         """With the tier on, at least one profile must be named (PRD-024 D6, D10).
 
@@ -1172,6 +1343,17 @@ class Settings(BaseSettings):
         if profile == "code" and self.DUPLICATE_SEMANTIC_THRESHOLD_CODE is not None:
             return self.DUPLICATE_SEMANTIC_THRESHOLD_CODE
         return self.DUPLICATE_SEMANTIC_THRESHOLD
+
+    @property
+    def db_pool_max_size(self) -> int:
+        """`DB_POOL_MAX_SIZE`, or one connection per pipeline worker plus the headroom.
+
+        A unit of work holds one connection for as long as its statements run, and a
+        worker runs one unit at a time, so this many never makes a worker wait.
+        """
+        if self.DB_POOL_MAX_SIZE is not None:
+            return self.DB_POOL_MAX_SIZE
+        return self.PIPELINE_MAX_WORKERS + _POOL_HEADROOM
 
     @property
     def pii_entities_list(self) -> list[str]:

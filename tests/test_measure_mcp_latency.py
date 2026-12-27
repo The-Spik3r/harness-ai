@@ -2,10 +2,9 @@
 
 The script is a spike that records numbers and asserts none, so nothing here
 asserts a latency. What is tested: importing it has no side effect (no stub, no
-client, the placeholder database), p95 is nearest-rank, a miss against the
+connection, the default URL), p95 is nearest-rank, a miss against the
 target is printed as MISSED, the report is ASCII, and a short run in a
-subprocess (the suite's `conftest` refuses storage in a non-`db` test, and the
-script runs on its own embedded libSQL file, so it needs no Docker) reports both
+subprocess (which creates and drops a database of its own on the test server) reports both
 arms with the deterministic database round trips: three units for the allowed
 call, at most three for the denied one. The stub's port is closed afterwards.
 """
@@ -33,6 +32,8 @@ if _saved_database_url is None:
 else:
     os.environ["DATABASE_URL"] = _saved_database_url
 
+from tests.conftest import _ENDPOINT  # noqa: E402
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -47,7 +48,7 @@ def _counted(opens: int, units=()):
     counted = bench.Counted()
     counted.opens = opens
     counted.units = list(units)
-    counted.statements = ["INSERT INTO t VALUES (?)"] * opens
+    counted.statements = ["INSERT INTO t VALUES (%s)"] * opens
     return counted
 
 
@@ -63,12 +64,12 @@ def _report(denied_ms: float, allowed_ms: float, *, opens=(2, 3), target=25.0) -
 
 
 def test_importing_the_script_has_no_side_effect():
-    """A fresh interpreter: no stub started, no client opened, the placeholder URL untouched."""
+    """A fresh interpreter: no stub started, no connection opened, the default URL in place."""
     code = (
         "import scripts.measure_mcp_latency as b\n"
         "from app.config import settings\n"
         "from app.db import database\n"
-        "print(database._client is None, settings.DATABASE_URL)\n"
+        "print(database._pool is None, settings.DATABASE_URL)\n"
     )
     env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
     completed = subprocess.run(
@@ -76,7 +77,7 @@ def test_importing_the_script_has_no_side_effect():
         capture_output=True, text=True, timeout=120,
     )
     assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.split() == ["True", "http://127.0.0.1:8080"], completed.stdout
+    assert completed.stdout.split() == ["True", "postgresql://postgres:harness@127.0.0.1:5433/harness_test"], completed.stdout
 
 
 def test_p95_is_nearest_rank():
@@ -121,7 +122,8 @@ def _port_closed(port: int) -> bool:
 
 def test_a_short_run_reports_both_arms_and_at_most_three_units():
     completed = subprocess.run(
-        [sys.executable, str(_REPO_ROOT / "scripts" / "measure_mcp_latency.py"), "--runs", "3"],
+        [sys.executable, str(_REPO_ROOT / "scripts" / "measure_mcp_latency.py"), "--runs", "3",
+         "--database-url", _ENDPOINT],
         cwd=str(_REPO_ROOT), env={**os.environ, "PYTHONUTF8": "1"},
         capture_output=True, text=True, timeout=300,
     )
@@ -139,3 +141,9 @@ def test_a_short_run_reports_both_arms_and_at_most_three_units():
     assert "PRD-023 target (Section 11): p95 <= 25 ms" in out
     port = int(re.search(r"stub MCP server on 127\.0\.0\.1:(\d+)", out).group(1))
     assert _port_closed(port), f"the stub still holds port {port}"
+
+
+def test_a_server_on_another_host_is_refused_without_quoting_the_url(capsys):
+    with pytest.raises(SystemExit) as refused:
+        bench.main(["--database-url", "postgresql://u:s3cret@db.example.com/x"])
+    assert "db.example.com" in str(refused.value) and "s3cret" not in str(refused.value)

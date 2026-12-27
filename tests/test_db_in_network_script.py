@@ -23,7 +23,7 @@ def _deselected() -> list[str]:
 
 def test_every_deselected_test_exists_and_is_a_db_test():
     nodeids = _deselected()
-    assert len(nodeids) == 5
+    assert len(nodeids) == 6
     for nodeid in nodeids:
         path, name = nodeid.split("::")
         tree = ast.parse((_ROOT / path).read_text(encoding="utf-8"))
@@ -34,9 +34,8 @@ def test_every_deselected_test_exists_and_is_a_db_test():
 
 def test_the_run_overrides_every_inherited_database_setting():
     text = _SCRIPT.read_text(encoding="utf-8")
-    assert '-e HARNESS_TEST_LIBSQL_URL="$url"' in text
+    assert '-e HARNESS_TEST_DATABASE_URL="$url"' in text
     assert '-e DATABASE_URL="$url"' in text
-    assert "-e TURSO_AUTH_TOKEN= " in text
     assert "--env-file" not in text
     assert "python -m pytest tests/ -m db" in text
 

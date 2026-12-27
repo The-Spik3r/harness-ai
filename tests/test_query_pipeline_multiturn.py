@@ -36,8 +36,8 @@ assertion here.
 to their own story's ACs and name this module as the home of the invariant
 coverage; this docstring closes that loop.
 
-Per the libSQL dev-server note: mass fixture errors here mean restart the
-`harness-libsql-dev` container, not bisect the code.
+Per the test-database note: mass fixture errors here mean restart the
+`harness-pg-test` container, not bisect the code.
 """
 
 import os

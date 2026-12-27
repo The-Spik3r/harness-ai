@@ -7,12 +7,12 @@ type: feature
 priority: high
 complexity: small
 phase: "1 - Verify and configure"
-status: todo
+status: done
 labels: [backend, config, api]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-002-settings-and-storage-counters.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-002-settings-and-storage-counters.report.md
+commit: 93459ac
 depends_on: []
 blocks: [STORY-004, STORY-005, STORY-009, STORY-010]
 skills: []
@@ -28,10 +28,10 @@ As a platform operator, I want the audit-completeness switches validated at star
 
 ## Acceptance Criteria
 
-- [ ] Given a default environment, when settings load, then `AUDIT_STREAM_WRITE_AHEAD` is false, `AUDIT_STREAM_STALE_SECONDS` 3600, `AUDIT_WRITE_DEADLINE_SECONDS` 0 and `MCP_AUDIT_DISCOVERY` false
-- [ ] Given `AUDIT_STREAM_STALE_SECONDS` below 300, or `AUDIT_WRITE_DEADLINE_SECONDS` neither 0 nor in [1, 60] (NaN and infinity included), when settings load, then startup is refused with an error naming the variable, the rule and an example
-- [ ] Given `AUDIT_STREAM_WRITE_AHEAD=true` with `STREAMING_ENABLED=false`, when settings load, then a WARNING is logged and startup continues
-- [ ] Given `GET /storage/status`, when called, then `counters` carries `stream_rows_opened`, `stream_rows_closed`, `stream_rows_swept` and `audit_writes_stalled`, all 0 on a fresh process, with no database call
+- [x] Given a default environment, when settings load, then `AUDIT_STREAM_WRITE_AHEAD` is false, `AUDIT_STREAM_STALE_SECONDS` 3600, `AUDIT_WRITE_DEADLINE_SECONDS` 0 and `MCP_AUDIT_DISCOVERY` false
+- [x] Given `AUDIT_STREAM_STALE_SECONDS` below 300, or `AUDIT_WRITE_DEADLINE_SECONDS` neither 0 nor in [1, 60] (NaN and infinity included), when settings load, then startup is refused with an error naming the variable, the rule and an example
+- [x] Given `AUDIT_STREAM_WRITE_AHEAD=true` with `STREAMING_ENABLED=false`, when settings load, then a WARNING is logged and startup continues
+- [x] Given `GET /storage/status`, when called, then `counters` carries `stream_rows_opened`, `stream_rows_closed`, `stream_rows_swept` and `audit_writes_stalled`, all 0 on a fresh process, with no database call
 
 ## Technical Notes
 

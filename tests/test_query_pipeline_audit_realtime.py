@@ -319,7 +319,7 @@ class _Disconnecting(_Recorder):
 def _usage_row():
     with get_connection() as conn:
         return conn.execute(
-            "SELECT input_tokens, output_tokens FROM usage_daily WHERE user_id = ?",
+            "SELECT input_tokens, output_tokens FROM usage_daily WHERE user_id = %s",
             (_JUAN.user_id,),
         ).fetchone()
 

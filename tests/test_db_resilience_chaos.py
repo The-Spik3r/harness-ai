@@ -1,22 +1,18 @@
-"""PRD-018 STORY-013 (Section 12 testing approach, D18): two real-fault tests, opt-in.
+"""PRD-018 STORY-013 (Section 12 testing approach, D18): three real-fault tests, opt-in.
 
 `tests/db_faults.py` proves the classifier and the retry rules with a scripted driver.
-These two prove the same contract against failures nobody scripted: a connection that
-is refused by the operating system, and a database server that restarts under a client
-that still holds its old stream. They are `@pytest.mark.chaos`, skipped unless
-`--run-chaos` is given (`tests/conftest.py`), so neither the everyday run nor CI ever
-restarts anything:
+These prove the same contract against failures nobody scripted: a connection the
+operating system refuses, a server that restarts under pooled connections, and a server
+that stops answering. They are `@pytest.mark.chaos`, skipped unless `--run-chaos` is
+given (`tests/conftest.py`), so neither the everyday run nor CI ever restarts anything:
 
     pytest tests/test_db_resilience_chaos.py -m chaos --run-chaos -v -s
 
-**Never beside another pytest process.** The restart test stops the shared
-`harness-libsql-dev` container, and every `db` test of every process uses it. The
-`_dev_server_running` fixture leaves it started and ready whatever the test did, and
-drops the cached client, so the next test's reset does not meet a dead stream (the
-degradation `.agents/reports/PRD-008-*/STORY-006*.report.md` records).
+**Never beside another pytest process.** They stop the `harness-pg-test` container
+(`HARNESS_TEST_PG_CONTAINER` names another), and every `db` test uses it. The
+`_test_server` fixture leaves it started and ready whatever the test did.
 
-The assertions are on the classifier's contract, not on one exact driver text: the
-restart test accepts "absorbed" and "refused with `StorageUnavailableError`", and
+The restart test accepts "absorbed" and "refused with `StorageUnavailableError`", and
 fails only on what the PRD forbids (a raw driver error, or a counter that moved twice).
 """
 
@@ -29,10 +25,11 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 import time
 from urllib.parse import urlparse
 
-import libsql
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
@@ -46,9 +43,9 @@ from app.services.identity import hash_token
 
 pytestmark = pytest.mark.chaos
 
-_CONTAINER = "harness-libsql-dev"
+_CONTAINER = os.environ.get("HARNESS_TEST_PG_CONTAINER", "harness-pg-test")
 _LOG = "app.db.database"
-_DEAD_PORT_URL = "http://127.0.0.1:1"  # nothing listens on port 1: a refused connection
+_DEAD_PORT_URL = "postgresql://u:p@127.0.0.1:1/x"  # nothing listens on port 1: a refused connection
 _TOKEN = "chaos-token"
 _USER = "chaos@chaos.test"
 
@@ -69,7 +66,7 @@ def test_connection_refused_is_absorbed_then_refused_by_the_breaker(temp_db, cap
     token_hash = hash_token(_TOKEN)
     try:
         settings.DATABASE_URL = _DEAD_PORT_URL
-        database._invalidate_client()
+        database._renew_pool()
 
         with pytest.raises(StorageUnavailableError):
             find_user_by_token_hash(token_hash)
@@ -107,11 +104,11 @@ def test_connection_refused_is_absorbed_then_refused_by_the_breaker(temp_db, cap
         )
         assert response.status_code == 503
         assert int(response.headers["retry-after"]) >= 1
-        for driver_text in ("tcp connect", "Connection refused", "Hrana", "127.0.0.1"):
+        for driver_text in ("PostgreSQL", "Connection refused", "127.0.0.1"):
             assert driver_text not in response.text
     finally:
         settings.DATABASE_URL = healthy_url
-        database._invalidate_client()
+        database._renew_pool()
 
 
 def _docker(*args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -119,11 +116,11 @@ def _docker(*args: str, timeout: float = 60) -> subprocess.CompletedProcess:
 
 
 def _wait_ready(url: str, seconds: float = 30) -> None:
-    """Polls with a client of its own, so the shared client's cached stream is left as it is."""
+    """Polls with a connection of its own, so the pool is left as it is."""
     deadline = time.monotonic() + seconds
     while True:
         try:
-            libsql.connect(url).execute("SELECT 1").fetchone()
+            psycopg.connect(url, connect_timeout=2).close()
             return
         except Exception:  # noqa: BLE001 -- any failure means "not up yet"
             if time.monotonic() > deadline:
@@ -132,11 +129,11 @@ def _wait_ready(url: str, seconds: float = 30) -> None:
 
 
 @pytest.fixture
-def _dev_server_running(temp_db):
-    """Skips without Docker or without the dev container; always leaves the server up."""
+def _test_server(temp_db):
+    """Skips without Docker or without the container; always leaves the server up."""
     host = urlparse(settings.DATABASE_URL).hostname
     if shutil.which("docker") is None or host not in ("127.0.0.1", "localhost"):
-        pytest.skip("chaos restart needs Docker and the local libSQL dev server")
+        pytest.skip("chaos restart needs Docker and the local test server")
     try:
         _docker("inspect", _CONTAINER, timeout=15)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
@@ -147,24 +144,23 @@ def _dev_server_running(temp_db):
         _docker("start", _CONTAINER)  # a no-op when it is running
         _wait_ready(url)
     finally:
-        database._invalidate_client()
+        database._renew_pool()
 
 
-def test_a_server_restart_under_a_live_client_is_absorbed_as_a_dead_stream(
-    _dev_server_running, caplog
+def test_a_server_restart_under_pooled_connections_is_absorbed(
+    _test_server, caplog
 ):
-    """The client holds a stream the restarted server no longer knows (spike F4a)."""
+    """The pool holds connections the restarted server no longer knows."""
     caplog.set_level(logging.INFO, logger=_LOG)
     _seed_user()
     token_hash = hash_token(_TOKEN)
-    expected = find_user_by_token_hash(token_hash)  # warms the shared client's stream
+    expected = find_user_by_token_hash(token_hash)  # leaves a connection in the pool
     assert expected is not None and expected.user_id == _USER
 
     _docker("restart", _CONTAINER)
-    _wait_ready(_dev_server_running)
+    _wait_ready(_test_server)
 
-    # An operation sees either the dead stream (retried on a fresh client, a read: always
-    # safe) or a refusal; never a raw driver error.
+    # An operation sees either the lost connection (retried on a new one) or a refusal; never a raw driver error.
     try:
         assert find_user_by_token_hash(token_hash) == expected
     except StorageUnavailableError:
@@ -178,6 +174,40 @@ def test_a_server_restart_under_a_live_client_is_absorbed_as_a_dead_stream(
         print(line)  # visible with -s: the classes the real server produced
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT COALESCE(SUM(requests), 0) AS n FROM usage_daily WHERE user_id = ?", (_USER,)
+            "SELECT COALESCE(SUM(requests), 0) AS n FROM usage_daily WHERE user_id = %s", (_USER,)
         ).fetchone()
     assert row["n"] <= 1, "the counter moved twice: a non-idempotent write was replayed"
+
+
+def test_a_server_that_stops_answering_costs_one_timeout_and_freezes_nobody(
+    _test_server, caplog, monkeypatch
+):
+    """`docker pause`: packets are acknowledged and nothing answers. The old driver froze
+    the whole interpreter here for as long as it lasted."""
+    monkeypatch.setattr(settings, "DB_STATEMENT_TIMEOUT_SECONDS", 1.0)
+    _seed_user()
+    token_hash = hash_token(_TOKEN)
+    assert find_user_by_token_hash(token_hash) is not None
+
+    longest, last, stop = 0.0, time.monotonic(), threading.Event()
+
+    def heartbeat():
+        nonlocal longest, last
+        while not stop.wait(0.01):
+            now = time.monotonic()
+            longest, last = max(longest, now - last), now
+
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    _docker("pause", _CONTAINER)
+    try:
+        thread.start()
+        started = time.monotonic()
+        with pytest.raises(StorageUnavailableError):
+            find_user_by_token_hash(token_hash)
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        _docker("unpause", _CONTAINER)
+    assert 1.0 <= elapsed < 4.0  # the statement timeout plus a second, once
+    assert longest < 0.5
+    assert find_user_by_token_hash(token_hash) is not None  # and it recovers

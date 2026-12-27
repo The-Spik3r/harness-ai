@@ -21,8 +21,8 @@
 #   reset and `pull_policy: never` set, so `up --force-recreate` never
 #   rebuilds and never pulls. `env_file` is reset: a developer's `.env` must
 #   not reach the test.
-# - `libsql` is a throwaway libSQL server with no published port, reached by
-#   service name over plain http:// (no token). `down -v` removes it.
+# - The database is docker-compose.lb.yml's own `postgres` service, on a volume of
+#   this project. The caller sets POSTGRES_PASSWORD. `down -v` removes both.
 # - D7: the image is built with the default PORT=8000 and `lb` keeps 8000
 #   inside the network. Only the HOST side of the published port is remapped
 #   (loopback only), so a developer stack on 8000 does not clash. The E2E
@@ -35,8 +35,6 @@ x-e2e-instance: &e2e-instance
   pull_policy: never
   build: !reset null
   env_file: !reset []
-  depends_on:
-    - libsql
   command:
     - sh
     - -c
@@ -50,8 +48,7 @@ x-e2e-instance: &e2e-instance
   # Merges by key with the base list. The stub keeps OPENROUTER_BASE_URL a
   # loopback http:// URL, which the settings validator accepts.
   environment:
-    DATABASE_URL: http://libsql:8080
-    TURSO_AUTH_TOKEN: ""
+    DATABASE_URL: postgresql://harness:${POSTGRES_PASSWORD}@postgres:5432/harness
     OPENROUTER_BASE_URL: http://127.0.0.1:9100/v1
     OPENROUTER_API_KEY: e2e-stub-key
     ADMIN_TOKEN: ${HARNESS_LB_E2E_ADMIN_TOKEN:?set HARNESS_LB_E2E_ADMIN_TOKEN}
@@ -61,11 +58,6 @@ x-e2e-instance: &e2e-instance
     PIPELINE_MAX_WORKERS: "4"
 
 services:
-  libsql:
-    image: ghcr.io/tursodatabase/libsql-server:latest
-    environment:
-      SQLD_NODE: primary
-
   harness-a:
     <<: *e2e-instance
   harness-b:

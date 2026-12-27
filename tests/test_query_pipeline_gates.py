@@ -313,7 +313,7 @@ def test_reasoning_is_in_no_table(setup):
     _run(_Recorder(), ingress="chat",
          stream=_stream([ReasoningDelta(_THOUGHT), TextDelta("ok"), Finish("stop"), _USAGE]))
     with get_connection() as conn:
-        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        tables = [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'").fetchall()]
         dump = "".join(
             str(tuple(r)) for t in tables for r in conn.execute(f'SELECT * FROM "{t}"').fetchall()
         )

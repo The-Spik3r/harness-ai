@@ -118,8 +118,8 @@ def _count_audit_log_statements(monkeypatch) -> list:
     """Records every SQL statement reaching the database, for counting.
 
     The same proxy idiom as `tests/test_stats_router.py::_count_audit_log_statements`
-    -- the libSQL connection has no tracing hook, so the instrument is a wrapper
-    around `get_connection`, which `_session()` resolves at call time.
+    -- a wrapper
+    around `get_connection`, which `_unit_of_work()` resolves at call time.
     """
     statements: list = []
     real_get_connection = database.get_connection
@@ -397,7 +397,7 @@ def test_successful_query_issues_one_duplicate_lookup_and_one_audit_insert(
     inserts = [sql for sql in audit if sql.lstrip().upper().startswith("INSERT INTO AUDIT_LOGS")]
     assert len(lookups) == 1, audit
     assert len(inserts) == 1, audit
-    assert "dedup_key = ?" in lookups[0], lookups[0]
+    assert "dedup_key = %s" in lookups[0], lookups[0]
 
 
 # --------------------------------------------------------------------------

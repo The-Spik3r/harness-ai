@@ -6,7 +6,7 @@ marker that silently stopped applying would not turn anything red: `-m db`
 would just select fewer tests and `-m "not db"` would quietly reach storage.
 So the rule is checked here, against the conftest's own constants. The guard
 (STORY-003) is checked the same way, and so is the lazy endpoint (STORY-004).
-So is the driver recorder and its `libsql diagnostics` section (STORY-005), on
+So is the driver recorder and its `storage diagnostics` section (STORY-005), on
 fabricated records and a fake driver: no test here causes a real stall.
 
 The guard's tests never call the guard *installed* on themselves: its teardown
@@ -25,13 +25,15 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
-import libsql
+import psycopg
 import pytest
 
 from app.config import settings
 from app.db import database
 from app.db.database import get_connection
 from tests import conftest as harness
+from tests.db_catalog import table_names
+from tests.db_faults import ADMIN_SHUTDOWN, CONNECT_REFUSED, CONNECTION_LOST, NO_ANSWER
 from tests.conftest import (
     _DB_NODEIDS,
     _ENDPOINT,
@@ -44,7 +46,7 @@ from tests.conftest import (
     _first_app_frame,
     _in_db_nodeids,
     _infra_error,
-    _RecordedClient,
+    _RecordedConnection,
     _recorded_connect,
     _refuse,
     _verdict,
@@ -142,19 +144,16 @@ def test_a_db_test_runs_on_the_endpoint_against_an_empty_database():
     """Written with the explicit marker, which is the other way to be `db`."""
     assert settings.DATABASE_URL == _ENDPOINT
     with get_connection() as conn:
-        tables = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()
-    assert tables == []
+        assert table_names(conn) == set()
 
 
 # --- The guard, in-process ------------------------------------------------------
 
 
-def test_a_test_that_is_not_db_has_both_patch_points_refused():
+def test_a_test_that_is_not_db_has_every_patch_point_refused():
     """Looked at, never called: calling either would fail this test at teardown."""
-    assert database._shared_client.__qualname__ == "_refuse.<locals>.refused"
-    assert libsql.connect.__qualname__ == "_refuse.<locals>.refused"
+    for point in (database._shared_pool, psycopg.connect, psycopg.Connection.connect):
+        assert point.__qualname__ == "_refuse.<locals>.refused"
     assert settings.DATABASE_URL == _ENDPOINT
 
 
@@ -188,7 +187,7 @@ def test_the_refusal_is_not_caught_by_except_exception(request):
 
 def test_the_first_app_frame_is_the_innermost_app_frame(request, monkeypatch):
     sink: list[str] = []
-    monkeypatch.setattr(database, "_shared_client", _refuse(request.node, sink))
+    monkeypatch.setattr(database, "_shared_pool", _refuse(request.node, sink))
 
     with pytest.raises(pytest.fail.Exception, match=r"\(app/db/database\.py:get_connection\)"):
         database.get_connection()
@@ -197,7 +196,7 @@ def test_the_first_app_frame_is_the_innermost_app_frame(request, monkeypatch):
 
 
 def test_without_an_app_frame_the_test_itself_is_named(request):
-    """`libsql.connect` called straight from a test has no `app/` frame."""
+    """`psycopg.connect` called straight from a test has no `app/` frame."""
     sink: list[str] = []
     with pytest.raises(pytest.fail.Exception):
         _refuse(request.node, sink)()
@@ -215,20 +214,6 @@ def test_the_teardown_check_recognises_the_message_by_its_first_words():
 
 # --- The recorder and the verdict, in-process (STORY-005) -----------------------
 
-#: The live idle-expiry text (PRD-008 STORY-014), which carries both spellings.
-_STREAM_EXPIRED = (
-    'Hrana: `api error: `status=400 Bad Request, body={"message":"The stream has expired '
-    'due to inactivity","code":"STREAM_EXPIRED"}``'
-)
-
-#: A connect timeout as the driver words it, with a token in the URL to be redacted.
-_CONNECT_TIMEOUT = (
-    "Hrana: `http error: `error sending request for url "
-    "(http://127.0.0.1:9/v2/pipeline?authToken=s3cret): client error (Connect): "
-    "tcp connect error: A connection attempt failed (os error 10060)``"
-)
-
-
 def _call(op="execute", seconds=0.01, client=1, idle=0.1, error=None) -> _Call:
     return _Call(op, seconds, client, idle, error)
 
@@ -238,9 +223,10 @@ def _item() -> SimpleNamespace:
 
 
 class _FakeReal:
-    """The driver's client, as far as the proxy can tell."""
+    """A psycopg connection, as far as the proxy can tell."""
 
     autocommit = False
+    deadline = None
 
     def __init__(self, raises: Exception | None = None) -> None:
         self.raises = raises
@@ -256,18 +242,13 @@ def test_the_verdict_with_nothing_recorded():
 
 
 def test_the_verdict_on_a_dead_stream():
-    records = [_call(seconds=0.02), _call(seconds=15.047, error="STREAM_EXPIRED")]
-    assert _verdict(records) == "likely infrastructure -- execute took 15.05 s and ended in STREAM_EXPIRED"
+    records = [_call(seconds=0.02), _call(seconds=15.047, error="AdminShutdown 57P01")]
+    assert _verdict(records) == "likely infrastructure -- execute took 15.05 s and ended in AdminShutdown 57P01"
 
 
 def test_the_verdict_on_a_connect_error():
-    records = [_call(op="connect", seconds=21.004, client=None, idle=None, error="tcp connect error")]
-    assert _verdict(records) == "likely infrastructure -- connect took 21.00 s and ended in tcp connect error"
-
-
-def test_the_verdict_on_os_error_10060():
-    records = [_call(seconds=2.5, error="os error 10060")]
-    assert _verdict(records) == "likely infrastructure -- execute took 2.50 s and ended in os error 10060"
+    records = [_call(op="connect", seconds=21.004, client=None, idle=None, error="ConnectionTimeout")]
+    assert _verdict(records) == "likely infrastructure -- connect took 21.00 s and ended in ConnectionTimeout"
 
 
 def test_the_verdict_on_a_stall_without_an_error():
@@ -281,8 +262,8 @@ def test_the_verdict_with_no_infrastructure_signal():
 
 
 def test_a_driver_error_outranks_a_slower_stall():
-    records = [_call(seconds=14.0), _call(seconds=0.3, error="STREAM_EXPIRED")]
-    assert _verdict(records) == "likely infrastructure -- execute took 0.30 s and ended in STREAM_EXPIRED"
+    records = [_call(seconds=14.0), _call(seconds=0.3, error="AdminShutdown 57P01")]
+    assert _verdict(records) == "likely infrastructure -- execute took 0.30 s and ended in AdminShutdown 57P01"
 
 
 def test_a_call_just_under_the_threshold_is_not_a_stall():
@@ -294,81 +275,90 @@ def test_the_section_lists_counts_slowest_stalls_and_errors():
         _call(op="connect", seconds=0.2, client=1, idle=None),
         _call(seconds=0.01, client=1),
         _call(op="connect", seconds=0.1, client=2, idle=None),
-        _call(seconds=15.047, client=2, idle=0.12, error="STREAM_EXPIRED"),
-        _call(op="commit", seconds=11.0, client=2),
+        _call(seconds=6.047, client=2, idle=0.12, error="AdminShutdown 57P01"),
+        _call(op="commit", seconds=5.0, client=2),
     ]
     assert _diagnostics(records).splitlines() == [
-        "calls: 5 on 2 clients, 2 connects",
-        "slowest: execute 15.047 s (client idle 0.12 s before) -> STREAM_EXPIRED",
-        "over 10 s: execute 15.047 s, commit 11.000 s",
-        "driver errors: 1 x STREAM_EXPIRED",
-        "libsql verdict: likely infrastructure -- execute took 15.05 s and ended in STREAM_EXPIRED",
+        "calls: 5 on 2 connections, 2 connects",
+        "slowest: execute 6.047 s (connection idle 0.12 s before) -> AdminShutdown 57P01",
+        "over 4 s: execute 6.047 s, commit 5.000 s",
+        "driver errors: 1 x AdminShutdown 57P01",
+        "storage verdict: likely infrastructure -- execute took 6.05 s and ended in AdminShutdown 57P01",
     ]
 
 
 def test_a_quiet_section_says_none():
     lines = _diagnostics([_call(op="connect", idle=None), _call()]).splitlines()
-    assert lines[0] == "calls: 2 on 1 client, 1 connect"
-    assert "over 10 s: none" in lines
+    assert lines[0] == "calls: 2 on 1 connection, 1 connect"
+    assert "over 4 s: none" in lines
     assert "driver errors: none" in lines
-    assert lines[-1].startswith("libsql verdict: no infrastructure signal")
+    assert lines[-1].startswith("storage verdict: no infrastructure signal")
 
 
 def test_an_empty_section_still_ends_in_a_verdict():
-    assert _diagnostics([]).splitlines() == ["calls: 0", "libsql verdict: no driver calls recorded"]
+    assert _diagnostics([]).splitlines() == ["calls: 0", "storage verdict: no driver calls recorded"]
 
 
-def test_the_infra_markers_are_labelled_as_spelled():
-    assert _infra_error(_STREAM_EXPIRED) == "STREAM_EXPIRED"
-    assert _infra_error("Hrana: `api error: `status=400 Bad Request, body=Received an invalid baton``") == "invalid baton"
-    assert _infra_error(_CONNECT_TIMEOUT) == "tcp connect error"
-    assert _infra_error("Hrana: ... (os error 10060)") == "os error 10060"
+def test_infrastructure_failures_are_labelled_by_type_and_sqlstate():
+    assert _infra_error(ADMIN_SHUTDOWN(), "execute") == "AdminShutdown 57P01"
+    assert _infra_error(CONNECTION_LOST(), "execute") == "OperationalError"
+    assert _infra_error(NO_ANSWER(), "commit") == "WaitTimeout"
+    assert _infra_error(CONNECT_REFUSED(), "connect") == "OperationalError"
 
 
 def test_a_statement_error_gets_no_label():
-    assert _infra_error('Hrana: `stream error: `Error { message: "SQLite error: no such table: users" }``') is None
+    assert _infra_error(psycopg.errors.UndefinedTable("x"), "execute") is None
+    assert _infra_error(KeyError("x"), "execute") is None
 
 
-def test_the_section_carries_neither_the_token_nor_sql(monkeypatch):
+def test_the_section_carries_neither_the_password_nor_sql(monkeypatch):
     item = _item()
     monkeypatch.setattr(harness, "_current", item)
-    secret_sql = "SELECT secret_column FROM users WHERE token_hash = ?"
-    client = _RecordedClient(_FakeReal(raises=ValueError(f"{_CONNECT_TIMEOUT} while running {secret_sql}")))
+    secret_sql = "SELECT secret_column FROM users WHERE token_hash = %s"
+    failure = psycopg.OperationalError(f"postgresql://u:s3cret@db/x while running {secret_sql}")
+    connection = _RecordedConnection(_FakeReal(raises=failure))
 
-    with pytest.raises(ValueError):
-        client.execute(secret_sql, ("p4ram",))
+    with pytest.raises(psycopg.OperationalError):
+        connection.execute(secret_sql, ("p4ram",))
 
     section = _diagnostics(item.stash[_RECORDS])
-    assert "tcp connect error" in section
+    assert "OperationalError" in section
     for leaked in ("s3cret", "secret_column", "p4ram"):
         assert leaked not in section, leaked
 
 
 def test_the_proxy_forwards_a_plain_attribute():
-    assert _RecordedClient(_FakeReal()).autocommit is False
+    assert _RecordedConnection(_FakeReal()).autocommit is False
+
+
+def test_the_proxy_forwards_an_assignment():
+    """The pool sets `deadline` on what it lends; kept by the proxy, it would bound nothing."""
+    real = _FakeReal()
+    _RecordedConnection(real).deadline = 3.0
+    assert real.deadline == 3.0
 
 
 def test_the_proxy_reraises_the_drivers_own_exception_and_records_it(monkeypatch):
-    """`_translated()` and `_is_dead_stream()` read the message of the very object raised."""
+    """`_storage_error()` reads the type and SQLSTATE of the very object raised."""
     item = _item()
     monkeypatch.setattr(harness, "_current", item)
-    original = ValueError(_STREAM_EXPIRED)
-    client = _RecordedClient(_FakeReal(raises=original))
+    original = ADMIN_SHUTDOWN()
+    client = _RecordedConnection(_FakeReal(raises=original))
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(psycopg.Error) as excinfo:
         client.execute("SELECT 1")
 
     assert excinfo.value is original
     (call,) = item.stash[_RECORDS]
-    assert (call.op, call.client, call.error) == ("execute", client._number, "STREAM_EXPIRED")
+    assert (call.op, call.client, call.error) == ("execute", client._number, "AdminShutdown 57P01")
     assert call.idle is not None and call.idle >= 0
 
 
 def test_a_cached_client_records_into_the_test_that_uses_it(monkeypatch):
-    """`_shared_client()` lends a client built in one test to the next."""
+    """The pool lends a connection opened in one test to the next."""
     first, second = _item(), _item()
     monkeypatch.setattr(harness, "_current", first)
-    client = _RecordedClient(_FakeReal())
+    client = _RecordedConnection(_FakeReal())
     assert client.execute("SELECT 1") == "cursor"
 
     monkeypatch.setattr(harness, "_current", second)
@@ -381,7 +371,7 @@ def test_a_cached_client_records_into_the_test_that_uses_it(monkeypatch):
 
 def test_outside_any_db_test_a_call_is_forwarded_and_not_recorded(monkeypatch):
     monkeypatch.setattr(harness, "_current", None)
-    assert _RecordedClient(_FakeReal()).execute("SELECT 1") == "cursor"
+    assert _RecordedConnection(_FakeReal()).execute("SELECT 1") == "cursor"
 
 
 def test_connect_is_recorded_and_returns_a_recorded_client(monkeypatch):
@@ -389,9 +379,9 @@ def test_connect_is_recorded_and_returns_a_recorded_client(monkeypatch):
     monkeypatch.setattr(harness, "_current", item)
     real = _FakeReal()
 
-    client = _recorded_connect(lambda url, auth_token=None: real)("http://x", auth_token="")
+    client = _recorded_connect(lambda: real)()
 
-    assert isinstance(client, _RecordedClient) and client._real is real
+    assert isinstance(client, _RecordedConnection) and client._real is real
     (call,) = item.stash[_RECORDS]
     assert (call.op, call.client, call.idle, call.error) == ("connect", client._number, None, None)
 
@@ -399,17 +389,17 @@ def test_connect_is_recorded_and_returns_a_recorded_client(monkeypatch):
 def test_a_failed_connect_is_recorded_and_reraised_unchanged(monkeypatch):
     item = _item()
     monkeypatch.setattr(harness, "_current", item)
-    original = ValueError(_CONNECT_TIMEOUT)
+    original = CONNECT_REFUSED()
 
     def refuse(*args, **kwargs):
         raise original
 
-    with pytest.raises(ValueError) as excinfo:
-        _recorded_connect(refuse)("http://x")
+    with pytest.raises(psycopg.Error) as excinfo:
+        _recorded_connect(refuse)()
 
     assert excinfo.value is original
     (call,) = item.stash[_RECORDS]
-    assert (call.op, call.client, call.error) == ("connect", None, "tcp connect error")
+    assert (call.op, call.client, call.error) == ("connect", None, "OperationalError")
 
 
 def test_ending_another_items_recording_leaves_the_pointer(monkeypatch):
@@ -423,17 +413,16 @@ def test_ending_another_items_recording_leaves_the_pointer(monkeypatch):
 
 # --- The guard, in a child run of the real conftest -----------------------------
 
-#: Every guard child module starts here. Since STORY-004 a child with no `db`
-#: test never runs the conftest's session probe anyway, so the `_libsql_endpoint`
-#: override (closest definition wins) is belt-and-braces: it keeps a `db` arm,
-#: should a guard child ever grow one, off the network. `HARNESS_TEST_LIBSQL_URL`
-#: points at a dead port as well, so a connect that did happen would fail loudly
-#: rather than reach the dev server.
-_CHILD_PRELUDE = """
+#: Every guard child module starts here. A child with no `db` test never runs the
+#: conftest's session probe, so the `_database_endpoint` override (closest definition
+#: wins) is belt-and-braces: it keeps a `db` arm, should a guard child ever grow one,
+#: off the network. `HARNESS_TEST_DATABASE_URL` points at a dead port as well, so a
+#: connect that did happen would fail loudly rather than reach the test server.
+_DEAD_URL = "postgresql://u:p@127.0.0.1:9/test"
+_CHILD_PRELUDE = f"""
 import asyncio
-import time
 
-import libsql
+import psycopg
 import pytest
 
 from app.config import settings
@@ -442,12 +431,12 @@ from app.db.database import get_connection
 
 
 @pytest.fixture(scope="session")
-def _libsql_endpoint():
-    return "http://127.0.0.1:9"
+def _database_endpoint():
+    return "{_DEAD_URL}"
 """
 
 #: The lazy endpoint's children start here instead: no override, so the real
-#: `_libsql_endpoint` decides whether the dead port is ever probed. On top of
+#: `_database_endpoint` decides whether the dead port is ever probed. On top of
 #: `_CHILD_PRELUDE` these tests would pass with the fixture autouse again.
 _LAZY_PRELUDE = """
 import pytest
@@ -458,85 +447,58 @@ from app.config import settings
 _GET_CONNECTION_REFUSED = "test_child.py::test_it reached storage (app/db/database.py:get_connection)"
 
 
-#: The recorder's children start here: a fake driver installed at import, so
+#: The recorder's children start here: a fake server installed at import, so
 #: `_storage_policy` wraps it as it would the real one, and `db` tests run
-#: with no server. `_FAIL["text"]`, once set, is what the next `execute` raises.
-_FAKE_DRIVER_PRELUDE = """
-import libsql
+#: with no server. `_FAIL["execute"]` / `_FAIL["connect"]`, once set, is what is raised.
+_FAKE_DRIVER_PRELUDE = f"""
+import psycopg
 import pytest
 
+from app.db import database
 from app.db.database import get_connection
+from tests.db_fakes import FakeConnection
+from tests.db_faults import ADMIN_SHUTDOWN
 
-STREAM_EXPIRED = (
-    'Hrana: `api error: `status=400 Bad Request, body={"message":"The stream has expired '
-    'due to inactivity","code":"STREAM_EXPIRED"}``'
-)
-CONNECT_TIMEOUT = (
-    "Hrana: `http error: `error sending request for url "
-    "(http://127.0.0.1:9/v2/pipeline?authToken=s3cret): client error (Connect): "
-    "tcp connect error: A connection attempt failed (os error 10060)``"
-)
-_FAIL = {"text": None, "connect": None}
+_FAIL = {{}}
 
 
-class _FakeCursor:
-    description = None
-    lastrowid = None
-    rowcount = 0
-
-    def fetchone(self):
-        return (1,)
-
-    def fetchall(self):
-        return []
+def CONNECT_TIMEOUT():
+    return psycopg.errors.ConnectionTimeout("connection timeout expired: postgresql://u:s3cret@db")
 
 
-class _FakeClient:
-    def execute(self, sql, *parameters):
-        if _FAIL["text"] is not None:
-            raise ValueError(_FAIL["text"])
-        return _FakeCursor()
-
-    def commit(self):
-        pass
-
-    def rollback(self):
-        pass
+def _fake_open():
+    if "connect" in _FAIL:
+        raise _FAIL["connect"]()
+    return FakeConnection(lambda: _FAIL, rows=())
 
 
-def _fake_connect(url, auth_token=None):
-    if _FAIL["connect"] is not None:
-        raise ValueError(_FAIL["connect"])
-    return _FakeClient()
-
-
-libsql.connect = _fake_connect
+database._open_connection = _fake_open
 
 
 @pytest.fixture(scope="session")
-def _libsql_endpoint():
-    return "http://127.0.0.1:9"
+def _database_endpoint():
+    return "{_DEAD_URL}"
 """
 
 
 def _run_child(pytester, monkeypatch, body: str, prelude: str = _CHILD_PRELUDE, *args: str):
     monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
-    monkeypatch.setenv("HARNESS_TEST_LIBSQL_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HARNESS_TEST_DATABASE_URL", _DEAD_URL)
     pytester.makeconftest((_REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8"))
     pytester.makepyfile(test_child=prelude + textwrap.dedent(body))
     return pytester.runpytest_subprocess("-p", "no:cacheprovider", *args)
 
 
 def _section(output: str) -> str:
-    """The `libsql diagnostics` section of a child's output, header to verdict."""
+    """The `storage diagnostics` section of a child's output, header to verdict."""
     lines = output.splitlines()
-    start = next(i for i, line in enumerate(lines) if "libsql diagnostics" in line)
-    end = next(i for i in range(start, len(lines)) if lines[i].startswith("libsql verdict: "))
+    start = next(i for i, line in enumerate(lines) if "storage diagnostics" in line)
+    end = next(i for i in range(start, len(lines)) if lines[i].startswith("storage verdict: "))
     return "\n".join(lines[start : end + 1])
 
 
 def _assert_no_network(output: str) -> None:
-    for sign in ("10060", "actively refused", "Cannot reach", "DatabaseUnreachableError"):
+    for sign in ("Connection refused", "connection timeout", "Cannot reach", "DatabaseUnreachableError"):
         assert sign not in output, sign
 
 
@@ -601,10 +563,10 @@ def test_an_access_in_a_worker_thread_fails_at_teardown(pytester, monkeypatch):
     assert _GET_CONNECTION_REFUSED in result.stdout.str()
 
 
-def test_a_direct_libsql_connect_is_refused_and_names_the_test(pytester, monkeypatch):
+def test_a_direct_psycopg_connect_is_refused_and_names_the_test(pytester, monkeypatch):
     result = _run_child(pytester, monkeypatch, """
         def test_it():
-            libsql.connect("http://127.0.0.1:9")
+            psycopg.connect("postgresql://u:p@127.0.0.1:9/test")
     """)
 
     result.assert_outcomes(failed=1)
@@ -614,15 +576,12 @@ def test_a_direct_libsql_connect_is_refused_and_names_the_test(pytester, monkeyp
     _assert_no_network(output)
 
 
-def test_a_client_cached_by_an_earlier_test_is_not_lent(pytester, monkeypatch):
-    """The cache a `db` test leaves behind, installed by hand: the key matches and
-    the idle probe is not due, so the real `_shared_client` would hand it out."""
+def test_a_pool_left_by_an_earlier_test_is_not_lent(pytester, monkeypatch):
+    """The pool a `db` test leaves behind, installed by hand with a connection in it."""
     result = _run_child(pytester, monkeypatch, """
         def test_it():
-            database._client = object()
-            database._client_key = (settings.DATABASE_URL, settings.TURSO_AUTH_TOKEN)
-            database._client_used_at = time.monotonic()
-            get_connection()
+            database._pool = object()
+            get_connection().execute("SELECT 1")
     """)
 
     result.assert_outcomes(failed=1)
@@ -654,7 +613,7 @@ def test_a_refusal_inside_a_testclient_request_fails_the_test(pytester, monkeypa
 def test_a_test_that_touches_no_storage_does_not_hear_from_the_guard(pytester, monkeypatch):
     result = _run_child(pytester, monkeypatch, """
         def test_it():
-            assert settings.DATABASE_URL == "http://127.0.0.1:9"
+            assert settings.DATABASE_URL == "postgresql://u:p@127.0.0.1:9/test"
     """)
 
     result.assert_outcomes(passed=1)
@@ -663,19 +622,19 @@ def test_a_test_that_touches_no_storage_does_not_hear_from_the_guard(pytester, m
 # --- The diagnostics section, in a child run of the real conftest ---------------
 
 
-def test_a_failing_db_test_reports_libsql_diagnostics(pytester, monkeypatch):
+def test_a_failing_db_test_reports_storage_diagnostics(pytester, monkeypatch):
     result = _run_child(pytester, monkeypatch, """
         @pytest.mark.db
         def test_it():
             with get_connection() as conn:
-                conn.execute("SELECT 1").fetchone()
+                conn.execute("SELECT 1")
             assert False
     """, _FAKE_DRIVER_PRELUDE)
 
     result.assert_outcomes(failed=1)
     section = _section(result.stdout.str())
-    assert "calls: " in section and "on 1 client, 1 connect" in section
-    assert "libsql verdict: no infrastructure signal (" in section
+    assert "calls: " in section and "on 1 connection, 1 connect" in section
+    assert "storage verdict: no infrastructure signal (" in section
 
 
 def test_a_passing_db_test_has_no_section(pytester, monkeypatch):
@@ -688,7 +647,7 @@ def test_a_passing_db_test_has_no_section(pytester, monkeypatch):
     """, _FAKE_DRIVER_PRELUDE, "-rA")
 
     result.assert_outcomes(passed=1)
-    assert "libsql diagnostics" not in result.stdout.str()
+    assert "storage diagnostics" not in result.stdout.str()
 
 
 def test_a_dead_stream_during_the_call_is_classified_as_infrastructure(pytester, monkeypatch):
@@ -696,21 +655,20 @@ def test_a_dead_stream_during_the_call_is_classified_as_infrastructure(pytester,
     result = _run_child(pytester, monkeypatch, """
         @pytest.mark.db
         def test_it():
-            _FAIL["text"] = STREAM_EXPIRED
+            _FAIL["execute"] = ADMIN_SHUTDOWN
             with get_connection() as conn:
                 conn.execute("SELECT 1")
     """, _FAKE_DRIVER_PRELUDE)
 
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(
-        ["libsql verdict: likely infrastructure -- execute took * s and ended in STREAM_EXPIRED"]
+        ["storage verdict: likely infrastructure -- execute took * s and ended in AdminShutdown 57P01"]
     )
-    assert "driver errors: 1 x STREAM_EXPIRED" in _section(result.stdout.str())
+    assert "driver errors: 1 x AdminShutdown 57P01" in _section(result.stdout.str())
 
 
 def test_a_connect_error_in_setup_is_classified_and_redacted(pytester, monkeypatch):
-    """The token still shows in the driver's own traceback, which is not ours to
-    edit. The section must not repeat it."""
+    """The section repeats nothing of the driver's message, which can hold the password."""
     result = _run_child(pytester, monkeypatch, """
         _FAIL["connect"] = CONNECT_TIMEOUT
 
@@ -721,9 +679,9 @@ def test_a_connect_error_in_setup_is_classified_and_redacted(pytester, monkeypat
 
     result.assert_outcomes(errors=1)
     section = _section(result.stdout.str())
-    assert "calls: 1 on 0 clients, 1 connect" in section
-    assert "libsql verdict: likely infrastructure -- connect took " in section
-    assert section.endswith("and ended in tcp connect error")
+    assert "calls: 1 on 0 connections, 1 connect" in section
+    assert "storage verdict: likely infrastructure -- connect took " in section
+    assert section.endswith("and ended in ConnectionTimeout")
     assert "s3cret" not in section
 
 
@@ -733,7 +691,7 @@ def test_a_teardown_failure_records_the_teardowns_calls(pytester, monkeypatch):
         @pytest.fixture
         def dies_at_teardown():
             yield
-            _FAIL["text"] = STREAM_EXPIRED
+            _FAIL["execute"] = ADMIN_SHUTDOWN
             with get_connection() as conn:
                 conn.execute("SELECT 1")
 
@@ -745,7 +703,7 @@ def test_a_teardown_failure_records_the_teardowns_calls(pytester, monkeypatch):
     result.assert_outcomes(passed=1, errors=1)
     output = result.stdout.str()
     assert "ERROR at teardown of test_it" in output
-    assert _section(output).endswith("and ended in STREAM_EXPIRED")
+    assert _section(output).endswith("and ended in AdminShutdown 57P01")
 
 
 def test_a_failing_test_that_is_not_db_has_no_section(pytester, monkeypatch):
@@ -755,7 +713,7 @@ def test_a_failing_test_that_is_not_db_has_no_section(pytester, monkeypatch):
     """, _FAKE_DRIVER_PRELUDE)
 
     result.assert_outcomes(failed=1)
-    assert "libsql diagnostics" not in result.stdout.str()
+    assert "storage diagnostics" not in result.stdout.str()
 
 
 # --- The lazy endpoint, in a child run of the real conftest ---------------------
@@ -765,7 +723,7 @@ def test_a_test_that_is_not_db_runs_with_the_endpoint_unreachable(pytester, monk
     """`-m "not db"` with Docker stopped, in one test: nothing asks for the probe."""
     result = _run_child(pytester, monkeypatch, """
         def test_it():
-            assert settings.DATABASE_URL == "http://127.0.0.1:9"
+            assert settings.DATABASE_URL == "postgresql://u:p@127.0.0.1:9/test"
     """, prelude=_LAZY_PRELUDE)
 
     result.assert_outcomes(passed=1)
@@ -782,7 +740,7 @@ def test_a_db_test_exits_the_run_with_the_unreachable_message(pytester, monkeypa
     """, prelude=_LAZY_PRELUDE)
 
     assert result.ret == 1
-    result.stdout.fnmatch_lines(["*The libSQL dev server at http://127.0.0.1:9 is unreachable*"])
+    result.stdout.fnmatch_lines(["*The test database at 127.0.0.1:9/test is unreachable*"])
     output = result.stdout.str()
     assert "Start it with:" in output
     assert "1 passed" not in output

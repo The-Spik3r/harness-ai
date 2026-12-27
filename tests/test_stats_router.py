@@ -321,9 +321,7 @@ def test_auditor_role_reads_stats_with_unchanged_shape(temp_db):
 def _count_audit_log_statements(monkeypatch) -> list:
     """Records every SQL statement reaching the database, for counting.
 
-    The same proxy idiom as `tests/test_db.py::_count_statements` -- the libSQL
-    connection has no tracing hook (STORY-006), so the instrument is a wrapper
-    rather than a callback.
+    The same proxy idiom as `tests/test_db.py::_count_statements`.
     """
     statements: list = []
     real_get_connection = database.get_connection

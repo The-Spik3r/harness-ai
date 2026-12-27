@@ -26,7 +26,7 @@ are driven through the real `call_openrouter` over `httpx.MockTransport`, so
 canary that must not reach the response. The rows are the ones `/query`
 writes for the same fault, with `ingress='v1'`.
 
-Only the no-bearer tests reach no storage. Per the libSQL dev-server note:
+Only the no-bearer tests reach no storage. Per the test-database note:
 mass fixture errors here mean restart the dev container, not bisect code.
 """
 
@@ -327,7 +327,7 @@ def _seed_usage(requests_in_window=0, input_tokens=0):
         conn.execute(
             "INSERT INTO usage_daily "
             "(user_id, day, requests, window_start, window_requests, input_tokens) "
-            "VALUES (?, date('now'), 0, strftime('%s','now') / 60, ?, ?)",
+            "VALUES (%s, to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), 0, floor(extract(epoch FROM now()) / 60)::bigint, %s, %s)",
             (_AUTH_USER_ID, requests_in_window, input_tokens),
         )
 

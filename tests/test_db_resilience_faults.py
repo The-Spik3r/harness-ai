@@ -1,17 +1,17 @@
 """PRD-018 STORY-003 (D1, D3, D18): the retry boundary against the real driver.
 
-`tests/test_db_resilience_retry.py` proves the rules with fake clients. These tests
+`tests/test_db_resilience_retry.py` proves the rules with fake connections. These tests
 prove them where the failure modes are real: `FaultScript` (`tests/db_faults.py`)
-wraps `libsql.connect` over PRD-014's recorder, so a real libSQL server executes
+wraps the pool's connections over PRD-014's recorder, so a real server executes
 whatever the proxy forwards, and the assertions read the rows it holds.
 
 Every test requests `faulty_db`, so it is a `db` test by fixture closure and needs
 no `_DB_NODEIDS` entry.
 
 Which fault models which case is in `tests/db_faults.py`. The one to keep in mind:
-DML is not durable before `commit()` (spike Q1), so a response lost on `execute`
-is undone by the rollback that follows it, and only a forwarded `commit` whose
-response is replaced by an error models "the effect landed".
+nothing is durable before the COMMIT, so a response lost on `execute` is undone, and
+only a forwarded `commit` whose response is replaced by an error models "the effect
+landed".
 """
 
 import os
@@ -23,6 +23,7 @@ import logging
 
 import pytest
 
+from app.db import database
 from app.db.database import (
     admit_usage,
     create_chat_session,
@@ -38,18 +39,20 @@ from app.db.database import (
 from app.db.errors import StorageError
 from app.db.models import ActionDecisionRow, User
 from tests.db_faults import (
+    ADMIN_SHUTDOWN,
     CONNECT_REFUSED,
-    INVALID_BATON,
-    NAMESPACE_SHUTDOWN_503,
-    STREAM_EXPIRED,
+    CONNECTION_LOST,
+    DEADLOCK,
+    NO_ANSWER,
     Fault,
 )
 
 _LOG = "app.db.database"
 _BEFORE_FORWARD = [
-    pytest.param(STREAM_EXPIRED, id="stream_expired"),
-    pytest.param(INVALID_BATON, id="invalid_baton"),
-    pytest.param(CONNECT_REFUSED, id="connect_refused"),
+    pytest.param(CONNECTION_LOST, id="connection_lost"),
+    pytest.param(ADMIN_SHUTDOWN, id="admin_shutdown"),
+    pytest.param(NO_ANSWER, id="no_answer"),
+    pytest.param(DEADLOCK, id="deadlock"),
 ]
 _TOKEN_HASH = "hash-secret-dana"
 
@@ -61,7 +64,7 @@ def _retry_records(caplog):
 def _usage_row(user_id):
     with get_connection() as conn:
         return conn.execute(
-            "SELECT * FROM usage_daily WHERE user_id = ?", (user_id,)
+            "SELECT * FROM usage_daily WHERE user_id = %s", (user_id,)
         ).fetchone()
 
 
@@ -106,7 +109,7 @@ def test_a_read_survives_a_failure_before_the_statement_runs(faulty_db, text):
     assert find_user_by_token_hash(_TOKEN_HASH) == expected
 
     assert faulty_db.forwarded(prefix) - baseline == 1  # only the retry reached the server
-    assert faulty_db.connects == connects + 1  # on a freshly built client
+    assert faulty_db.connects == connects + (text is not DEADLOCK)  # a new one if it was lost
 
 
 @pytest.mark.parametrize("text", _BEFORE_FORWARD)
@@ -117,7 +120,7 @@ def test_an_idempotent_update_survives_a_failure_before_the_statement_runs(
     session_id = create_chat_session("dana", "hello")
     with get_connection() as conn:
         conn.execute(
-            "UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?",
+            "UPDATE chat_sessions SET updated_at = %s WHERE session_id = %s",
             ("2000-01-01T00:00:00Z", session_id),
         )
     faulty_db.add(Fault(text, sql="UPDATE CHAT_SESSIONS SET UPDATED_AT"))
@@ -159,15 +162,25 @@ def test_a_non_idempotent_write_survives_a_failure_before_the_statement_runs(
     assert _usage_row("u-clean")["requests"] == 1
 
 
-def test_a_dead_stream_on_commit_is_not_sent_so_a_counter_is_retried(faulty_db):
-    """Orchestrator decision of 2026-11-17: the server dropped the transaction with
-    the stream, so the increment did not land and replaying it is safe."""
-    faulty_db.add(Fault(STREAM_EXPIRED, op="commit"))
+def test_a_connection_refused_is_retried_even_for_a_counter(faulty_db):
+    database._renew_pool()
+    faulty_db.add(Fault(CONNECT_REFUSED, op="connect"))
 
-    admit_usage("u-commit")
+    admit_usage("u-connect")
 
-    assert _usage_row("u-commit")["requests"] == 1
-    assert faulty_db.forwarded("INSERT INTO USAGE_DAILY") == 2  # first one rolled back
+    assert _usage_row("u-connect")["requests"] == 1
+
+
+def test_a_connection_lost_on_commit_leaves_a_counter_unreplayed_either_way(faulty_db):
+    """Whether the server saw the COMMIT is not knowable, so a counter that did not land
+    is refused like one that did. libSQL's text said which it was; PostgreSQL's cannot."""
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit"))
+
+    with pytest.raises(StorageError):
+        admit_usage("u-commit")
+
+    assert _usage_row("u-commit") is None
+    assert faulty_db.forwarded("INSERT INTO USAGE_DAILY") == 1
 
 
 # --- AC 4: the effect landed and the response was lost -------------------------
@@ -176,7 +189,7 @@ def test_a_dead_stream_on_commit_is_not_sent_so_a_counter_is_retried(faulty_db):
 def test_a_landed_outcome_unknown_on_a_counter_is_not_replayed(faulty_db, caplog):
     """The commit reached the server; only its answer was lost. `admit_usage` is
     NON_IDEMPOTENT, so it must propagate rather than count the request twice."""
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     with pytest.raises(StorageError):
         admit_usage("u-landed")
@@ -187,18 +200,14 @@ def test_a_landed_outcome_unknown_on_a_counter_is_not_replayed(faulty_db, caplog
 
 
 def test_a_lost_execute_response_inside_a_transaction_lands_nothing(faulty_db):
-    """Spike Q1: DML is not durable before `commit()`. This is why the landed case
-    above uses `commit`: an `execute`/`after` fault is undone by the rollback and
-    would pass for any retry rule."""
-    faulty_db.add(
-        Fault(NAMESPACE_SHUTDOWN_503, sql="INSERT INTO USAGE_DAILY", when="after")
-    )
+    """The server rolls back a transaction whose client is gone, so the unit is run
+    again and counted once. This is why the landed case above uses `commit`."""
+    faulty_db.add(Fault(CONNECTION_LOST, sql="INSERT INTO USAGE_DAILY", when="after"))
 
-    with pytest.raises(StorageError):
-        admit_usage("u-lost")
+    admit_usage("u-lost")
 
-    assert _usage_row("u-lost") is None
-    assert faulty_db.forwarded("INSERT INTO USAGE_DAILY") == 1
+    assert _usage_row("u-lost")["requests"] == 1
+    assert faulty_db.forwarded("INSERT INTO USAGE_DAILY") == 2
 
 
 # --- replay semantics ----------------------------------------------------------
@@ -208,7 +217,7 @@ def test_a_replayed_batch_lands_once_with_ids_in_input_order(faulty_db):
     """Row 2 of attempt 1 fails: nothing of that attempt survives and `ids` starts
     over, so the caller gets exactly three ids, matching exactly three rows."""
     rows = [_decision("call-1"), _decision("call-2"), _decision("call-3")]
-    faulty_db.add(Fault(INVALID_BATON, sql="INSERT INTO ACTION_DECISIONS", nth=2))
+    faulty_db.add(Fault(CONNECTION_LOST, sql="INSERT INTO ACTION_DECISIONS", nth=2))
 
     ids = insert_action_decisions(rows)
 
@@ -221,10 +230,10 @@ def test_a_replayed_batch_lands_once_with_ids_in_input_order(faulty_db):
 
 
 def test_a_session_created_by_a_lost_commit_is_returned_not_raised(faulty_db):
-    """PRD 6.3 row 11 against the real constraint text: the retry re-sends the same
+    """PRD 6.3 row 11 against the real constraint: the retry re-sends the same
     id, the server says it exists, and that means the first attempt landed."""
     _seed_user()
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     session_id = create_chat_session("dana", "hello")
 
@@ -239,7 +248,7 @@ def test_a_session_created_by_a_lost_commit_is_returned_not_raised(faulty_db):
 def test_one_retry_is_one_info_line_without_sql_or_secrets(faulty_db, caplog):
     caplog.set_level(logging.INFO, logger=_LOG)
     _seed_user()
-    faulty_db.add(Fault(INVALID_BATON, sql="SELECT * FROM USERS WHERE TOKEN_HASH"))
+    faulty_db.add(Fault(CONNECTION_LOST, sql="SELECT * FROM USERS WHERE TOKEN_HASH"))
 
     find_user_by_token_hash(_TOKEN_HASH)
 
@@ -257,7 +266,7 @@ def test_an_exhausted_budget_is_two_info_lines_and_one_warning(faulty_db, caplog
     caplog.set_level(logging.INFO, logger=_LOG)
     _seed_user()
     faulty_db.add(
-        Fault(INVALID_BATON, sql="SELECT * FROM USERS WHERE TOKEN_HASH", times=3)
+        Fault(CONNECTION_LOST, sql="SELECT * FROM USERS WHERE TOKEN_HASH", times=3)
     )
 
     with pytest.raises(StorageError):
@@ -272,8 +281,10 @@ def test_an_exhausted_budget_is_two_info_lines_and_one_warning(faulty_db, caplog
 def test_init_db_still_fails_fast_with_no_retry(faulty_db, caplog):
     """D17: the boot path never meets `_unit_of_work`."""
     caplog.set_level(logging.INFO, logger=_LOG)
+    with get_connection() as conn:
+        conn.execute("DROP TABLE audit_logs")
     prefix = "CREATE TABLE IF NOT EXISTS AUDIT_LOGS"
-    faulty_db.add(Fault(CONNECT_REFUSED, sql=prefix, times=5))
+    faulty_db.add(Fault(CONNECTION_LOST, sql=prefix, times=5))
 
     with pytest.raises(StorageError):
         init_db()

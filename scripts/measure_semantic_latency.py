@@ -44,7 +44,7 @@ Usage:
     python scripts/fetch_semantic_model.py       # once; the model is git-ignored
     python scripts/measure_semantic_latency.py
     python scripts/measure_semantic_latency.py --runs 50 --counts 0,10,200
-    python scripts/measure_semantic_latency.py --database-url http://127.0.0.1:8080
+    python scripts/measure_semantic_latency.py --database-url postgresql://postgres:harness@127.0.0.1:5433/harness_test
 """
 
 import argparse
@@ -71,18 +71,18 @@ if str(REPO_ROOT) not in sys.path:
 # *before* the first `app.` import, not after argparse has run. Same bootstrap
 # as scripts/measure_usage_latency.py:73-99, and the same warning: do not
 # "tidy" the imports back above it.
-_DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
+_DEFAULT_ENDPOINT = "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
 
 
 def _database_url(argv: Optional[Sequence[str]]) -> str:
-    """--database-url, else HARNESS_TEST_LIBSQL_URL, else the dev server."""
+    """--database-url, else HARNESS_TEST_DATABASE_URL, else the dev server."""
     args = list(sys.argv[1:] if argv is None else argv)
     for index, item in enumerate(args):
         if item == "--database-url" and index + 1 < len(args):
             return args[index + 1]
         if item.startswith("--database-url="):
             return item.split("=", 1)[1]
-    return os.environ.get("HARNESS_TEST_LIBSQL_URL") or _DEFAULT_ENDPOINT
+    return os.environ.get("HARNESS_TEST_DATABASE_URL") or _DEFAULT_ENDPOINT
 
 
 def _bootstrap_environment(argv: Optional[Sequence[str]] = None) -> str:
@@ -105,9 +105,9 @@ def _guard_local(endpoint: str, allow_remote: bool) -> None:
     if host in _LOCAL_HOSTS:
         return
     raise SystemExit(
-        f"Refusing to write to a non-local database: {endpoint}\n"
+        f"Refusing to write to a non-local database: host {host!r}\n"
         "This script writes (and then deletes) audit_logs and dedup_embeddings "
-        "rows. Point --database-url at the local libSQL dev server, or pass "
+        "rows. Point --database-url at the local PostgreSQL test server, or pass "
         "--allow-remote-database if you are certain."
     )
 
@@ -115,7 +115,7 @@ def _guard_local(endpoint: str, allow_remote: bool) -> None:
 _ENDPOINT = _bootstrap_environment()
 
 # As a program, the guard runs *here*, before the first `app.` import (Settings()
-# would otherwise raise its own traceback for a remote URL without a token). When
+# would otherwise raise its own traceback for a remote URL without `sslmode`). When
 # the tests import the module there is no command line to read, so it does nothing.
 if __name__ == "__main__":
     _guard_local(_ENDPOINT, "--allow-remote-database" in sys.argv[1:])
@@ -182,7 +182,7 @@ class _Turn:
 class Recording:
     """A connection proxy that records the SQL issued through it.
 
-    `__enter__`/`__exit__` are not decoration: `database._session()` does
+    `__enter__`/`__exit__` are not decoration: `database._unit_of_work()` does
     `with conn:`, so a proxy without them turns every write into an
     AttributeError instead of a measurement.
     """
@@ -373,10 +373,10 @@ def _cleanup(bench_ids: Sequence[str]) -> tuple[int, int]:
     with database.get_connection() as conn:
         for user_id in bench_ids:
             embeddings += conn.execute(
-                "DELETE FROM dedup_embeddings WHERE user_id = ?", (user_id,)
+                "DELETE FROM dedup_embeddings WHERE user_id = %s", (user_id,)
             ).rowcount
             audit_rows += conn.execute(
-                "DELETE FROM audit_logs WHERE user_id = ?", (user_id,)
+                "DELETE FROM audit_logs WHERE user_id = %s", (user_id,)
             ).rowcount
     return embeddings, audit_rows
 
@@ -395,7 +395,7 @@ def _report(
     lines = [
         "",
         "--- PRD-024 STORY-014 semantic step-4b latency ---",
-        f"  endpoint     : {endpoint}",
+        f"  endpoint     : {database._safe_endpoint(endpoint)}",
         f"  host         : {platform.node()} ({platform.system()} {platform.release()}), "
         f"{os.cpu_count()} logical CPUs ({platform.processor() or 'cpu unknown'})",
         f"  python       : {platform.python_version()}, onnxruntime {onnxruntime_version}",
@@ -512,8 +512,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--database-url",
         default=_ENDPOINT,
         help=(
-            "libSQL endpoint to measure against; read before argparse runs "
-            "(default: $HARNESS_TEST_LIBSQL_URL or " + _DEFAULT_ENDPOINT + ")"
+            "PostgreSQL URL to measure against; read before argparse runs "
+            "(default: $HARNESS_TEST_DATABASE_URL or " + _DEFAULT_ENDPOINT + ")"
         ),
     )
     parser.add_argument(

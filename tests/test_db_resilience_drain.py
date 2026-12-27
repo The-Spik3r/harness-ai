@@ -4,7 +4,7 @@ Two halves. The non-`db` tests drive `journal_drainer.drain_once` / `_run` with 
 real `AuditJournal` on `tmp_path`, a recording fake in place of
 `database.drain_journal_entry`, a fake-clock breaker and a fake `stop`, so none
 of them sleeps or touches storage. The `db` tests (`temp_db` / `faulty_db`, or a
-real lifespan) run the real keyed transaction against the libSQL dev server.
+real lifespan) run the real keyed transaction against the test database.
 `_isolated_audit_buffer` in conftest fails any test that leaves a journal open
 or the drainer thread running.
 """
@@ -36,7 +36,7 @@ from app.db.models import ActionDecisionRow, AuditLog
 from app.main import app
 from app.services import pipeline_executor
 from app.services.circuit_breaker import CircuitBreaker
-from tests.db_faults import CONNECT_REFUSED, UNIQUE_SESSION_ID, Fault
+from tests.db_faults import CONNECTION_LOST, UNIQUE_SESSION_ID, Fault
 
 _LOG = "app.db.journal_drainer"
 _REPO = Path(__file__).resolve().parents[1]
@@ -60,7 +60,7 @@ def _decision(batch="b" * 32, index=0, **overrides) -> ActionDecisionRow:
 
 def _count(table: str, write_id: str) -> int:
     with get_connection() as conn:
-        row = conn.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE write_id = ?", (write_id,)).fetchone()
+        row = conn.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE write_id = %s", (write_id,)).fetchone()
         return row["n"]
 
 
@@ -334,7 +334,7 @@ def test_a_crash_between_commit_and_checkpoint_replays_as_a_no_op(temp_db, tmp_p
         assert drain_once(b) is DrainOutcome.DRAINED
         assert _count("audit_logs", "a" * 32) == 1  # AC 2: no duplicate
         with get_connection() as conn:
-            ts = conn.execute("SELECT timestamp FROM audit_logs WHERE write_id = ?", ("a" * 32,)).fetchone()
+            ts = conn.execute("SELECT timestamp FROM audit_logs WHERE write_id = %s", ("a" * 32,)).fetchone()
         assert ts["timestamp"] == _ORIGINAL_TS
         assert not orphan.exists()  # the adopted file drained and was deleted
         assert b.path.stat().st_size == 0
@@ -343,7 +343,7 @@ def test_a_crash_between_commit_and_checkpoint_replays_as_a_no_op(temp_db, tmp_p
 
 
 def test_a_drain_failure_feeds_the_breaker_and_the_entry_stays_first(faulty_db, journal):
-    faulty_db.add(Fault(CONNECT_REFUSED, sql="INSERT INTO AUDIT_LOGS", times=3))
+    faulty_db.add(Fault(CONNECTION_LOST, sql="INSERT INTO AUDIT_LOGS", times=3))
     journal.append(_audit())
 
     assert drain_once(journal) is DrainOutcome.UNAVAILABLE

@@ -59,12 +59,12 @@ from app.services.storage_faults import (
     audit_unavailable_retry_after,
 )
 from app.services.v1_translate import AUDIT_UNAVAILABLE_MESSAGE
-from tests.db_faults import STREAM_EXPIRED, Fault
+from tests.db_faults import CONNECTION_LOST, Fault
 
 _HEX = re.compile(r"^[0-9a-f]{32}$")
 _CANARY = "CANARY-driver-text-9a3c"
 _USER = Identity("dana@release.test", "user")
-_OUTAGE_TEXT = f"Hrana: `stream error: STREAM_EXPIRED` {_CANARY}"
+_OUTAGE_TEXT = f"PostgreSQL execute failed: OperationalError: {_CANARY}"
 _RETRY_AFTER = 7
 _READ = ToolCallSpec("call_r", "read", '{"path": "src/a.py"}')
 _SHELL = ToolCallSpec("call_s", "shell", '{"command": "rm -rf /"}')
@@ -602,7 +602,7 @@ def test_audit_unavailable_retry_after_walks_the_context_chain():
 
 
 def test_a_journaled_tools_request_drains_back_with_its_decisions_linked(faulty_db, journal):
-    faulty_db.add(Fault(STREAM_EXPIRED, sql="INSERT INTO AUDIT_LOGS", times=3))
+    faulty_db.add(Fault(CONNECTION_LOST, sql="INSERT INTO AUDIT_LOGS", times=3))
 
     result = _run_tools(_READ, _SHELL)
 
@@ -616,7 +616,7 @@ def test_a_journaled_tools_request_drains_back_with_its_decisions_linked(faulty_
 
     with database.get_connection() as conn:
         row = conn.execute(
-            "SELECT id FROM audit_logs WHERE write_id = ?", (result.audit_ref,)
+            "SELECT id FROM audit_logs WHERE write_id = %s", (result.audit_ref,)
         ).fetchone()
         decisions = conn.execute(
             "SELECT audit_id, write_id FROM action_decisions ORDER BY id"

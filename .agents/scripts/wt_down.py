@@ -1,11 +1,11 @@
-"""Tear down a story's sandbox (worktree + libSQL container), or clean every orphan at once.
+"""Tear down a story's sandbox (worktree + PostgreSQL container), or clean every orphan at once.
 
 Usage (from the repo root):
     PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_down.py <STORY-ID> [--keep-branch] [options]
     PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_down.py --slot <N> [--keep-branch] [options]
     PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_down.py --all [--keep-branch] [options]
 
-    --all          remove EVERY `wt/*` worktree and every `harness-libsql-wt-*` container.
+    --all          remove EVERY `wt/*` worktree and every `harness-pg-wt-*` container.
                    This is the crash-recovery / fresh-start sweep the orchestrator runs in preflight.
     --keep-branch  do not delete the story branch (default: delete it when it is fully merged).
     --root DIR     worktree root (default: env HARNESS_WT_ROOT, else `<repo>/../.harness-worktrees`).
@@ -78,7 +78,7 @@ def branch_merged(branch: str) -> bool:
 
 def teardown_one(wt_dir, branch, slot, keep_branch, dry):
     if slot is not None:
-        run(["docker", "rm", "-f", f"harness-libsql-wt-{slot}"], dry)
+        run(["docker", "rm", "-f", f"harness-pg-wt-{slot}"], dry)
     if wt_dir and os.path.isdir(wt_dir):
         run(["git", "worktree", "remove", "--force", wt_dir], dry)
     run(["git", "worktree", "prune"], dry)
@@ -118,7 +118,7 @@ def main() -> int:
                          keep_branch=True, dry=a.dry_run)  # --all never deletes branches
         # any container with no surviving worktree
         try:
-            out = subprocess.run(["docker", "ps", "-a", "--filter", "name=harness-libsql-wt-",
+            out = subprocess.run(["docker", "ps", "-a", "--filter", "name=harness-pg-wt-",
                                   "--format", "{{.Names}}"], capture_output=True, text=True).stdout
         except FileNotFoundError:
             out = ""
@@ -145,7 +145,7 @@ def main() -> int:
 
     if a.slot is not None:
         print(f"== wt_down slot {a.slot} ==")
-        run(["docker", "rm", "-f", f"harness-libsql-wt-{a.slot}"], a.dry_run)
+        run(["docker", "rm", "-f", f"harness-pg-wt-{a.slot}"], a.dry_run)
         run(["git", "worktree", "prune"], a.dry_run)
         return 0
 

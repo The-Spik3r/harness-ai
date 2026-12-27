@@ -197,7 +197,7 @@ List manual/automated E2E checks for `/implement` to execute:
 
 ## Validation
 
-There is no `frontend/` and no npm lint in this repo. Always prefix pytest with `PYTHONUTF8=1` (the Spanish Windows locale breaks some tests otherwise), and run one pytest at a time (every DB test shares the one libSQL dev server, `harness-libsql-dev` on :8080). The full suite runs in GitHub CI on push; list targeted tests here instead.
+There is no `frontend/` and no npm lint in this repo. Always prefix pytest with `PYTHONUTF8=1` (the Spanish Windows locale breaks some tests otherwise), and run one pytest at a time (every DB test shares the one PostgreSQL test database, `harness-pg-test` on :5433). The full suite runs in GitHub CI on push; list targeted tests here instead.
 
 ```bash
 # The app imports

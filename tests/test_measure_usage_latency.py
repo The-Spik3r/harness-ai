@@ -48,7 +48,7 @@ def test_importing_the_script_opens_no_connection():
         "import scripts.measure_usage_latency\n"
         "from app.db import database\n"
         "from app.services import pii_redactor\n"
-        "assert database._client is None, database._client\n"
+        "assert database._pool is None, database._pool\n"
         "assert pii_redactor._analyzer is None, pii_redactor._analyzer\n"
     )
     completed = subprocess.run(
@@ -72,28 +72,28 @@ def test_p95_is_nearest_rank(n, expected_p95):
     assert (low, p95) == (1.0, float(expected_p95))
 
 
-@pytest.mark.parametrize("url", ["http://127.0.0.1:8080", "http://localhost:8080/"])
+@pytest.mark.parametrize("url", ["postgresql://postgres:harness@127.0.0.1:5433/harness_test", "postgresql://localhost/x"])
 def test_the_guard_passes_a_local_endpoint(url):
     bench._guard_local(url, allow_remote=False)
 
 
 def test_the_guard_refuses_a_remote_endpoint_unless_allowed():
     with pytest.raises(SystemExit, match="non-local"):
-        bench._guard_local("libsql://prod.turso.io", allow_remote=False)
+        bench._guard_local("postgresql://u:s3cret@db.example.com/prod", allow_remote=False)
 
-    bench._guard_local("libsql://prod.turso.io", allow_remote=True)
+    bench._guard_local("postgresql://u:s3cret@db.example.com/prod", allow_remote=True)
 
 
 def test_run_as_a_program_a_remote_endpoint_is_refused_before_settings_load():
-    """No token in the environment: Settings() would raise its own traceback
+    """No `sslmode` in the URL: Settings() would raise its own traceback
     first if the guard ran only after the `app.` imports."""
-    env = {**os.environ, "TURSO_AUTH_TOKEN": "", "PYTHONPATH": str(_REPO_ROOT)}
+    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}
     completed = subprocess.run(
         [
             sys.executable,
             "scripts/measure_usage_latency.py",
             "--database-url",
-            "https://example.turso.io",
+            "postgresql://u:s3cret@db.example.com/prod",
         ],
         cwd=_REPO_ROOT,
         env=env,
@@ -105,6 +105,7 @@ def test_run_as_a_program_a_remote_endpoint_is_refused_before_settings_load():
     assert completed.returncode == 1, completed
     assert "Refusing to write to a non-local database" in completed.stderr
     assert "Traceback" not in completed.stderr, completed.stderr
+    assert "s3cret" not in completed.stderr + completed.stdout
 
 
 def test_a_short_run_reports_both_calls_and_cleans_up(capsys):

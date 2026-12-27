@@ -462,6 +462,11 @@ def test_admin_copy_constants_exist_and_not_empty():
     assert admin_copy.STORAGE_LABEL_APPENDED
     assert admin_copy.STORAGE_LABEL_DRAINED
     assert admin_copy.STORAGE_LABEL_TORN
+    # PRD-025 STORY-002: the four stream/stall counter labels.
+    assert admin_copy.STORAGE_LABEL_STREAM_OPENED
+    assert admin_copy.STORAGE_LABEL_STREAM_CLOSED
+    assert admin_copy.STORAGE_LABEL_STREAM_SWEPT
+    assert admin_copy.STORAGE_LABEL_STALLED
     assert admin_copy.STORAGE_SIZE_TEMPLATE
     assert admin_copy.STORAGE_YES
     assert admin_copy.STORAGE_NO
@@ -634,6 +639,11 @@ def test_admin_copy_constants_exist_and_not_empty():
         "STORAGE_LABEL_APPENDED",
         "STORAGE_LABEL_DRAINED",
         "STORAGE_LABEL_TORN",
+        # PRD-025 STORY-002: the four stream/stall counter labels.
+        "STORAGE_LABEL_STREAM_OPENED",
+        "STORAGE_LABEL_STREAM_CLOSED",
+        "STORAGE_LABEL_STREAM_SWEPT",
+        "STORAGE_LABEL_STALLED",
         "STORAGE_SIZE_TEMPLATE",
         "STORAGE_YES",
         "STORAGE_NO",

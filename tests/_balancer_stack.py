@@ -230,7 +230,6 @@ class Balancer:
             env = {
                 **os.environ,
                 **child_db_env(self.database_url),
-                "TURSO_AUTH_TOKEN": "",
                 "PYTHONPATH": str(REPO_ROOT),
                 "DRAIN_FILE": str(drain),
                 "OPENROUTER_BASE_URL": f"http://127.0.0.1:{stub_port}/v1",

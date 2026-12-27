@@ -176,8 +176,8 @@ def _set_age(audit_id, hours):
     """Move one seed row (and its embedding) `hours` into the past. Never sleep (AC5)."""
     stamp = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with get_connection() as conn:
-        conn.execute("UPDATE audit_logs SET timestamp = ? WHERE id = ?", (stamp, audit_id))
-        conn.execute("UPDATE dedup_embeddings SET timestamp = ? WHERE audit_id = ?", (stamp, audit_id))
+        conn.execute("UPDATE audit_logs SET timestamp = %s WHERE id = %s", (stamp, audit_id))
+        conn.execute("UPDATE dedup_embeddings SET timestamp = %s WHERE audit_id = %s", (stamp, audit_id))
     return stamp
 
 
@@ -186,7 +186,7 @@ def test_enforce_holds_a_match(enforce):
     first = _rows()[0]
     with get_connection() as conn:
         seed_ts = conn.execute(
-            "SELECT timestamp FROM audit_logs WHERE id = ?", (first["id"],)
+            "SELECT timestamp FROM audit_logs WHERE id = %s", (first["id"],)
         ).fetchone()["timestamp"]
 
     result = _send(_PARAPHRASE, call=_never_called)

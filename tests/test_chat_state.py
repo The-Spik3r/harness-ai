@@ -375,7 +375,7 @@ async def test_chat_state_send_reresolves_role_on_every_call(temp_db, monkeypatc
     assert recorded_roles == ["user"]
 
     with get_connection() as conn:
-        conn.execute("UPDATE users SET role = 'admin' WHERE user_id = ?", (_AUTH_USER_ID,))
+        conn.execute("UPDATE users SET role = 'admin' WHERE user_id = %s", (_AUTH_USER_ID,))
 
     await _send(state, "second prompt")
     assert recorded_roles == ["user", "admin"]
@@ -1075,7 +1075,7 @@ def _backdate_session(session_id: str, hours_ago: float) -> None:
     )
     with get_connection() as conn:
         conn.execute(
-            "UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?",
+            "UPDATE chat_sessions SET updated_at = %s WHERE session_id = %s",
             (stamp, session_id),
         )
 
@@ -2703,7 +2703,7 @@ async def test_delete_removes_the_session_and_its_messages_and_no_audit_row(
     assert _count_audit_rows() == audit_before
     with get_connection() as conn:
         orphaned = conn.execute(
-            "SELECT COUNT(*) AS n FROM audit_logs WHERE session_id = ?",
+            "SELECT COUNT(*) AS n FROM audit_logs WHERE session_id = %s",
             (session_id,),
         ).fetchone()["n"]
     assert orphaned == 2

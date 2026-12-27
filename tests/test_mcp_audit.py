@@ -2,7 +2,7 @@
 and the `/v1` correlation lookup (D9, D21, T9, T14).
 
 The tests that need no storage run without Docker (`-m "not db"`); the ones
-using `temp_db` run against the libSQL dev server like the rest of the suite.
+using `temp_db` run against the PostgreSQL test server like the rest of the suite.
 """
 
 import dataclasses
@@ -39,6 +39,7 @@ from app.services.action_audit import (
 from app.services.action_config import BUILT_IN_POLICY
 from app.services.action_policy import evaluate
 from app.services.identity import Identity
+from tests.db_catalog import indexes, table_info
 
 USER = Identity("u", "user")
 _NOW = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
@@ -279,16 +280,13 @@ def _find(**over):
 
 def test_the_link_index_covers_user_and_canonical_hash(temp_db):
     with get_connection() as conn:
-        cols = [
-            r["name"]
-            for r in conn.execute("PRAGMA index_info(idx_action_decisions_link)")
-        ]
+        cols = indexes(conn, "action_decisions")["idx_action_decisions_link"]["columns"]
     assert cols == ["user_id", "arguments_canonical_hash"]
 
 
 def test_a_fresh_database_has_the_eleven_columns(temp_db):
     with get_connection() as conn:
-        names = {r["name"] for r in conn.execute("PRAGMA table_info(action_decisions)")}
+        names = {r["name"] for r in table_info(conn, "action_decisions")}
     assert {
         "surface", "mcp_server", "skills", "arguments_canonical_hash",
         "linked_decision_id", "outcome", "duration_ms", "result_bytes",

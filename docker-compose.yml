@@ -6,12 +6,12 @@ services:
         PORT: ${PORT:-8000}
     ports:
       - "${PORT:-8000}:${PORT:-8000}"
-    # DATABASE_URL and TURSO_AUTH_TOKEN come from .env, like OPENROUTER_API_KEY
-    # and ADMIN_TOKEN -- PRD-007 Section 9. The audit trail and every table live
-    # in Turso. The one piece of local state is the audit journal (PRD-018): it is
-    # empty in steady state and holds audit rows only while the database is
-    # unreachable, until they drain. `docker compose down -v` destroys undrained
-    # entries, so check `GET /storage/status` shows journal.entries == 0 first.
+    # DATABASE_URL comes from .env, like OPENROUTER_API_KEY and ADMIN_TOKEN -- PRD-007
+    # Section 9. The audit trail and every table live in the `postgres` service below,
+    # on the harness-postgres volume, unless DATABASE_URL names another server.
+    # `docker compose down -v` DELETES that volume, and the audit journal's (PRD-018),
+    # which holds audit rows only while the database is unreachable: back up first
+    # (docs/deployment.md).
     # The image runs as root, so the volume is writable as it is.
     env_file:
       - .env
@@ -21,6 +21,33 @@ services:
       - AUDIT_BUFFER_DIR=/var/lib/harness/audit-buffer
     volumes:
       - harness-audit-buffer:/var/lib/harness/audit-buffer
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    # The database. It publishes no port: only this project's network reaches it. For a
+    # shell, `docker compose exec postgres psql -U harness`.
+    image: postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
+    environment:
+      - POSTGRES_USER=harness
+      - POSTGRES_DB=harness
+      # Read once, when the volume is empty. Changing it later needs ALTER ROLE too.
+      - "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD, for example from openssl rand -hex 32, and use it in DATABASE_URL}"
+    volumes:
+      - harness-postgres:/var/lib/postgresql/data
+    # Over TCP on purpose: while the image initialises an empty volume it runs a
+    # temporary server on the unix socket only, which would pass and then go away.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "harness", "-d", "harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    # PostgreSQL's fast shutdown; compose's 10 s default can cut a checkpoint short.
+    stop_grace_period: 60s
 
 volumes:
   harness-audit-buffer:
+  harness-postgres:

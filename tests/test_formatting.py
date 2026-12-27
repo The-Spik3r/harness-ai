@@ -15,7 +15,7 @@ the test fails if a message count, a model or a verdict summary is ever added
 "for completeness", the same way `tests/test_admin_models.py` fails if
 `AuditRow` regrows a preview field.
 
-Nothing here touches a database, so this suite needs no libSQL server.
+Nothing here touches a database, so this suite needs no database server.
 """
 
 import sys

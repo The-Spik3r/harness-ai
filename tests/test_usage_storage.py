@@ -29,6 +29,7 @@ from app.db.models import (
     UsageAdmission,
     User,
 )
+from tests.db_catalog import table_info, table_names
 
 _COLUMNS = [
     # (name, pk position, default)
@@ -46,7 +47,8 @@ _COLUMNS = [
 def _db_clock() -> tuple[str, int]:
     with get_connection() as conn:
         day, minute = conn.execute(
-            "SELECT date('now'), strftime('%s','now') / 60"
+            "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'),"
+            " floor(extract(epoch FROM now()) / 60)::bigint"
         ).fetchone()
     return day, minute
 
@@ -54,7 +56,7 @@ def _db_clock() -> tuple[str, int]:
 def _row(user_id: str, day: str):
     with get_connection() as conn:
         return conn.execute(
-            "SELECT * FROM usage_daily WHERE user_id = ? AND day = ?", (user_id, day)
+            "SELECT * FROM usage_daily WHERE user_id = %s AND day = %s", (user_id, day)
         ).fetchone()
 
 
@@ -63,7 +65,7 @@ def _insert_row(user_id, day, requests, window_start, window_requests):
         conn.execute(
             "INSERT INTO usage_daily "
             "(user_id, day, requests, window_start, window_requests) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "VALUES (%s, %s, %s, %s, %s)",
             (user_id, day, requests, window_start, window_requests),
         )
 
@@ -75,7 +77,7 @@ def test_init_db_creates_usage_daily_with_its_columns(temp_db):
     """AC 2: the PRD 6.5 shape as built -- names in order, the composite key,
     NOT NULL everywhere, and the counter defaults."""
     with get_connection() as conn:
-        info = list(conn.execute("PRAGMA table_info(usage_daily)"))
+        info = table_info(conn, "usage_daily")
 
     assert [(r["name"], r["pk"], r["dflt_value"]) for r in info] == _COLUMNS
     assert all(r["notnull"] == 1 for r in info)
@@ -105,10 +107,7 @@ def test_init_db_adds_usage_daily_to_a_pre_usage_database(uninitialized_db, db_c
     init_db()
 
     with get_connection() as conn:
-        tables = {
-            row["name"]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
+        tables = table_names(conn)
     assert "usage_daily" in tables
     assert get_user("dana").role == "user"
 
@@ -116,7 +115,7 @@ def test_init_db_adds_usage_daily_to_a_pre_usage_database(uninitialized_db, db_c
 def test_init_db_creates_usage_daily_inside_the_one_bootstrap_session(
     uninitialized_db, monkeypatch
 ):
-    """AC 2: the CREATE rides the same _session() block as the other tables,
+    """AC 2: the CREATE rides the same transaction as the other tables,
     so init_db() still opens exactly one bootstrap connection after the probe."""
     sessions: list[list[str]] = []
     real_get_connection = database.get_connection
@@ -154,7 +153,7 @@ def test_init_db_creates_usage_daily_inside_the_one_bootstrap_session(
 
 
 def test_upsert_returning_yields_the_admission_row(temp_db):
-    """AC 1, pinned: libsql==0.1.11 returns the RETURNING row on the insert
+    """AC 1, pinned: the driver returns the RETURNING row on the insert
     path and the conflict path, with named columns. A driver bump that stops
     doing so fails here rather than in the gate."""
     with get_connection() as conn:
@@ -233,7 +232,7 @@ def test_admit_usage_is_per_user(temp_db):
 
 
 def test_admit_usage_on_a_missing_table_raises_missing_relation(uninitialized_db):
-    """No local try: _translated() maps the driver error, and the caller
+    """No local try: the connection maps the driver error, and the caller
     (STORY-010) decides that the gate fails closed."""
     with pytest.raises(MissingRelationError):
         admit_usage("dana")

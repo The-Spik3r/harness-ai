@@ -26,11 +26,11 @@ same plus `reasoning:view`; users are created with those roles. Reasoning arrive
 
 Run (skipped without `--run-e2e`):
 
-    docker run -d --name harness-libsql-e2e021-014 -p 8089:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8089 \\
+    docker run -d --name harness-pg-e2e021-014 -p 8089:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8089/postgres \\
     HARNESS_E2E_OPENCODE=C:/Users/<you>/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe \\
         PYTHONUTF8=1 python -m pytest tests/e2e/test_opencode_realtime.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e021-014
+    docker rm -f harness-pg-e2e021-014
 """
 
 import json
@@ -62,9 +62,9 @@ pytestmark = pytest.mark.e2e
 NONCE = secrets.token_hex(4)
 SENTINEL = f"RSN-{NONCE}"
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e021-014 -p 8089:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8089"
+    "docker run -d --name harness-pg-e2e021-014 -p 8089:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8089/postgres"
 )
 _OPENCODE_RECIPE = (
     "npm's global @opencode/cli, then "

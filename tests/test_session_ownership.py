@@ -5,7 +5,7 @@ names an owner, and naming one is not optional.** PRD-008 Risk 2 states it and
 states the mitigation verbatim:
 
     "RBAC has never asked *whose row is this*, so there is no habit to fall back
-    on, and the failure mode is silent: a missing `WHERE user_id = ?` returns
+    on, and the failure mode is silent: a missing `WHERE user_id = %s` returns
     data rather than an error. *Mitigation*: the rule lives in the signature --
     `user_id` is required and undefaulted on every session-scoped function, so
     an omission is a `TypeError` at the call site rather than a leak at runtime.

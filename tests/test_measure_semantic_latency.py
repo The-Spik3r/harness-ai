@@ -57,7 +57,7 @@ def test_importing_the_script_and_parsing_arguments_opens_no_connection():
         "args = bench._build_parser().parse_args(['--runs', '5', '--counts', '0,10'])\n"
         "assert args.runs == 5 and args.counts == (0, 10), args\n"
         "from app.db import database\n"
-        "assert database._client is None, database._client\n"
+        "assert database._pool is None, database._pool\n"
         "assert 'app.services.embedder' not in sys.modules\n"
         "assert 'onnxruntime' not in sys.modules\n"
     )
@@ -94,11 +94,11 @@ def test_p95_is_nearest_rank_and_max_is_reported(n, expected_p95):
 
 
 def test_the_guard_refuses_a_remote_endpoint_unless_allowed():
-    bench._guard_local("http://127.0.0.1:8080", allow_remote=False)
+    bench._guard_local("postgresql://postgres:harness@127.0.0.1:5433/harness_test", allow_remote=False)
     with pytest.raises(SystemExit, match="non-local"):
-        bench._guard_local("libsql://prod.turso.io", allow_remote=False)
+        bench._guard_local("postgresql://u:s3cret@db.example.com/prod", allow_remote=False)
 
-    bench._guard_local("libsql://prod.turso.io", allow_remote=True)
+    bench._guard_local("postgresql://u:s3cret@db.example.com/prod", allow_remote=True)
 
 
 def test_seed_sentences_are_distinct_and_carry_the_probes_veto_hash():
