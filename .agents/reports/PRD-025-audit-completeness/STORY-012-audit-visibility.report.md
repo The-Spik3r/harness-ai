@@ -3,7 +3,7 @@ story: STORY-012
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-012-audit-visibility.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: bc7153c
 status: COMPLETE
 completed: 2026-12-27
 ---

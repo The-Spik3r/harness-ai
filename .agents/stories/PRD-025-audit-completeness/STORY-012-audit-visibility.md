@@ -7,17 +7,17 @@ type: feature
 priority: medium
 complexity: medium
 phase: "6 - Visible, proven, documented"
-status: todo
+status: done
 labels: [backend, api, ui]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-012-audit-visibility.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-012-audit-visibility.report.md
+commit: bc7153c
 depends_on: [STORY-006, STORY-008, STORY-011]
 blocks: [STORY-015]
 skills: [frontend-design]
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-012: Stream state in GET /audit and the Register
@@ -28,10 +28,10 @@ As a security admin, I want open and incomplete streams visible and filterable, 
 
 ## Acceptance Criteria
 
-- [ ] Given `GET /audit`, when called, then entries carry `stream_state`, `released_at`, `reasoning_hash`, `reasoning_chars`, null on rows without them
-- [ ] Given `?stream_state=open|closed|incomplete`, when passed, then it is an exact match ANDed with the scoping and other filters; any other value is 422
-- [ ] Given `audit:read:all`, when called, then entries carry `stream_owner`; given only `audit:read:own`, then the key is absent
-- [ ] Given `open` and `incomplete` rows, when the admin Register renders, then each shows a text mark (`OPEN` amber, `INCOMPLETE` red) beside the `LIVE` marker, legible at 360 px and not by colour alone; `closed` and legacy rows show none
+- [x] Given `GET /audit`, when called, then entries carry `stream_state`, `released_at`, `reasoning_hash`, `reasoning_chars`, null on rows without them
+- [x] Given `?stream_state=open|closed|incomplete`, when passed, then it is an exact match ANDed with the scoping and other filters; any other value is 422
+- [x] Given `audit:read:all`, when called, then entries carry `stream_owner`; given only `audit:read:own`, then the key is absent
+- [x] Given `open` and `incomplete` rows, when the admin Register renders, then each shows a text mark (`OPEN` amber, `INCOMPLETE` red) beside the `LIVE` marker, legible at 360 px and not by colour alone; `closed` and legacy rows show none
 
 ## Technical Notes
 
