@@ -111,7 +111,7 @@ Core principles:
    *Example:* a reasoning model streams for 200 s. `rolling_restart.sh` sleeps its 130 s drain window and recreates `harness-a`. The stream's row is `open`. At 15:03 the sweep on `harness-b` (any instance with the switch on) marks it `incomplete`. If the stream had in fact finished on a surviving process, its closing upsert would overwrite `incomplete` with `closed`.
 
 5. **As an operator, I want a database that stalls (accepts the connection, then goes silent) to stop holding audit rows hostage.**
-   *Example:* `AUDIT_WRITE_DEADLINE_SECONDS=5`. The database stalls at 09:10. A buffered `/query` answer reaches step 8. Its insert has not returned after 5 s, so the row is fsynced to the journal, the answer is released with `audit_id: null, audit_ref: "7f3c…"`, `audit_writes_stalled` counts 1, and a `WARNING` names the user and `write_id`. When the stalled insert finally lands, the drain finds the row by `write_id` and does nothing: `SELECT COUNT(*) … WHERE write_id='7f3c…'` is 1.
+   *Example:* `AUDIT_WRITE_DEADLINE_SECONDS=2`. The database stalls at 09:10. A buffered `/query` answer reaches step 8. Its insert has not returned after 2 s, so the row is fsynced to the journal, the answer is released with `audit_id: null, audit_ref: "7f3c…"`, `audit_writes_stalled` counts 1, and a `WARNING` names the user and `write_id`. When the stalled insert finally lands, the drain finds the row by `write_id` and does nothing: `SELECT COUNT(*) … WHERE write_id='7f3c…'` is 1.
 
 6. **As an auditor, I want to know that reasoning was shown and to be able to check a claimed transcript against it, without the harness storing the reasoning.**
    *Example:* a `reasoning:view` role receives 3,214 characters of redacted reasoning. The row has `reasoning_shown: true`, `reasoning_chars: 3214`, `reasoning_hash: "sha256…"`. A user's saved transcript of that reasoning hashes to the same value, and an edited one does not.
@@ -344,7 +344,7 @@ Invariants, each asserted by a test:
 |---|---|---|---|
 | `AUDIT_STREAM_WRITE_AHEAD` | `false` | bool. A warning (not an error) when `true` with `STREAMING_ENABLED=false` | F1 |
 | `AUDIT_STREAM_STALE_SECONDS` | `3600` | ≥ 300 | F7 |
-| `AUDIT_WRITE_DEADLINE_SECONDS` | `0` (off) | `0` or in [1, 60] | F3. Recommended `5` |
+| `AUDIT_WRITE_DEADLINE_SECONDS` | `0` (off) | `0` or in [1, 60] | F3. Recommended `2` (amended for PostgreSQL: a call on a silent server fails by itself after about 6 s) |
 | `MCP_AUDIT_DISCOVERY` | `false` | bool. Ignored unless `MCP_ENABLED` | F6 |
 
 Every error names the variable, the rule and an example, as the existing validators do ([config.py:612-656](../../../app/config.py)).
@@ -500,7 +500,7 @@ audit_journal.append(entry, decisions, *, supersede_open: bool = False) -> None
 
 - **OD1 — Write the open row at stream start, in the background, and wait for it at the first release** (hiding its latency behind the model's time to first token). *Proposed default: no*, write at the first release. The prefetch variant makes an `open` row mean "a stream started", not "text was delivered", and the sweep would then mark streams that released nothing. Revisit if the measured cost misses the target.
 - **OD2 — Default `AUDIT_STREAM_WRITE_AHEAD` to `true` in 1.0.** *Proposed default: yes, once the latency figure is published and one release has shipped it opt-in.*
-- **OD3 — Default `AUDIT_WRITE_DEADLINE_SECONDS`.** *Proposed default: `0` (off) in 0.7, `5` recommended in the docs, and on by default in 1.0.*
+- **OD3 — Default `AUDIT_WRITE_DEADLINE_SECONDS`.** *Proposed default: `0` (off) in 0.7, `2` recommended in the docs, and on by default in 1.0.*
 - **OD4 — Should a deadline expiry count as a breaker failure?** *Proposed default: no.* It would turn a stall into fast 503s, which is a resilience change outside this PRD's theme.
 - **OD5 — Coalesce discovery rows** (one per user, catalogue digest and `MCP_TOOLS_CACHE_SECONDS` window). *Proposed default: no*, one row per call. Coalescing needs a read before the write.
 - **OD6 — `GET /audit` byte compatibility.** *Proposed default: add the four keys with `null` values (PRD-021 F7 / PRD-022 F8 precedent).* Alternative: omit null keys, so a client comparing bodies byte for byte sees no change while every switch is off.

@@ -13,6 +13,8 @@ Date for every `created` / `updated` / `completed` field: **2026-12-26** (or the
 ## Running tests: complete, and quick
 - Form: `cd "$WT_DIR" && HARNESS_TEST_DATABASE_URL=$URL DATABASE_URL=$URL PYTHONUTF8=1 "$WT_PYTHON" -m pytest -q -p no:cacheprovider <files>`
 - **Do NOT run the full suite**: CI runs it on every push. Run the new/changed test files, the `tests/test_<module>.py` of each module you changed, the tests the plan names, and the guards that apply (`test_pii_redaction_integration.py` when you rename/remove a test; `test_untouched_app.py` when you touch `app/`).
+- **Logs go to your own folder**, `<scratchpad>/<STORY-ID>/`: the scratchpad is shared by every parallel agent, and generic names (`a.log`) have been overwritten.
+- The `tests/test_mcp_*.py` files together take about 9 minutes on Windows (real refused connections): run only the ones your story touches, and split those over both servers.
 - **Split a slow run into two independent halves and run them at the same time, one on server A and one on server B, in one tool call** (two background jobs plus `wait`, each with its own log and exit code reported). Balance them by duration; use `-k` or node ids to split one slow file. Never drop, skip or thin a test to save time.
 - **At most two pytest processes at once, and never two on the same server**: DB tests share one server's tables and fail each other with `no such table`. Timing-sensitive tests (chaos, latency) run alone.
 - A script you write to check or measure something should finish in about a minute unless a reliable answer needs longer.
@@ -63,7 +65,9 @@ Match surrounding code: comment density, docstrings citing PRD sections/decision
 - IMPLEMENT: the commit SHA(s), files changed, exact targeted test counts, each AC with pass/fail and its proving test, deviations, anything left undone. If something failed, say so. Do not report success you did not verify.
 
 ## Checkpoint
-- **Resumed on 2026-12-27**: the user merged PostgreSQL (PR #39) into `main`, and `main` is merged into this epic.
-- Merged: STORY-001, STORY-002, STORY-003 (ported to PostgreSQL). Ready next: STORY-004, STORY-005, STORY-010.
-- STORY-009 works as written again: a waiting database call no longer freezes the process, and no transaction is shared between threads. See the note in the story.
+- 2026-12-27, on PostgreSQL. Merged (8/15): STORY-001 to 006, 009, 010. In flight: 007, 008, 011, 014. Then 012 (needs 006, 008, 011), 013 (needs 006 to 010), 015.
+- Verified by the orchestrator: a process killed after a release leaves no row with the switch off, and an `open` row (then `incomplete`) with it on; eight writes against a paused server return at the deadline and leave one row per key.
+- `AUDIT_WRITE_DEADLINE_SECONDS` recommended value is 2, not 5 (PRD amended). STORY-013 documents it.
+- For STORY-013 and the PR body: after a deadline expiry whose journal append also fails, the request is refused but the abandoned insert can still land as a success; a refused write-ahead spends upstream tokens that are not charged; the catalogue digest does not cover `inputSchema`; `[DONE]` follows the write-ahead error only.
+- STORY-014's final measurement is run by the orchestrator, alone on the machine.
 - Open, needs an owner: the Anthropic adapter catches `httpx` errors but anthropic 2.11.0 raises `httpx2`, so a mid-stream fault escapes unmapped (spike report).
