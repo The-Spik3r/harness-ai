@@ -281,7 +281,7 @@ The full design, including the threat reasoning, is in [PRD-013](../.agents/PRDs
 
 **Seeing it.** `GET /storage/status` and the admin console's Storage page show the breaker, the journal and the counters, with no database call.
 
-**What is not covered, stated plainly.** A resend that lands on another instance before this one has drained is not held as a duplicate; a stalled connection returns only when the driver gives up, because the driver has no read timeout; the journal is not encrypted; `docker compose down -v` drops undrained entries; and there is no second provider. The full account, the failure classes and the operator steps are in [What a database outage does](deployment.md#what-a-database-outage-does); the response shapes are in the [API reference](api.md#post-query--503-storage-unavailable).
+**What is not covered, stated plainly.** A resend that lands on another instance before this one has drained is not held as a duplicate; a stalled connection ends only at the statement timeout plus 1 s (about 6 s), and `AUDIT_WRITE_DEADLINE_SECONDS` (off by default, `2` recommended) journals an audit row sooner; the journal is not encrypted; `docker compose down -v` drops undrained entries; and there is no second provider. The full account, the failure classes and the operator steps are in [What a database outage does](deployment.md#what-a-database-outage-does); the response shapes are in the [API reference](api.md#post-query--503-storage-unavailable).
 
 ### OpenAI-compatible endpoint
 
@@ -358,11 +358,13 @@ The key is a harness token from `scripts/manage_users.py create-user`, checked e
 
 The per-segment p95 is far under the 150 ms at which segments would have been batched, so that fallback was not needed. First content is a test-enforced bound, not a measured figure: `tests/test_v1_realtime.py` asserts that, over 20 runs in process, with 8-character upstream pieces 30 ms apart and `STREAM_COALESCE_MS=50`, the p95 time to the first content chunk is at most the upstream delay plus 0.1 s. The chat UI folds events into state in windows of at most 100 ms.
 
+**Write-ahead row.** With `AUDIT_STREAM_WRITE_AHEAD=true` (default `false`), a real-time request records its audit row as `open` before the first content or reasoning leaves. The row is committed, or fsynced to the journal; if neither works, nothing is released. The end of the stream closes the same row (`closed`). A row still `open` after `AUDIT_STREAM_STALE_SECONDS` (default `3600`), for instance after a crash, is marked `incomplete` by a sweep. It adds one durable commit before the first content, about 30 ms median on the one host measured: see [Turn on audit completeness](deployment.md#turn-on-audit-completeness).
+
 **What it cannot undo.** Four residual risks, each one the cost of reading text early:
 
 - **Released text cannot be recalled.** The gate can miss an entity that crosses a forced cut or that only whole-text context finds. The final pass detects it and sets `stream_redaction_divergence`; what already left stays with the client. Read the divergence rate (see Audit below) before widening a grant.
-- **Reasoning is not an answer.** It may echo the `system` prompt the client itself sent, or what a tool returned, and it is never checked as an answer. A role granted `reasoning:view` is the admin's acceptance of that. Reasoning is redacted, and never persisted.
-- **A crash mid-stream leaves released text unrecorded.** The audit row is written at the end. An `INFO` line at commit names the user, the model and the `completion_id`, never content, so the gap can be found.
+- **Reasoning is not an answer.** It may echo the `system` prompt the client itself sent, or what a tool returned, and it is never checked as an answer. A role granted `reasoning:view` is the admin's acceptance of that. Reasoning is redacted, and its text is never persisted; the row keeps only its hash and length.
+- **With write-ahead off (the default), a crash mid-stream leaves released text unrecorded.** The audit row is written at the end; [write-ahead](#real-time-delivery) records it before the first byte. An `INFO` line at commit names the user, the model and the `completion_id`, never content, so the gap can be found.
 - **Usage can be an estimate.** If the provider sends no usage, the request is charged an estimate of the characters sent and received, marked `usage_estimated`, whatever the provider's `usage_missing` mode. A stream that fails after text was released is charged that estimate too.
 
 **Verified clients.** Both were run end to end against the harness with real time on and the **stub upstream, not a live model**; the end-to-end modules are opt-in (`--run-e2e`).
@@ -373,7 +375,7 @@ The per-segment p95 is far under the 150 ms at which segments would have been ba
 
 Setup for both is under [Setting up OpenCode](#setting-up-opencode) and [Setting up Cline](#setting-up-cline).
 
-**Audit.** `GET /audit` returns `streamed_realtime` (text was delivered live), `reasoning_shown` (reasoning was delivered), `stream_redaction_divergence` and `completion_id`. `GET /audit?completion_id=<id>` returns the rows whose `completion_id` matches exactly, applied after the caller's scope. The admin console's Register marks real-time rows `LIVE`. Reasoning text is in no row.
+**Audit.** `GET /audit` returns `streamed_realtime` (text was delivered live), `reasoning_shown` (reasoning was delivered), `stream_redaction_divergence` and `completion_id`. `GET /audit?completion_id=<id>` returns the rows whose `completion_id` matches exactly, applied after the caller's scope. The admin console's Register marks real-time rows `LIVE`, and a write-ahead row `OPEN` or `INCOMPLETE` until it is closed; `?stream_state=` filters on those states. Reasoning text is in no row: a row whose request delivered reasoning carries `reasoning_hash` and `reasoning_chars`, the hash and length of what was delivered, with no setting.
 
 **In the chat UI.** The pending entry shows a progress word and the seconds elapsed (for example `Thinking · 14 s`), and a word appears only if its stage is still current 300 ms after it started. With `stream:realtime` the answer appears live in that entry; with `reasoning:view` a collapsible reasoning block labelled `Model reasoning — not checked as an answer` sits with it, collapsed once the answer arrives. Reasoning is kept in memory on the bubble only: a restored transcript shows none, and the block reads `Not saved with the chat`. The progress line and live answer were checked by tests and a compile check, not in a real browser.
 
@@ -1068,6 +1070,7 @@ This goes in `<data-dir>/settings/cline_mcp_settings.json`. `"type": "streamable
 **Operating it.**
 
 - **Audit.** Every `/mcp` decision is a row in `action_decisions`, with its `surface` (`mcp`), the server id, the outcome, the result hash and size, and the link to a `/v1` decision if there is one. `GET /audit/actions` filters on `surface`, `server`, `outcome` and `linked`; see the [API reference](api.md#get-auditactions-requires-auditreadall-or-auditreadown).
+- **Discovery rows.** Off by default. With `MCP_AUDIT_DISCOVERY=true`, each `tools/list` and each `prompts/get` that resolves writes a row before the reply leaves: the method, the caller, the skills held, for a listing the servers, the counts and a digest of the catalogue's names and descriptions, for a prompt its name, and the config digest. Never description or instruction text. If the row cannot be written, the call is `-32603` and nothing is sent. Read them with [`GET /audit/discovery`](api.md#get-auditdiscovery-requires-auditreadall-or-auditreadown).
 - **`GET /skills`** (needs `stats:read`) lists each skill (id, version, description, tools, requires) and the roles that hold it, never its instructions, with the digest of the loaded config. With MCP off it answers `200` with an empty list and a `null` digest.
 - **The admin console.** The Actions view gains MCP chips and an unlinked toggle, and four extra columns. The Skills page exists only when the console started with MCP on.
 - **Least privilege upstream.** The gateway uses one credential per server, not one per user, so every allowed call acts as whoever the credential belongs to. Give it the narrowest scope the skills need.

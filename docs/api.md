@@ -1,6 +1,6 @@
 # API reference
 
-Every request and response shape for `POST /query`, `GET /audit`, `GET /audit/actions`, `GET /stats`, `GET /storage/status`, `POST /mcp`, `GET /skills`, and the OpenAI-compatible `POST /v1/chat/completions` and `GET /v1/models`.
+Every request and response shape for `POST /query`, `GET /audit`, `GET /audit/actions`, `GET /audit/discovery`, `GET /stats`, `GET /storage/status`, `POST /mcp`, `GET /skills`, and the OpenAI-compatible `POST /v1/chat/completions` and `GET /v1/models`.
 
 ← Back to the [README](../README.md).
 
@@ -215,7 +215,12 @@ curl http://localhost:8000/audit \
       "fallback_reason": "status_503",
       "skipped_providers": null,
       "cache_read_tokens": 0,
-      "cache_write_tokens": 0
+      "cache_write_tokens": 0,
+      "stream_state": null,
+      "released_at": null,
+      "reasoning_hash": null,
+      "reasoning_chars": null,
+      "stream_owner": null
     }
   ]
 }
@@ -253,11 +258,23 @@ Four more fields describe [real-time delivery](features.md#real-time-delivery) (
 | Field | Meaning |
 |---|---|
 | `streamed_realtime` | The text was delivered while the model wrote it. `false` on a buffered row, and on every row written before PRD-021 |
-| `reasoning_shown` | The model's reasoning was delivered to the caller. Reasoning text itself is in no row |
+| `reasoning_shown` | The model's reasoning was delivered to the caller. Reasoning text itself is in no row; `reasoning_hash` and `reasoning_chars` are the evidence, and an `open` or `incomplete` row can be `true` with both `null` |
 | `stream_redaction_divergence` | The output gate released text that the final whole-text pass would have redacted differently. A `WARNING` names the user and the `completion_id`, never content |
 | `completion_id` | The id the real-time stream carried (`chatcmpl-harness-rt-<uuid>`), so a client log line leads to the row. `null` on a buffered row |
 
 `?completion_id=<id>` (1 to 128 characters; an empty value is a `422`) returns the rows whose `completion_id` equals it exactly, no prefix match. It applies after the scoping, so under `audit:read:own` another user's id is an empty list, not a `403`.
+
+Five more fields are the completeness evidence (PRD-025):
+
+| Field | Meaning |
+|---|---|
+| `stream_state` | `open` (released, not yet closed), `closed` or `incomplete` (never closed, or older than `AUDIT_STREAM_STALE_SECONDS`). `null` unless [write-ahead](features.md#real-time-delivery) recorded the row |
+| `released_at` | When the first text was released (UTC). `null` like `stream_state` |
+| `reasoning_hash` | Hash of the reasoning delivered to the caller. `null` when none was delivered |
+| `reasoning_chars` | Its length in characters, `null` with the hash |
+| `stream_owner` | The process that held the stream, `host:pid`. The key is present only for `audit:read:all`; with `audit:read:own` it is absent |
+
+`?stream_state=open|closed|incomplete` returns the rows in that state, scoped like every other filter; any other value is a `422`. An `open` row is stored with `success=false` until it is closed.
 
 Rows written before PRD-013 return `null` for the six nullable fields and `false` for `streamed` and `has_tool_calls`, which were impossible then. No row is backfilled.
 
@@ -304,8 +321,43 @@ curl "http://localhost:8000/audit/actions?decision=deny&limit=1"   -H "Authoriza
 - `?limit=` is `1` to `500` (default `100`); `?decision=` is `allow`, `flag` or `deny`, and any other value is a `422`. `?audit_id=` (a positive integer, the request's `audit_logs.id`) lists one request's decisions; it combines with `?decision=` and with the scoping, so under `audit:read:own` another user's request is `[]`, and a non-integer, zero or negative value is a `422`.
 - `classifications` lists everything the classifiers saw, not only the rule that decided; `kind` is `null` for `tool.unknown` and `tool.malformed`. `audit_id` is the request's `audit_logs` row; `null` only for a decision recorded outside a request.
 - `arguments_preview`, `arguments_hash` and `session_id` are on the stored row but deliberately **not** on this entry: the target is what the rule judged. There is no `total`.
-- **MCP gateway rows** (PRD-023, when `MCP_ENABLED=true`): the same list carries `/mcp` decisions. Each entry has eight more fields: `surface` (`v1` or `mcp`), `mcp_server`, `skills`, `linked_decision_id` (the `/v1` decision this call was matched to, by correlation, not proof), `outcome` (`ok`, `tool_error`, `upstream_error`, `timeout`, `result_too_large`, `result_blocked`; `null` when the call was denied and not forwarded), `duration_ms`, `result_bytes` and `result_flags`. The result itself is never stored. Four more filters, all combined with the others: `?surface=v1|mcp`, `?server=<id>` (exact), `?outcome=` (one of the values above) and `?linked=true|false`; `?linked=false` is the gateway rows no `/v1` decision was matched to. See [MCP gateway and skills](features.md#mcp-gateway-and-skills).
+- **MCP gateway rows** (PRD-023, when `MCP_ENABLED=true`): the same list carries `/mcp` decisions. Each entry has eight more fields: `surface` (`v1` or `mcp`), `mcp_server`, `skills`, `linked_decision_id` (the `/v1` decision this call was matched to, by correlation, not proof), `outcome` (`ok`, `tool_error`, `upstream_error`, `timeout`, `result_too_large`, `result_blocked`; `null` when the call was denied and not forwarded, and also on an allowed, forwarded call still running or whose outcome update failed: "outcome not recorded"), `duration_ms`, `result_bytes` and `result_flags`. The result itself is never stored. Four more filters, all combined with the others: `?surface=v1|mcp`, `?server=<id>` (exact), `?outcome=` (one of the values above) and `?linked=true|false`; `?linked=false` is the gateway rows no `/v1` decision was matched to. See [MCP gateway and skills](features.md#mcp-gateway-and-skills).
 - The Docker Caddyfile routes `/audit/actions` to the API (`tests/test_caddyfile_routes.py`).
+
+### `GET /audit/discovery` (requires `audit:read:all` or `audit:read:own`)
+
+The MCP discovery rows (PRD-025), newest first. Rows are written only while `MCP_AUDIT_DISCOVERY=true`; the endpoint returns whatever was stored, whatever the setting now. Scoped exactly like `GET /audit`.
+
+```bash
+curl "http://localhost:8000/audit/discovery?method=tools/list&limit=1" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+```json
+{
+  "total": 12,
+  "entries": [
+    {
+      "id": 12,
+      "timestamp": "2026-12-27T14:02:11Z",
+      "user_id": "dev-1",
+      "role": "user",
+      "method": "tools/list",
+      "skills": "github-review",
+      "servers": "github",
+      "tool_count": 9,
+      "withheld_count": 1,
+      "catalogue_digest": "sha256:3f1c…",
+      "prompt_name": null,
+      "mcp_config_digest": "sha256:9a0e…"
+    }
+  ]
+}
+```
+
+- `?limit=` is `1` to `500` (default `100`); `?user_id=` is exact; `?method=` is `tools/list` or `prompts/get`, any other value is a `422`; `?since=` is an ISO-8601 date or timestamp (no zone means UTC), otherwise a `422` `since must be an ISO-8601 date or timestamp`. All are combined with the scoping.
+- `total` counts every matching row, not only the ones returned.
+- `skills` and `servers` are comma-joined names. A `prompts/get` row has `prompt_name` and `null` servers, counts and digest. No description or instruction text is stored.
 
 ### `GET /stats` (requires `stats:read`)
 
@@ -337,6 +389,8 @@ curl http://localhost:8000/stats \
 `input_tokens` and `output_tokens` are sums over every audit row, with a row that recorded no split counted as `0`, so on a deployment upgraded from before PRD-013 they cover only the rows written since. `blocked_usage_limits` counts usage-limit refusals. Those rows are `success=true`, so they count in `success_rate` the way duplicate blocks do. The admin console's Summary shows the same three figures.
 
 `actions_denied`, `actions_flagged` and `actions_allowed` count `action_decisions` rows by decision. They are additive, and `0` until a `/v1` tool call is decided (`V1_TOOLS_ENABLED=true`).
+
+With write-ahead on, a stream still running is an `open` row with `success=false`: it is in the total and not yet among the successes, so `success_rate` dips until it closes. It is not counted in `failed_attempts`; an `incomplete` row is.
 
 `pii_detected_queries` counts audit rows flagged on input **or** output; `top_pii_entities` ranks individual entity types by frequency across rows. Both count what was analyzed: a `code` row's response was not, so it can only be flagged on input. `/v1` is the one ingress that runs `code`, so its rows can only be flagged on input.
 
@@ -424,7 +478,11 @@ curl http://localhost:8000/storage/status   -H "Authorization: Bearer $ADMIN_TOK
     "breaker_opens": 0,
     "journal_appended": 0,
     "journal_drained": 0,
-    "torn_tail_discarded": 0
+    "torn_tail_discarded": 0,
+    "stream_rows_opened": 0,
+    "stream_rows_closed": 0,
+    "stream_rows_swept": 0,
+    "audit_writes_stalled": 0
   }
 }
 ```
@@ -434,6 +492,7 @@ What this process's storage layer is doing, answered from memory with **no datab
 - `instance` is `<hostname>:<pid>`. `breaker.state` is `closed`, `open` or `half_open`; `since` is the last transition (UTC); `retry_after_seconds` is set while it is open.
 - `journal.open` is `false` when this process opened no journal. `entries` and `bytes` are what is waiting to drain; both are `0` in steady state. `headroom_bytes` is the admission reserve (pipeline workers × 64 KiB), **not** free bytes. `held_back_files` and `held_back_entries` are what stays on disk and is never retried by this process: see [What a database outage does](deployment.md#what-a-database-outage-does).
 - `counters` are per process and reset on restart. `retries` and `exhausted` are keyed `"<operation>:<failure class>"`.
+- `stream_rows_opened` and `stream_rows_closed` count write-ahead rows recorded (committed or journaled) and closed, `stream_rows_swept` the stale rows this process marked `incomplete`, and `audit_writes_stalled` the audit writes that passed `AUDIT_WRITE_DEADLINE_SECONDS`. See [Turn on audit completeness](deployment.md#turn-on-audit-completeness).
 
 ### `POST /mcp` (requires `mcp:connect`; only when `MCP_ENABLED=true`)
 
@@ -552,6 +611,7 @@ data: [DONE]
 - A tool call is sent **once, whole, after the last content**, never in fragments. One note per denied call follows it as content, and the finish chunk is always the last delta.
 - The `id` is `chatcmpl-harness-rt-<uuid>` on every chunk and is the row's `completion_id`. There is no `X-Harness-Audit-Id` header, and no chunk carries a `harness` object.
 - **Error after commit.** A verdict is decided before the upstream call and keeps its real `400`/`403`. A failure once the stream has started is one `data: {"error": {...}}` event and the stream ends without `[DONE]`; the `200` has already been sent, and text already released cannot be recalled.
+- **A refused write-ahead** (`AUDIT_STREAM_WRITE_AHEAD=true`): when the row can be neither committed nor journaled before the first release, the stream is the role chunk, one `storage_unavailable` error event and `[DONE]`, with no content. It is the one error stream that ends with `[DONE]`. The write-ahead adds one durable commit before the first content: [measured cost](deployment.md#turn-on-audit-completeness).
 
 ### `POST /v1/chat/completions` — errors
 
@@ -593,7 +653,7 @@ Every error has the OpenAI shape plus a `harness` object holding the pipeline re
 | Upstream `4xx`, malformed response, no content, or no OpenRouter key | `502` | `api_error` | `upstream_error` | no |
 | Fallback chain exhausted: every candidate failed or was skipped (breaker open, deadline, ...). `Retry-After` is set when a breaker will heal | `502` | `api_error` | `upstream_unavailable` | **yes** |
 | Fallback chain, nothing attempted and every skip a capability, role or BYOK one: `no provider can serve this request: byok, capability` (the sorted reasons) | `502` | `api_error` | `upstream_error` | no |
-| The database is unavailable: the identity read, the duplicate check or the usage gate failed, the audit journal is full or has no headroom, or the audit row was neither written nor journaled | `503` | `api_error` | `storage_unavailable` | **yes**, with `Retry-After` |
+| The database is unavailable: the identity read, the duplicate check or the usage gate failed, the audit journal is full or has no headroom, or the audit row was neither written nor journaled, or a stream's write-ahead row could not be recorded (sent as an SSE event, after the `200`) | `503` | `api_error` | `storage_unavailable` | **yes**, with `Retry-After` |
 | A storage failure that is not an outage (a refused statement) in the duplicate check or usage gate, or the action decisions could not be recorded | `500` | `api_error` | `internal_error` | **yes** |
 | PII redaction failed | `500` | `api_error` | `redaction_failed` | no |
 
