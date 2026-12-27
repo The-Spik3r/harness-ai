@@ -2319,8 +2319,9 @@ class SummarySnapshot:
 # column name -- which is what carries the attribution (PRD-007 Risk 6) that a single
 # failing statement otherwise loses.
 #
-# Every subquery is its standalone function's predicates, shared or copied verbatim:
+# Every figure uses its standalone function's predicates, shared or copied verbatim:
 # AC 5 is that every figure agrees with the individual functions figure for figure.
+# The eleven counts and sums come from one scan (`totals`), not one each.
 # The lists travel as JSON text and are decoded per figure (`_SUMMARY_DECODERS`), so
 # one that does not decode is one bad figure. Each `json_agg` states its own ORDER BY:
 # an aggregate does not promise the order of the subquery under it.
@@ -2337,16 +2338,12 @@ SELECT
   (SELECT COALESCE(json_agg(r ORDER BY {_NEWEST_FIRST}), '[]')::text
      FROM (SELECT * FROM audit_logs ORDER BY {_NEWEST_FIRST} LIMIT %s) AS r
   ) AS "rows",
-  (SELECT COUNT(*) FROM audit_logs) AS total_recorded,
-  (SELECT COUNT(*) FROM audit_logs WHERE was_duplicate_blocked = 1)
-      AS blocked_duplicates,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_BLOCKED_SUSPICIOUS_WHERE})
-      AS blocked_suspicious,
-  (SELECT COUNT(DISTINCT user_id) FROM audit_logs) AS unique_users,
-  (SELECT COUNT(*) FROM audit_logs WHERE success = 1) AS successful_queries,
-  (SELECT COUNT(*) FROM audit_logs
-    WHERE pii_detected_input = 1 OR pii_detected_output = 1)
-      AS pii_detected_queries,
+  total_recorded,
+  blocked_duplicates,
+  blocked_suspicious,
+  unique_users,
+  successful_queries,
+  pii_detected_queries,
   (SELECT COALESCE(json_agg(model_used ORDER BY n DESC, model_used), '[]')::text
      FROM (SELECT model_used, COUNT(*) AS n FROM audit_logs
             WHERE model_used IS NOT NULL
@@ -2364,14 +2361,11 @@ SELECT
             GROUP BY entity
             ORDER BY n DESC, entity
             LIMIT %s) AS ranked) AS top_pii_entities,
-  (SELECT {_SUM_INPUT_TOKENS} FROM audit_logs) AS input_tokens,
-  (SELECT {_SUM_OUTPUT_TOKENS} FROM audit_logs) AS output_tokens,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_BLOCKED_USAGE_LIMITS_WHERE})
-      AS blocked_usage_limits,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_FALLBACK_ANSWERS_WHERE})
-      AS fallback_answers,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_FAILED_ATTEMPTS_WHERE})
-      AS failed_attempts,
+  input_tokens,
+  output_tokens,
+  blocked_usage_limits,
+  fallback_answers,
+  failed_attempts,
   (SELECT COALESCE(
             json_agg(json_build_object('provider', provider, 'count', n)
                      ORDER BY n DESC, provider), '[]')::text
@@ -2380,6 +2374,21 @@ SELECT
             GROUP BY provider
             ORDER BY n DESC, provider
             LIMIT %s) AS ranked) AS answers_by_provider
+FROM (
+  SELECT COUNT(*) AS total_recorded,
+         COUNT(*) FILTER (WHERE was_duplicate_blocked = 1) AS blocked_duplicates,
+         COUNT(*) FILTER (WHERE {_BLOCKED_SUSPICIOUS_WHERE}) AS blocked_suspicious,
+         COUNT(DISTINCT user_id) AS unique_users,
+         COUNT(*) FILTER (WHERE success = 1) AS successful_queries,
+         COUNT(*) FILTER (WHERE pii_detected_input = 1 OR pii_detected_output = 1)
+             AS pii_detected_queries,
+         {_SUM_INPUT_TOKENS} AS input_tokens,
+         {_SUM_OUTPUT_TOKENS} AS output_tokens,
+         COUNT(*) FILTER (WHERE {_BLOCKED_USAGE_LIMITS_WHERE}) AS blocked_usage_limits,
+         COUNT(*) FILTER (WHERE {_FALLBACK_ANSWERS_WHERE}) AS fallback_answers,
+         COUNT(*) FILTER (WHERE {_FAILED_ATTEMPTS_WHERE}) AS failed_attempts
+    FROM audit_logs
+) AS totals
 """
 
 
