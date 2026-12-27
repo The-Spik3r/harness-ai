@@ -1,3 +1,4 @@
+import contextvars
 import dataclasses
 import functools
 import logging
@@ -799,6 +800,41 @@ def _deny(
     return QueryBlockedForbiddenResponse(reason=reason, required_permission=exc.permission)
 
 
+# PRD-025 D8, F4: `error_message` of the last-resort failure row is this and the
+# exception's class name. Never its message (D9, T11).
+_LAST_RESORT_ERROR = "internal error after the upstream call"
+
+# The arm of the run in progress on this thread, registered by `run_conversation`
+# once an upstream call is possible; None before that.
+_LAST_RESORT: contextvars.ContextVar[Optional[Callable[[BaseException], None]]] = (
+    contextvars.ContextVar("query_pipeline_last_resort", default=None)
+)
+
+
+def _with_last_resort(run: Callable[..., Any]) -> Callable[..., Any]:
+    """Give `run` a last-resort failure row for whatever leaves it (PRD-025 D8, F4).
+
+    The arm is a closure the body registers, so it reads the body's live locals
+    and nothing is re-indented. The exception leaves unchanged.
+    """
+
+    @functools.wraps(run)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        token = _LAST_RESORT.set(None)
+        try:
+            return run(*args, **kwargs)
+        except BaseException as exc:
+            arm = _LAST_RESORT.get()
+            if arm is not None:
+                arm(exc)
+            raise
+        finally:
+            _LAST_RESORT.reset(token)
+
+    return guarded
+
+
+@_with_last_resort
 def run_conversation(
     identity: Identity,
     messages: Sequence[Message],
@@ -1480,6 +1516,7 @@ def run_conversation(
         error_message: str,
         skipped_providers: Optional[str],
     ) -> None:
+        nonlocal row_written
         log_query(
             **_route_fields(route),
             **semantic.row_fields,
@@ -1514,6 +1551,7 @@ def run_conversation(
             ignored_params=ignored_params,
             has_tool_calls=request_has_tool_turns,
         )
+        row_written = True
 
     # PRD-025 D1-D3, F1: the write-ahead row. With the switch on, a real-time
     # request records one `open` row before its first release, and the row every
@@ -1602,6 +1640,11 @@ def run_conversation(
     # The attempt number a streamed attempt writes on its own row (equals `chain.run`'s
     # counter; 1 on the single call).
     stream_attempt_no = 0
+    # PRD-025 D8, F4: what the last-resort arm reads. `row_written` means *the
+    # current attempt has its final row*: each attempt resets it just before its
+    # upstream call, and only a returned final-row write sets it, never the open row.
+    upstream_called = False
+    row_written = False
 
     # PRD-021 T6 / PRD-020 D8: text already shown to a reader was spent upstream, so
     # the estimate of what THIS attempt received is charged before its failure row.
@@ -1645,6 +1688,7 @@ def run_conversation(
     ) -> OpenRouterResult:
         nonlocal released, reasoning_sent, completion_id, gate_result, reasoning_text
         nonlocal stream_redaction_divergence, answer_prepared, attempt_route, stream_attempt_no
+        nonlocal upstream_called, row_written
         assert safe is not None and visibility is not None
         stream_attempt_no += 1
         answer_prepared = sent
@@ -1698,6 +1742,7 @@ def run_conversation(
             else openrouter_api_key
         )
         try:
+            upstream_called, row_written = True, False  # PRD-025 D8
             upstream_events = stream_upstream(
                 list(sent.messages),
                 model=candidate_route.model_id if chained else model,
@@ -1830,6 +1875,51 @@ def run_conversation(
                     skipped_providers=None,
                 )
             raise
+        except BaseException:
+            # PRD-025 D8: an unexpected fault spent the same tokens, so what was
+            # released is charged here too. The row is the last-resort arm's.
+            if released:
+                try:
+                    _charge_received(
+                        candidate_route, list(sent.messages), received_text, received_calls
+                    )
+                except Exception as fault:
+                    logger.error(
+                        "charge of a released stream failed: user_id=%s error=%s",
+                        identity.user_id, type(fault).__name__,
+                    )
+            raise
+
+    # PRD-025 D8, F4, H3: whatever else leaves after an upstream call began still
+    # writes the current attempt's failure row. It closes the `open` row through
+    # `_log_failed_attempt`, so it adds no `log_query` site.
+    def _last_resort(exc: BaseException) -> None:
+        if not upstream_called or row_written:
+            return
+        # A refused record (WriteAheadError, a full journal, the ActionAuditError it
+        # causes): nothing took the row and nothing was released, so no retry.
+        if isinstance(exc, AuditUnavailableError) or isinstance(
+            exc.__cause__, AuditUnavailableError
+        ):
+            return
+        try:
+            _log_failed_attempt(
+                attempt_route,
+                relaxed=answer_prepared.relaxed if answer_prepared is not None else relaxed,
+                request_id=request_id,
+                attempt=attempts_failed + 1 if chained else 1,
+                route_model=attempt_route.model_id if chained else model,
+                error_message=f"{_LAST_RESORT_ERROR}: {type(exc).__name__}",
+                skipped_providers=skipped,
+            )
+        except Exception as fault:
+            # Class names only, and the original exception is what leaves.
+            logger.error(
+                "last-resort audit row failed: user_id=%s request_id=%s error=%s",
+                identity.user_id, request_id, type(fault).__name__,
+            )
+
+    _LAST_RESORT.set(_last_resort)
 
     if chained:
 
@@ -1850,13 +1940,14 @@ def run_conversation(
         def attempt(
             candidate_route: Route, sent: _Prepared, timeout: Optional[float]
         ) -> OpenRouterResult:
-            nonlocal answer_prepared, attempt_route
+            nonlocal answer_prepared, attempt_route, upstream_called, row_written
             answer_prepared = sent
             attempt_route = candidate_route
             kw = dict(extra)
             # Passed only when set: stubs of (messages, model, api_key) keep working.
             if timeout is not None:
                 kw["timeout"] = timeout
+            upstream_called, row_written = True, False  # PRD-025 D8
             return call_openrouter(
                 list(sent.messages),
                 model=candidate_route.model_id,
@@ -1958,6 +2049,7 @@ def run_conversation(
             # Unchained: the same closure, once, with today's arguments (no timeout).
             openrouter_result = stream_attempt(route, prepared, None)
         else:
+            upstream_called, row_written = True, False  # PRD-025 D8
             openrouter_result = call_openrouter(
                 redacted_messages, model=model, api_key=openrouter_api_key, **extra
             )
@@ -2109,6 +2201,7 @@ def run_conversation(
             )
             # Nothing is released on this arm, and record() is a step 8 call
             # against the success row only (PRD-017 F7): no decision rows here.
+            row_written = True  # PRD-025 D8
             raise
     else:
         redacted_response = openrouter_result.response
@@ -2188,6 +2281,7 @@ def run_conversation(
                 )
             ),
         )
+        row_written = True  # PRD-025 D8: later exits keep this row and add none
     except AuditUnavailableError as exc:
         if outcome is None:
             raise  # /query 503, /v1 503 storage_unavailable (6.7)
