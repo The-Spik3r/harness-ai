@@ -881,13 +881,17 @@ def database_url_factory(_database_endpoint) -> Callable[[str], str]:
     pass the URL through the *child's* environment, so patching this process's
     `settings` would be a lie about what the fixture does.
 
-    **It does not mint a distinct URL per call.** Every probe is created inside a test,
-    after `_storage_policy` has emptied the database, so each one
-    still starts from nothing. `name` is kept because it documents the call site.
-    (Requesting this fixture makes the test `db`, which is what gets it reset.)
+    **It does not mint a distinct URL per call.** A call from inside a test finds the
+    database `_storage_policy` emptied for it. A module-scoped probe is built before
+    that, so there the database is emptied here; it would otherwise start on what the
+    previous file left. `name` is kept because it documents the call site.
     """
 
     def make(name: str) -> str:
+        if _current is None:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(settings, "DATABASE_URL", _database_endpoint)
+                _reset_database()
         return _database_endpoint
 
     return make
