@@ -59,6 +59,9 @@ from app.db.models import (
     CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
     CREATE_DEDUP_EMBEDDINGS_TABLE,
     CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
+    CREATE_MCP_DISCOVERY_TABLE,
+    CREATE_MCP_DISCOVERY_USER_TS_INDEX,
+    CREATE_MCP_DISCOVERY_WRITE_ID_INDEX,
     CREATE_USAGE_DAILY_TABLE,
     CREATE_USERS_TABLE,
     CREATE_USERS_TOKEN_HASH_INDEX,
@@ -67,6 +70,7 @@ from app.db.models import (
     AuditLog,
     Candidate,
     ChatSession,
+    McpDiscoveryRow,
     SemanticShadowRow,
     StoredMessage,
     UsageAdmission,
@@ -711,6 +715,7 @@ _CONSTRAINT_COLUMNS = {
     "dedup_embeddings_pkey": "dedup_embeddings.audit_id",
     "idx_audit_logs_write_id": "audit_logs.write_id",
     "idx_action_decisions_write_id": "action_decisions.write_id",
+    "idx_mcp_discovery_write_id": "mcp_discovery.write_id",
 }
 
 _MISSING_TABLE = "42P01"
@@ -1278,6 +1283,15 @@ _SCHEMA: tuple[tuple[str, str, Mapping[str, str], Mapping[str, str]], ...] = (
         {
             "idx_dedup_embeddings_scope": CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
             "idx_dedup_embeddings_ts": CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
+        },
+    ),
+    (
+        "mcp_discovery",
+        CREATE_MCP_DISCOVERY_TABLE,
+        {},
+        {
+            "idx_mcp_discovery_write_id": CREATE_MCP_DISCOVERY_WRITE_ID_INDEX,
+            "idx_mcp_discovery_user_ts": CREATE_MCP_DISCOVERY_USER_TS_INDEX,
         },
     ),
 )
@@ -3638,6 +3652,48 @@ def _link_since(window_seconds: int, now: Optional[datetime]) -> str:
     """The oldest `timestamp` a `/v1` row may carry and still be linked, as TEXT."""
     current = now if now is not None else datetime.now(timezone.utc)
     return (current - timedelta(seconds=window_seconds)).strftime(_TIMESTAMP_FORMAT)
+
+
+def insert_mcp_discovery(row: McpDiscoveryRow) -> int:
+    """Insert one MCP discovery row and return its id (PRD-025 6.8, D11).
+
+    `row.write_id` is required, so the unit is `IDEMPOTENT`: a replay, or a second
+    thread with the same key, meets `ON CONFLICT(write_id) DO NOTHING` and reads
+    the first row's id back (`_keyed_row_id`). Never journaled: on a failure the
+    caller refuses the request.
+    """
+    if row.write_id is None:
+        raise ValueError("insert_mcp_discovery requires a keyed row (write_id)")
+
+    def _op(conn: _Connection) -> int:
+        cursor = conn.execute(
+            """
+            INSERT INTO mcp_discovery (
+                timestamp, user_id, role, method, skills, servers, tool_count,
+                withheld_count, catalogue_digest, prompt_name, mcp_config_digest,
+                write_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            + _ON_WRITE_ID_CONFLICT,
+            (
+                row.timestamp,
+                row.user_id,
+                row.role,
+                row.method,
+                row.skills,
+                row.servers,
+                row.tool_count,
+                row.withheld_count,
+                row.catalogue_digest,
+                row.prompt_name,
+                row.mcp_config_digest,
+                row.write_id,
+            ),
+        )
+        return _keyed_row_id(conn, "mcp_discovery", cursor, row.write_id)
+
+    return _unit_of_work("insert_mcp_discovery", StatementKind.IDEMPOTENT, _op)
 
 
 def insert_mcp_decision_linked(

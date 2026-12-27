@@ -274,6 +274,12 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
         # PostgreSQL indexes a primary key under a name of its own.
         ("index", "action_decisions_pkey"),
         ("index", "dedup_embeddings_pkey"),
+        # PRD-025 D11 (STORY-010): the MCP discovery table and its two indexes,
+        # created whatever the switch says; nothing pre-existing is ALTERed.
+        ("table", "mcp_discovery"),
+        ("index", "idx_mcp_discovery_user_ts"),
+        ("index", "idx_mcp_discovery_write_id"),
+        ("index", "mcp_discovery_pkey"),
     }
     assert {key: after[key] for key in before} == before  # byte-identical
     assert get_user("dana").role == "user"
