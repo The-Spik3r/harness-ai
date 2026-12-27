@@ -3,7 +3,7 @@ story: STORY-014
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-014-write-ahead-latency.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: 528d926
 status: COMPLETE
 completed: 2026-12-27
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-27
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-014-write-ahead-latency.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness` (built on `wt/PRD-025/STORY-014`)
-**Commit**: `pending`
+**Commit**: `528d926`
 
 ## Summary
 

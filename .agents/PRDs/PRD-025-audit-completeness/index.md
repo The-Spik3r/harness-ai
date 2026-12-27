@@ -6,7 +6,7 @@
 
 ## Progress
 
-8/15 stories done — 53%
+9/15 stories done — 60%
 
 ## Stories
 
@@ -27,7 +27,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 | STORY-011 | GET /audit/discovery | feature | ⬜ todo | small | — | — |
 | STORY-012 | Stream state in GET /audit and the Register | feature | ⬜ todo | medium | — | — |
 | STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ⬜ todo | medium | — | — |
-| STORY-014 | Measure the first-token cost of write-ahead | technical | ⬜ todo | small | — | — |
+| STORY-014 | Measure the first-token cost of write-ahead | technical | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-014-write-ahead-latency.plan.md) | `528d926` |
 | STORY-015 | Docs, deployment notes and roadmap | technical | ⬜ todo | small | — | — |
 
 ## Status Icons
