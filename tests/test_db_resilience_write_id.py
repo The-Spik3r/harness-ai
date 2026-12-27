@@ -250,6 +250,12 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_outcome TEXT COLLATE \"C\"",
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_match_id BIGINT",
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_similarity DOUBLE PRECISION",
+        # PRD-025 STORY-003: the five stream and reasoning columns follow it.
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_state TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS released_at TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_owner TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_hash TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_chars BIGINT",
         "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE \"C\"",
         # PRD-023 STORY-008 (D21): the eleven gateway columns follow write_id.
         "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS surface TEXT COLLATE \"C\" NOT NULL DEFAULT 'v1'",
@@ -353,14 +359,17 @@ def test_existing_constructions_still_work_and_default_write_id_to_none():
     # audit fields follow completion_id, `id` still trailing.
     # PRD-024 STORY-004 (D4): three semantic_* fields follow cache_write_tokens,
     # before id, so [-18:] -> [-21:].
-    assert [f.name for f in dataclasses.fields(AuditLog)][-21:] == [
+    # PRD-025 STORY-003: five fields follow, before id ([-21:] -> [-26:]).
+    assert [f.name for f in dataclasses.fields(AuditLog)][-26:] == [
         "write_id", "provider", "upstream_model", "provider_trust",
         "pii_input_relaxed", "usage_estimated",
         "streamed_realtime", "reasoning_shown", "stream_redaction_divergence",
         "completion_id",
         "request_id", "attempt", "route_model", "fallback_reason",
         "skipped_providers", "cache_read_tokens", "cache_write_tokens",
-        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
+        "semantic_outcome", "semantic_match_id", "semantic_similarity",
+        "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+        "id",
     ]
     # PRD-023 STORY-008 (D21): the eleven gateway fields follow write_id; `id`
     # is still trailing.

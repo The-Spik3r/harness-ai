@@ -49,6 +49,7 @@ from app.db.models import (
     CREATE_ACTION_DECISIONS_USER_TS_INDEX,
     CREATE_ACTION_DECISIONS_WRITE_ID_INDEX,
     CREATE_AUDIT_LOGS_DEDUP_INDEX,
+    CREATE_AUDIT_LOGS_STREAM_STATE_INDEX,
     CREATE_AUDIT_LOGS_TABLE,
     CREATE_AUDIT_LOGS_WRITE_ID_INDEX,
     CREATE_CHAT_MESSAGES_SESSION_INDEX,
@@ -1237,6 +1238,7 @@ _SCHEMA: tuple[tuple[str, str, Mapping[str, str], Mapping[str, str]], ...] = (
         {
             "idx_audit_logs_dedup": CREATE_AUDIT_LOGS_DEDUP_INDEX,
             "idx_audit_logs_write_id": CREATE_AUDIT_LOGS_WRITE_ID_INDEX,
+            "idx_audit_logs_stream_state": CREATE_AUDIT_LOGS_STREAM_STATE_INDEX,
         },
     ),
     (
@@ -1324,6 +1326,10 @@ def init_db() -> None:
     dedup_embeddings` empties the table; otherwise a global sweep deletes rows
     older than `_DEDUP_EMBEDDING_RETENTION`. It rides the same transaction and the
     same `DB_BOOTSTRAP_ENABLED` gate, and the off path reads no clock.
+
+    PRD-025 STORY-003 adds five nullable `audit_logs` columns through the same
+    added-columns pass, and `idx_audit_logs_stream_state` after it: no
+    backfill, and a second boot issues no `ALTER`.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
@@ -1406,28 +1412,33 @@ _ON_WRITE_ID_CONFLICT = " ON CONFLICT(write_id) DO NOTHING RETURNING id"
 # Appended to an insert with no key to conflict on.
 _RETURNING_ID = " RETURNING id"
 
-_INSERT_AUDIT_LOG_SQL = """
-            INSERT INTO audit_logs (
-                timestamp, user_id, device, prompt_hash, prompt_preview,
-                response_hash, response_preview, model_used, tokens_used,
-                was_duplicate_blocked, suspicious_pattern, success, error_message,
-                pii_detected_input, pii_detected_output, pii_entities,
-                role, denied_permission, session_id, dedup_key,
-                pattern_role, pattern_action, profile,
-                ingress, message_count, input_tokens, output_tokens,
-                streamed, has_tool_calls, conversation_key, limit_exceeded,
-                ignored_params, write_id,
-                provider, upstream_model, provider_trust,
-                pii_input_relaxed, usage_estimated,
-                streamed_realtime, reasoning_shown,
-                stream_redaction_divergence, completion_id,
-                request_id, attempt, route_model, fallback_reason,
-                skipped_providers, cache_read_tokens, cache_write_tokens,
-                semantic_outcome, semantic_match_id, semantic_similarity
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-"""
+# The columns an audit insert names, in order (PRD-025 D2): written once, so
+# the statement and anything derived from it cannot name different columns.
+# `_insert_audit_row`'s value tuple is in this order; `id` is the database's.
+_AUDIT_LOG_INSERT_COLUMNS = (
+    "timestamp", "user_id", "device", "prompt_hash", "prompt_preview",
+    "response_hash", "response_preview", "model_used", "tokens_used",
+    "was_duplicate_blocked", "suspicious_pattern", "success", "error_message",
+    "pii_detected_input", "pii_detected_output", "pii_entities",
+    "role", "denied_permission", "session_id", "dedup_key",
+    "pattern_role", "pattern_action", "profile",
+    "ingress", "message_count", "input_tokens", "output_tokens",
+    "streamed", "has_tool_calls", "conversation_key", "limit_exceeded",
+    "ignored_params", "write_id",
+    "provider", "upstream_model", "provider_trust",
+    "pii_input_relaxed", "usage_estimated",
+    "streamed_realtime", "reasoning_shown",
+    "stream_redaction_divergence", "completion_id",
+    "request_id", "attempt", "route_model", "fallback_reason",
+    "skipped_providers", "cache_read_tokens", "cache_write_tokens",
+    "semantic_outcome", "semantic_match_id", "semantic_similarity",
+    "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+)
+
+_INSERT_AUDIT_LOG_SQL = (
+    f"INSERT INTO audit_logs ({', '.join(_AUDIT_LOG_INSERT_COLUMNS)}) "
+    f"VALUES ({', '.join(['%s'] * len(_AUDIT_LOG_INSERT_COLUMNS))})"
+)
 
 
 def _keyed_kind(write_ids: Sequence[Optional[str]]) -> StatementKind:
@@ -1535,6 +1546,11 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
             entry.semantic_outcome,
             entry.semantic_match_id,
             entry.semantic_similarity,
+            entry.stream_state,
+            entry.released_at,
+            entry.stream_owner,
+            entry.reasoning_hash,
+            entry.reasoning_chars,
         ),
     )
     if keyed:
@@ -1871,6 +1887,11 @@ def _row_to_audit_log(row: Mapping[str, Any]) -> AuditLog:
         skipped_providers=row["skipped_providers"],
         cache_read_tokens=row["cache_read_tokens"],
         cache_write_tokens=row["cache_write_tokens"],
+        stream_state=row["stream_state"],
+        released_at=row["released_at"],
+        stream_owner=row["stream_owner"],
+        reasoning_hash=row["reasoning_hash"],
+        reasoning_chars=row["reasoning_chars"],
     )
 
 
@@ -2107,8 +2128,13 @@ _BLOCKED_USAGE_LIMITS_WHERE = "limit_exceeded IS NOT NULL"
 # neither. Answers by provider count success rows only: failure, blocked and
 # exhaustion rows carry `provider` too and are not answers. Shared with
 # `_SUMMARY_SQL` so the batched and standalone reads cannot drift apart.
+# An `open` row (PRD-025 STORY-003, Section 6.5) is a stream still in flight,
+# `success = 0` until it is closed: not a failed attempt. `incomplete` is one.
 _FALLBACK_ANSWERS_WHERE = "success = 1 AND attempt > 1"
-_FAILED_ATTEMPTS_WHERE = "attempt IS NOT NULL AND success = 0"
+_FAILED_ATTEMPTS_WHERE = (
+    "attempt IS NOT NULL AND success = 0 "
+    "AND (stream_state IS NULL OR stream_state <> 'open')"
+)
 _ANSWERS_BY_PROVIDER_WHERE = "success = 1 AND provider IS NOT NULL"
 
 

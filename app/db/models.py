@@ -73,7 +73,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     cache_write_tokens BIGINT,
     semantic_outcome TEXT COLLATE "C",
     semantic_match_id BIGINT,
-    semantic_similarity DOUBLE PRECISION
+    semantic_similarity DOUBLE PRECISION,
+    stream_state TEXT COLLATE "C",
+    released_at TEXT COLLATE "C",
+    stream_owner TEXT COLLATE "C",
+    reasoning_hash TEXT COLLATE "C",
+    reasoning_chars BIGINT
 )
 """
 
@@ -228,6 +233,21 @@ AUDIT_LOGS_ADDED_COLUMNS = {
     "semantic_outcome": 'TEXT COLLATE "C"',
     "semantic_match_id": "BIGINT",
     "semantic_similarity": "DOUBLE PRECISION",
+    # PRD-025 STORY-003 (D1, D9, Section 4). The write-ahead row of a real-time
+    # stream and the evidence of released reasoning. All nullable with no
+    # default and no backfill: NULL is the truth of every row written before
+    # PRD-025, of every buffered row and of every row written with the switches
+    # off. `stream_state` is the closed vocabulary open|closed|incomplete (no
+    # CHECK, as with provider_trust), `released_at` the time of the first
+    # release, `stream_owner` the process that holds the stream,
+    # `reasoning_hash` and `reasoning_chars` a hash and a length of the released
+    # reasoning, never its text. Indexed by
+    # CREATE_AUDIT_LOGS_STREAM_STATE_INDEX below.
+    "stream_state": 'TEXT COLLATE "C"',
+    "released_at": 'TEXT COLLATE "C"',
+    "stream_owner": 'TEXT COLLATE "C"',
+    "reasoning_hash": 'TEXT COLLATE "C"',
+    "reasoning_chars": "BIGINT",
 }
 
 # The duplicate lookup's access path exactly (PRD-009 Section 6.3): equality on
@@ -255,6 +275,14 @@ CREATE_AUDIT_LOGS_DEDUP_INDEX = (
 CREATE_AUDIT_LOGS_WRITE_ID_INDEX = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_write_id "
     "ON audit_logs(write_id)"
+)
+
+# PRD-025 STORY-003 (Section 4): the access path of the stale-stream sweep,
+# equality on stream_state and a range on released_at. Not unique. Like the two
+# indexes above it must run *after* _add_missing_columns().
+CREATE_AUDIT_LOGS_STREAM_STATE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_stream_state "
+    "ON audit_logs(stream_state, released_at)"
 )
 
 # PRD-024 STORY-004 (D5, Section 4): one row per audit row that was embedded.
@@ -702,6 +730,14 @@ class AuditLog:
     semantic_outcome: Optional[str] = None
     semantic_match_id: Optional[int] = None
     semantic_similarity: Optional[float] = None
+    # PRD-025 STORY-003 (D1, D9). Declared after semantic_similarity to mirror
+    # the table; None is the truth of a row written before PRD-025 and lets a
+    # journaled entry from before this change replay.
+    stream_state: Optional[str] = None
+    released_at: Optional[str] = None
+    stream_owner: Optional[str] = None
+    reasoning_hash: Optional[str] = None
+    reasoning_chars: Optional[int] = None
     id: Optional[int] = None
 
 

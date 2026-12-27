@@ -44,6 +44,12 @@ _TOKEN = "s3cret-turso-token"
 _BLOB = bytes(range(256)) * 6
 
 
+# Columns `audit_logs` gained after the move to PostgreSQL; the fixture stays as it was.
+_ADDED_AFTER_LIBSQL = (
+    "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+)
+
+
 def _insert(db: sqlite3.Connection, table: str, **row) -> None:
     db.execute(
         f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
@@ -219,6 +225,9 @@ def test_every_row_of_every_table_is_copied_as_it_was(
             order = ", ".join(key)
             old = [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY {order}")]
             new = [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY {order}")]
+            if table == "audit_logs":
+                # PRD-025 STORY-003: five nullable columns the old database never had.
+                old = [{**row, **dict.fromkeys(_ADDED_AFTER_LIBSQL)} for row in old]
             assert new == old, table
     db.close()
 

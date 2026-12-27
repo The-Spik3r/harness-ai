@@ -6,7 +6,7 @@
 
 ## Progress
 
-2/15 stories done — 13%
+3/15 stories done — 20%
 
 ## Stories
 
@@ -16,7 +16,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 |----|-------|------|--------|------------|------|--------|
 | STORY-001 | Spike: upsert WHERE, racing keyed inserts, generator close, kill mid-stream | spike | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-001-spike-driver-and-runtime-facts.plan.md) | `7906837` |
 | STORY-002 | Four audit settings and the four stream/stall counters | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-002-settings-and-storage-counters.plan.md) | `93459ac` |
-| STORY-003 | Five audit columns, the stream-state index, and the failed-attempts rule | feature | ⬜ todo | medium | — | — |
+| STORY-003 | Five audit columns, the stream-state index, and the failed-attempts rule | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-003-audit-columns-and-summary.plan.md) | `a39c579` |
 | STORY-004 | One row per write_id: the closing upsert, journal supersede and drain precedence | feature | ⬜ todo | large | — | — |
 | STORY-005 | The stale-stream sweep, at boot and on the drainer thread | feature | ⬜ todo | small | — | — |
 | STORY-006 | Write-ahead row before the first real-time release, and every arm closes it | feature | ⬜ todo | large | — | — |

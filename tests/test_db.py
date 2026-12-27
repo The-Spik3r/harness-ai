@@ -1122,6 +1122,12 @@ def test_schema_has_no_ip_or_location_column(temp_db):
         "semantic_outcome",
         "semantic_match_id",
         "semantic_similarity",
+        # PRD-025 STORY-003 (D1, D9): stream state and reasoning evidence.
+        "stream_state",
+        "released_at",
+        "stream_owner",
+        "reasoning_hash",
+        "reasoning_chars",
     }
     assert set(columns) == expected
     # PRD-022 D10 (STORY-003): "ip" matched as a word, not a substring -- the
@@ -2310,7 +2316,7 @@ def test_audit_log_carries_session_id_without_breaking_construction():
     # key stays the trailing field.
     # PRD-024 STORY-004 (D4): three semantic_* fields follow cache_write_tokens,
     # before id, so [-32:] -> [-35:].
-    assert names[-35:] == [
+    assert names[-40:] == [
         "session_id", "dedup_key", "pattern_role", "pattern_action", "profile",
         "ingress", "message_count", "input_tokens", "output_tokens",
         "streamed", "has_tool_calls", "conversation_key", "limit_exceeded",
@@ -2321,7 +2327,10 @@ def test_audit_log_carries_session_id_without_breaking_construction():
         "completion_id",
         "request_id", "attempt", "route_model", "fallback_reason",
         "skipped_providers", "cache_read_tokens", "cache_write_tokens",
-        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
+        "semantic_outcome", "semantic_match_id", "semantic_similarity",
+        # PRD-025 STORY-003: five more before id.
+        "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+        "id",
     ]
 
 
@@ -3037,8 +3046,9 @@ def test_the_prd013_columns_are_declared_last_and_in_order():
     are now before the last eighteen ([-19:-11] -> [-26:-18]).
     PRD-024 STORY-004 (D4) appended three semantic_* columns: [-26:-18] ->
     [-29:-21]."""
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-29:-21] == list(_PRD013_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-29:-21] == list(_PRD013_COLUMNS)
+    # PRD-025 STORY-003: five columns appended, [-29:-21] -> [-34:-26].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-34:-26] == list(_PRD013_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-34:-26] == list(_PRD013_COLUMNS)
 
 
 @pytest.mark.parametrize("name", list(_PRD013_COLUMNS))
@@ -3098,6 +3108,12 @@ def test_init_db_migrates_a_pre_prd013_database(uninitialized_db, db_connect, mo
         'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_outcome TEXT COLLATE "C"',
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_match_id BIGINT",
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_similarity DOUBLE PRECISION",
+        # PRD-025 STORY-003: the five stream and reasoning columns follow it.
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_state TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS released_at TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_owner TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_hash TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_chars BIGINT",
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
     # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
@@ -3117,7 +3133,8 @@ def test_init_db_migrates_a_pre_prd013_database(uninitialized_db, db_connect, mo
         raw = conn.execute(
             f"SELECT {', '.join(_PRD013_COLUMNS)} FROM audit_logs ORDER BY id"
         ).fetchall()
-    assert len(columns) == 53  # PRD-024 STORY-004 (D4): + three semantic_* columns; PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
+    # PRD-025 STORY-003: five more columns, 53 -> 58.
+    assert len(columns) == 58  # PRD-024 STORY-004 (D4): + three semantic_* columns; PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
     for name in _PRD013_COLUMNS:
         assert columns.count(name) == 1, f"{name} present {columns.count(name)} times"
 
@@ -3266,10 +3283,13 @@ def test_audit_log_carries_the_prd013_fields_without_breaking_construction():
     # those, before id ([-20:] -> [-27:]).
     # PRD-024 STORY-004 (D4): three semantic_* fields follow, before id
     # ([-27:] -> [-30:]).
-    assert names[-30:] == [
+    assert names[-35:] == [
         *_PRD013_COLUMNS, "ignored_params", "write_id", *_PRD020_COLUMNS,
         *_PRD021_COLUMNS, *_PRD022_COLUMNS,
-        "semantic_outcome", "semantic_match_id", "semantic_similarity", "id",
+        "semantic_outcome", "semantic_match_id", "semantic_similarity",
+        # PRD-025 STORY-003: five more before id.
+        "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+        "id",
     ]
 
 
@@ -3343,8 +3363,9 @@ def test_audit_logs_declares_ignored_params_in_both_places_last():
     # PRD-021 STORY-009 (F7): and four delivery columns follow those.
     # PRD-022 STORY-003 (D10): seven more follow, so [-11] -> [-18].
     # PRD-024 STORY-004 (D4): three semantic_* columns follow, [-18] -> [-21].
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-21] == "ignored_params"
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-21] == "ignored_params"
+    # PRD-025 STORY-003: five columns appended, [-21] -> [-26].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-26] == "ignored_params"
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-26] == "ignored_params"
 
 
 def test_init_db_creates_ignored_params_as_nullable_text(temp_db):
@@ -3391,6 +3412,12 @@ def test_init_db_migrates_a_pre_prd015_database(uninitialized_db, db_connect, mo
         'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_outcome TEXT COLLATE "C"',
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_match_id BIGINT",
         "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_similarity DOUBLE PRECISION",
+        # PRD-025 STORY-003: the five stream and reasoning columns follow it.
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_state TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS released_at TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_owner TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_hash TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_chars BIGINT",
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
     # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
@@ -3408,7 +3435,8 @@ def test_init_db_migrates_a_pre_prd015_database(uninitialized_db, db_connect, mo
     with get_connection() as conn:
         columns = _column_names(conn, "audit_logs")
         raw = conn.execute("SELECT ignored_params FROM audit_logs").fetchall()
-    assert len(columns) == 53  # PRD-024 STORY-004 (D4): + three semantic_* columns; PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
+    # PRD-025 STORY-003: five more columns, 53 -> 58.
+    assert len(columns) == 58  # PRD-024 STORY-004 (D4): + three semantic_* columns; PRD-018 STORY-004 (D4): + write_id; PRD-020 STORY-006 (D13): + five provider columns; PRD-021 STORY-009 (F7): + four delivery columns; PRD-022 STORY-003 (D10): + seven request-trail and cache columns
     assert columns.count("ignored_params") == 1
     assert [row["ignored_params"] for row in raw] == [None]
 
@@ -5048,8 +5076,9 @@ def test_the_prd020_columns_are_declared_last_and_in_order():
     # [-16:-11].
     # PRD-024 STORY-004 (D4): three semantic_* columns follow, [-16:-11] ->
     # [-19:-14].
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-19:-14] == list(_PRD020_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-19:-14] == list(_PRD020_COLUMNS)
+    # PRD-025 STORY-003: five columns appended, [-19:-14] -> [-24:-19].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-24:-19] == list(_PRD020_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-24:-19] == list(_PRD020_COLUMNS)
 
 
 @pytest.mark.parametrize("name", list(_PRD020_COLUMNS))
@@ -5079,7 +5108,8 @@ def test_init_db_converges_an_older_database_to_the_prd020_columns(
     # PRD-021 STORY-009 (F7): the four delivery ALTERs now follow PRD-020's five.
     # PRD-022 STORY-003 (D10): seven ALTERs follow the four, so [-9:-4] -> [-16:-11].
     # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-16:-11] -> [-19:-14].
-    assert [s for s in statements if "ADD COLUMN" in s.upper()][-19:-14] == [
+    # PRD-025 STORY-003: five ALTERs follow, [-19:-14] -> [-24:-19].
+    assert [s for s in statements if "ADD COLUMN" in s.upper()][-24:-19] == [
         f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD020_COLUMNS.items()
     ]
@@ -5205,9 +5235,10 @@ def test_the_prd021_columns_are_declared_last_and_in_order():
     # ([-4:] -> [-11:-7], [-5] -> [-12]). PRD-022's own block checks the tail.
     # PRD-024 STORY-004 (D4): three semantic_* columns follow PRD-022's seven,
     # so [-11:-7] -> [-14:-10] and [-12] -> [-15].
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-14:-10] == list(_PRD021_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-14:-10] == list(_PRD021_COLUMNS)
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-15] == "usage_estimated"
+    # PRD-025 STORY-003: five columns appended, [-14:-10] -> [-19:-15], [-15] -> [-20].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-19:-15] == list(_PRD021_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-19:-15] == list(_PRD021_COLUMNS)
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-20] == "usage_estimated"
 
 
 @pytest.mark.parametrize("name", list(_PRD021_COLUMNS))
@@ -5237,7 +5268,8 @@ def test_init_db_converges_an_older_database_to_the_prd021_columns(
 
     # PRD-022 STORY-003 (D10): seven ALTERs follow these four; [-4:] -> [-11:-7].
     # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-11:-7] -> [-14:-10].
-    assert [s for s in statements if "ADD COLUMN" in s.upper()][-14:-10] == [
+    # PRD-025 STORY-003: five ALTERs follow, [-14:-10] -> [-19:-15].
+    assert [s for s in statements if "ADD COLUMN" in s.upper()][-19:-15] == [
         f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD021_COLUMNS.items()
     ]
@@ -5380,13 +5412,17 @@ def test_the_prd022_columns_are_declared_last_and_in_order():
     in both lists and in the dataclass (before `id`)."""
     # PRD-024 STORY-004 (D4): three semantic_* columns follow PRD-022's seven,
     # so the PRD-022 block is [-10:-3] ([-7:] -> [-10:-3], [-8] -> [-11]).
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-10:-3] == list(_PRD022_COLUMNS)
-    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-10:-3] == list(_PRD022_COLUMNS)
-    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-11] == "completion_id"
+    # PRD-025 STORY-003: five columns appended, [-10:-3] -> [-15:-8], [-11] -> [-16].
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-15:-8] == list(_PRD022_COLUMNS)
+    assert _declared_columns(CREATE_AUDIT_LOGS_TABLE)[-15:-8] == list(_PRD022_COLUMNS)
+    assert list(AUDIT_LOGS_ADDED_COLUMNS)[-16] == "completion_id"
     names = [field.name for field in dataclasses.fields(AuditLog)]
-    assert names[-11:] == [
+    assert names[-16:] == [
         *_PRD022_COLUMNS, "semantic_outcome", "semantic_match_id",
-        "semantic_similarity", "id",
+        "semantic_similarity",
+        # PRD-025 STORY-003: five more before id.
+        "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+        "id",
     ]
 
 
@@ -5412,7 +5448,8 @@ def test_init_db_converges_an_older_database_to_the_prd022_columns(
     init_db()
 
     # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-7:] -> [-10:-3].
-    assert [s for s in statements if "ADD COLUMN" in s.upper()][-10:-3] == [
+    # PRD-025 STORY-003: five ALTERs follow, [-10:-3] -> [-15:-8].
+    assert [s for s in statements if "ADD COLUMN" in s.upper()][-15:-8] == [
         f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD022_COLUMNS.items()
     ]
