@@ -1330,11 +1330,17 @@ def init_db() -> None:
     PRD-025 STORY-003 adds five nullable `audit_logs` columns through the same
     added-columns pass, and `idx_audit_logs_stream_state` after it: no
     backfill, and a second boot issues no `ALTER`.
+
+    PRD-025 STORY-005 (F7, D13): with `AUDIT_STREAM_WRITE_AHEAD` on, the block
+    then marks stale `open` rows `incomplete`, skipping any row another
+    transaction holds, so a boot never waits on live traffic. Off issues no
+    statement and reads no clock.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
 
     check_database_reachable()
+    swept = 0
     with get_connection() as conn:
         conn.allow(_SCHEMA_TIMEOUT_SECONDS)
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
@@ -1365,6 +1371,13 @@ def init_db() -> None:
                 " FOR UPDATE SKIP LOCKED)",
                 (cutoff,),
             )
+        # PRD-025 STORY-005 (F7, D13): the boot sweep. A row it skips is caught
+        # by the drainer's next sweep.
+        if settings.AUDIT_STREAM_WRITE_AHEAD:
+            swept = _sweep_stale_stream_rows(
+                conn, _stale_stream_cutoff(), STALE_STREAM_ERROR, skip_locked=True
+            )
+    _report_swept(swept)  # only after the commit
 
 
 def _existing_schema(conn: _Connection) -> set[str]:
@@ -1821,6 +1834,69 @@ def mark_audit_log_failed(audit_id: int, error_message: str) -> None:
         )
 
     return _unit_of_work("mark_audit_log_failed", StatementKind.IDEMPOTENT, _op)
+
+
+# PRD-025 F7: what a swept row says about itself. Fixed text, never an exception's.
+STALE_STREAM_ERROR = (
+    "stream not closed: the process ended or stalled after release (write-ahead row)"
+)
+
+
+def _stale_stream_cutoff() -> str:
+    """Now minus `AUDIT_STREAM_STALE_SECONDS` (PRD-025 D5), as `released_at` is written."""
+    return (
+        datetime.now(timezone.utc)
+        - timedelta(seconds=settings.AUDIT_STREAM_STALE_SECONDS)
+    ).strftime(_TIMESTAMP_FORMAT)
+
+
+def _sweep_stale_stream_rows(
+    conn: _Connection, cutoff: str, message: str, *, skip_locked: bool = False
+) -> int:
+    """Mark `open` rows released before `cutoff` as `incomplete`; return how many.
+
+    PRD-025 F7, D5, Section 6.3. It writes `stream_state` and `error_message` and
+    nothing else. `released_at` is compared as text, so it must be written in
+    `_TIMESTAMP_FORMAT`; an `open` row without one is never matched.
+
+    A plain UPDATE that waited for a row lock re-checks its WHERE on the committed
+    row (READ COMMITTED), so a row closed meanwhile stays closed and two sweeps
+    never both count one. `skip_locked` leaves a held row for a later sweep
+    instead of waiting for it.
+    """
+    stale = "stream_state = 'open' AND released_at < %s"
+    if skip_locked:
+        stale = f"id IN (SELECT id FROM audit_logs WHERE {stale} FOR UPDATE SKIP LOCKED)"
+    return conn.execute(
+        f"UPDATE audit_logs SET stream_state = 'incomplete', error_message = %s WHERE {stale}",
+        (message, cutoff),
+    ).rowcount
+
+
+def _report_swept(count: int) -> None:
+    """Count and log a sweep that changed rows (PRD-025 D5); silent otherwise."""
+    if count > 0:
+        storage_counters.stream_rows_swept(count)
+        logger.info("stale stream sweep marked incomplete rows=%d", count)
+
+
+def sweep_stale_stream_rows(cutoff: str, message: str) -> int:
+    """Run the stale-stream sweep and return the rows it changed (PRD-025 F7, D5).
+
+    Not gated: callers hold `AUDIT_STREAM_WRITE_AHEAD`.
+
+    `IDEMPOTENT`: a replay matches nothing already swept. The count is that of the
+    attempt that committed, so a COMMIT that landed but whose answer was lost
+    makes the retry return 0: the counter and the log under-report, and never
+    count a row twice. The rows are right either way.
+    """
+
+    def _op(conn: _Connection) -> int:
+        return _sweep_stale_stream_rows(conn, cutoff, message)
+
+    swept = _unit_of_work("sweep_stale_stream_rows", StatementKind.IDEMPOTENT, _op)
+    _report_swept(swept)
+    return swept
 
 
 def _row_to_audit_log(row: Mapping[str, Any]) -> AuditLog:
