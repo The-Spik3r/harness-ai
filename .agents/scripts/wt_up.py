@@ -1,4 +1,4 @@
-"""Bring up an isolated sandbox for one story: a git worktree + its own libSQL container.
+"""Bring up an isolated sandbox for one story: a git worktree + its own PostgreSQL container.
 
 Usage (from the repo root):
     PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_up.py <STORY-ID> --slot <N> [options]
@@ -8,17 +8,17 @@ Options:
     --prd PRD-ID      PRD id; inferred from the story's frontmatter if omitted.
     --epic BRANCH     epic branch to fork the story branch from; default: the story's `epic_branch`.
     --root DIR        where worktrees live; default: env HARNESS_WT_ROOT, else `<repo>/../.harness-worktrees`.
-    --base-port P     first host port; default 8100 (leaves 8080 for the everyday `harness-libsql-dev`).
-    --image REF       libSQL image; default: the digest-pinned one from tests/conftest.py / README.
+    --base-port P     first host port; default 8100 (leaves 5433 for the everyday `harness-pg-test`).
+    --image REF       PostgreSQL image; default: the digest-pinned one from tests/conftest.py / README.
     --dry-run         print every git/docker command but run nothing.
 
 What it does (each step safe to repeat):
     1. `git worktree add -b wt/{PRD}/{STORY} <wt_dir> <epic>`  (reuses the branch/worktree if already there);
-    2. `docker run -d --name harness-libsql-wt-{slot} -p {base_port+slot}:8080 -e SQLD_NODE=primary <image>`
+    2. `docker run -d --name harness-pg-wt-{slot} -p {base_port+slot}:5432 ... <image> -c fsync=off`
        (replaces a stale same-named container first), then waits until the server answers;
     3. writes `<wt_dir>/.wt-env.json` and prints the env block the subagent runs with:
-       HARNESS_TEST_LIBSQL_URL + DATABASE_URL point at THIS slot's server, so its pytest never
-       contends with another slot's. TURSO_AUTH_TOKEN is emptied (local dev server, no auth).
+       HARNESS_TEST_DATABASE_URL + DATABASE_URL point at THIS slot's server, so its pytest never
+       contends with another slot's.
 
 The worktree reuses the primary checkout's `.venv` by absolute path (WT_PYTHON): the repo has no
 editable install, so `python -m pytest` run with cwd=<wt_dir> imports the worktree's own code while
@@ -28,17 +28,15 @@ the dependencies come from that venv. Nothing is installed per worktree.
 import argparse
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
-import urllib.request
 
 import frontmatter
 
-# Digest-pinned libSQL dev image (tests/conftest.py, README "Running Tests").
-DEFAULT_IMAGE = ("ghcr.io/tursodatabase/libsql-server@sha256:"
-                 "6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67")
+# Digest-pinned PostgreSQL image (tests/conftest.py, README "Running Tests").
+DEFAULT_IMAGE = ("postgres:17.11@sha256:"
+                 "ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f")
 
 
 def repo_root() -> str:
@@ -86,27 +84,19 @@ def branch_exists(name: str) -> bool:
                           capture_output=True).returncode == 0
 
 
-def wait_ready(url: str, port: int, dry: bool, timeout: int = 40):
+def wait_ready(container: str, url: str, dry: bool, timeout: int = 60):
     if dry:
-        print(f"  (dry-run) would wait for {url} to answer")
+        print(f"  (dry-run) would wait for {container} to answer")
         return
+    # Over TCP: the image's first start runs a temporary server on the unix socket only.
+    probe = ["docker", "exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "harness_test"]
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=2):
-                pass
-            try:  # the port is open; confirm the server actually answers HTTP
-                urllib.request.urlopen(url, timeout=3)
-            except urllib.error.HTTPError:
-                pass  # any HTTP status means it is up
-            except Exception:
-                time.sleep(1)
-                continue
-            print(f"  libSQL ready at {url}")
+        if subprocess.run(probe, capture_output=True).returncode == 0:
+            print(f"  PostgreSQL ready at {url}")
             return
-        except OSError:
-            time.sleep(1)
-    sys.exit(f"errors: libSQL container did not become ready at {url} within {timeout}s")
+        time.sleep(1)
+    sys.exit(f"errors: {container} did not become ready at {url} within {timeout}s")
 
 
 def main() -> int:
@@ -135,8 +125,8 @@ def main() -> int:
     wt_dir = os.path.join(wt_root, f"{prd}-{a.story}")
     branch = f"wt/{prd}/{a.story}"
     port = a.base_port + a.slot
-    container = f"harness-libsql-wt-{a.slot}"
-    url = f"http://127.0.0.1:{port}"
+    container = f"harness-pg-wt-{a.slot}"
+    url = f"postgresql://postgres:harness@127.0.0.1:{port}/harness_test"
     pyexe = venv_python(root)
 
     print(f"== wt_up {a.story} (slot {a.slot}) ==")
@@ -153,16 +143,17 @@ def main() -> int:
 
     # 2. container (replace any stale same-named one, then run)
     run(["docker", "rm", "-f", container], a.dry_run, check=False)
-    run(["docker", "run", "-d", "--name", container, "-p", f"{port}:8080",
-         "-e", "SQLD_NODE=primary", a.image], a.dry_run)
-    wait_ready(url, port, a.dry_run)
+    run(["docker", "run", "-d", "--name", container, "-p", f"{port}:5432",
+         "-e", "POSTGRES_PASSWORD=harness", "-e", "POSTGRES_DB=harness_test",
+         a.image, "-c", "fsync=off"], a.dry_run)
+    wait_ready(container, url, a.dry_run)
 
     # 3. env file + printed block
     env = {
         "story": a.story, "prd": prd, "slot": a.slot,
         "WT_DIR": wt_dir, "WT_BRANCH": branch, "WT_PYTHON": pyexe,
         "WT_CONTAINER": container, "WT_PORT": port,
-        "HARNESS_TEST_LIBSQL_URL": url, "DATABASE_URL": url, "TURSO_AUTH_TOKEN": "",
+        "HARNESS_TEST_DATABASE_URL": url, "DATABASE_URL": url,
     }
     if not a.dry_run:
         with open(os.path.join(wt_dir, ".wt-env.json"), "w", encoding="utf-8", newline="\n") as fh:
@@ -172,12 +163,11 @@ def main() -> int:
     print(f"WT_DIR     = {wt_dir}")
     print(f"WT_BRANCH  = {branch}  (forked from {epic}; commit here, never switch branches)")
     print(f"WT_PYTHON  = {pyexe}")
-    print(f"HARNESS_TEST_LIBSQL_URL = {url}")
+    print(f"HARNESS_TEST_DATABASE_URL = {url}")
     print(f"DATABASE_URL            = {url}")
-    print("TURSO_AUTH_TOKEN        = (empty)")
     print(f"WT_CONTAINER = {container}   WT_PORT = {port}")
     print("pytest prefix (run with cwd = WT_DIR):")
-    print(f'  cd "{wt_dir}" && HARNESS_TEST_LIBSQL_URL={url} DATABASE_URL={url} TURSO_AUTH_TOKEN= '
+    print(f'  cd "{wt_dir}" && HARNESS_TEST_DATABASE_URL={url} DATABASE_URL={url} '
           f'PYTHONUTF8=1 "{pyexe}" -m pytest -q -p no:cacheprovider <targeted test files>')
     return 0
 

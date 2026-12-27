@@ -689,7 +689,7 @@ def _is_prior_query(row: AuditLog, user_id: str, dedup_key: str, since: str) -> 
     return (
         row.user_id == user_id
         and row.dedup_key == dedup_key
-        and row.timestamp >= since  # same "%Y-%m-%dT%H:%M:%SZ" TEXT order as SQLite's
+        and row.timestamp >= since  # same "%Y-%m-%dT%H:%M:%SZ" TEXT order as the database's
         and bool(row.success)  # success = 1
         and not row.was_duplicate_blocked  # was_duplicate_blocked = 0
         and row.denied_permission is None  # IS NULL: '' is not NULL

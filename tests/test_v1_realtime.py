@@ -804,7 +804,7 @@ async def test_a_disconnect_mid_stream_still_writes_the_row_and_charges(rt, monk
     assert row.success is True and _ID.match(row.completion_id) and row.streamed_realtime is True
     with get_connection() as conn:
         charged = conn.execute(
-            "SELECT output_tokens FROM usage_daily WHERE user_id = ?", (_USER,)
+            "SELECT output_tokens FROM usage_daily WHERE user_id = %s", (_USER,)
         ).fetchone()
     assert charged["output_tokens"] == 4
     lines = [r.getMessage() for r in caplog.records if "disconnected" in r.getMessage()]

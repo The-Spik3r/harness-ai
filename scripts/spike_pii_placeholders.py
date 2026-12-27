@@ -87,11 +87,11 @@ if str(REPO_ROOT) not in sys.path:
 # so the endpoint has to be in the environment *before* the first `app.` import
 # (scripts/measure_history_latency.py:69-98). Unlike that script, the OpenRouter
 # key is deliberately not defaulted: a dummy would reach a real upstream.
-_DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
+_DEFAULT_ENDPOINT = "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
 
 
 def _database_url(argv: Optional[Sequence[str]]) -> str:
-    """--database-url, else HARNESS_TEST_LIBSQL_URL, else the dev server.
+    """--database-url, else HARNESS_TEST_DATABASE_URL, else the dev server.
 
     Never `.env`'s DATABASE_URL: that is the deployment's database, and this
     script writes audit rows.
@@ -102,7 +102,7 @@ def _database_url(argv: Optional[Sequence[str]]) -> str:
             return args[index + 1]
         if item.startswith("--database-url="):
             return item.split("=", 1)[1]
-    return os.environ.get("HARNESS_TEST_LIBSQL_URL") or _DEFAULT_ENDPOINT
+    return os.environ.get("HARNESS_TEST_DATABASE_URL") or _DEFAULT_ENDPOINT
 
 
 def _bootstrap_environment(argv: Optional[Sequence[str]] = None) -> str:
@@ -877,8 +877,8 @@ def _guard_local(endpoint: str, allow_remote: bool) -> None:
     if host in _LOCAL_HOSTS:
         return
     raise SystemExit(
-        f"Refusing to write audit rows to a non-local database: {endpoint}\n"
-        "Point --database-url at the local libSQL dev server, or pass "
+        f"Refusing to write audit rows to a non-local database: host {host!r}\n"
+        "Point --database-url at the local PostgreSQL test server, or pass "
         "--allow-remote-database if you are certain."
     )
 
@@ -1007,8 +1007,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--database-url",
         default=_ENDPOINT,
-        help="libSQL endpoint for the audit rows; read before argparse runs "
-        "(default: $HARNESS_TEST_LIBSQL_URL or " + _DEFAULT_ENDPOINT + ")",
+        help="PostgreSQL URL for the audit rows; read before argparse runs "
+        "(default: $HARNESS_TEST_DATABASE_URL or " + _DEFAULT_ENDPOINT + ")",
     )
     parser.add_argument("--allow-remote-database", action="store_true", help="write to a non-local DATABASE_URL (refused by default)")
     parser.add_argument("--json", type=Path, default=None, help="write raw per-task-run counts (no values, no transcripts) here")

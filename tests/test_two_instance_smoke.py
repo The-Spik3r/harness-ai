@@ -61,8 +61,8 @@ row in the shared database. Limits are set by the parent with
 are module-scoped, and `resolve()` reads the `users` row on every request, so an
 override reaches both without a restart.
 
-Running it needs the same local libSQL dev server the rest of the suite uses
-(`tests/conftest.py`), and no Turso account.
+Running it needs the same local PostgreSQL test server the rest of the suite uses
+(`tests/conftest.py`).
 """
 
 import json
@@ -92,6 +92,7 @@ from app.db.models import (  # noqa: E402
 )
 from app.services.duplicate_checker import hash_prompt  # noqa: E402
 from app.services.identity import hash_token  # noqa: E402
+from tests.db_catalog import table_info
 
 # The auto-title rule, asserted against the module that owns it rather than
 # restated here -- the same reason the child imports it (see _INSTANCE_SCRIPT).
@@ -239,14 +240,18 @@ def schema():
         tables = sorted(
             row[0]
             for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name NOT LIKE 'sqlite_%'"
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
             ).fetchall()
         )
         columns = {}
         for table in tables:
             columns[table] = sorted(
-                row["name"] for row in conn.execute("PRAGMA table_info({})".format(table))
+                row["column_name"]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = %s",
+                    (table,),
+                )
             )
     return {"tables": tables, "columns": columns}
 
@@ -254,7 +259,7 @@ def schema():
 class Recording:
     '''tests/test_db.py:967's proxy, hand-rolled: a child has no monkeypatch.
 
-    __enter__/__exit__ are not decoration. app/db/database.py:441's _session()
+    __enter__/__exit__ are not decoration. app/db/database.py's _unit_of_work()
     does `with conn:`, so a proxy without them turns every measured write into
     an AttributeError instead of a measurement.
     '''
@@ -688,19 +693,13 @@ class Instance:
 
     def __init__(self, name: str, url: str) -> None:
         self.name = name
-        # TURSO_AUTH_TOKEN is blanked deliberately. A child builds its own
-        # Settings() where monkeypatch cannot reach -- the exact mechanism
-        # behind STORY-014's Finding 1 and STORY-015's Finding 1, both of which
-        # were an inherited environment variable reaching a real database. The
-        # URL is pinned and the credential is emptied here rather than trusted
-        # to the invocation, which is the same triple README.md's *Running
-        # Tests* section documents for the in-container suite. Named by section
-        # rather than by line number: STORY-022 edited the README above it and
-        # the old citation had already gone stale.
+        # A child builds its own Settings() where monkeypatch cannot reach -- the exact
+        # mechanism behind STORY-014's Finding 1 and STORY-015's Finding 1, both of
+        # which were an inherited environment variable reaching a real database. The
+        # URL is pinned here rather than trusted to the invocation.
         env = {
             **os.environ,
             **child_db_env(url),
-            "TURSO_AUTH_TOKEN": "",
             "RBAC_ENABLED": "true",
             "INSTANCE_NAME": name,
             "PYTHONPATH": str(REPO_ROOT),
@@ -1046,7 +1045,7 @@ def test_concurrent_queries_from_both_instances_lose_no_rows(instances, smoke_us
 def _manage_users(database_url: str, *args: str) -> subprocess.CompletedProcess:
     """Runs `scripts/manage_users.py` against the shared database.
 
-    Same environment discipline as the instances: pinned URL, blanked token.
+    Same environment discipline as the instances: a pinned URL.
     """
     return subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "manage_users.py"), *args],
@@ -1054,7 +1053,6 @@ def _manage_users(database_url: str, *args: str) -> subprocess.CompletedProcess:
         env={
             **os.environ,
             **child_db_env(database_url),
-            "TURSO_AUTH_TOKEN": "",
             "PYTHONPATH": str(REPO_ROOT),
         },
         capture_output=True,
@@ -1468,7 +1466,7 @@ def test_round_trip_cost_is_measured_and_reported(instances, smoke_user, capsys)
     with capsys.disabled():
         print(
             "\n--- STORY-016 measured round-trip cost "
-            "(local libSQL dev server, same host) ---\n"
+            "(local PostgreSQL test server, same host) ---\n"
             f"  POST /query        : {len(query_statements)} statements "
             "(identity read, usage gate, duplicate check, usage charge, audit write), "
             f"{measured['elapsed_ms']:.1f} ms\n"
@@ -1858,7 +1856,7 @@ def test_two_instances_booting_on_a_pre_history_trimmed_database_converge(
     legacy.execute(_pre_history_trimmed_ddl())
     legacy.execute(
         "INSERT INTO chat_sessions "
-        "(session_id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        "(session_id, user_id, title, created_at, updated_at) VALUES (%s, %s, %s, %s, %s)",
         (
             _LEGACY_SESSION_ID,
             _USER_ID,
@@ -1870,7 +1868,7 @@ def test_two_instances_booting_on_a_pre_history_trimmed_database_converge(
     legacy.execute(
         "INSERT INTO chat_messages "
         "(session_id, kind, content, created_at, prompt, tokens_used) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s)",
         (
             _LEGACY_SESSION_ID,
             "assistant",
@@ -1883,7 +1881,7 @@ def test_two_instances_booting_on_a_pre_history_trimmed_database_converge(
     legacy.commit()
 
     before = [
-        row["name"] for row in legacy.execute("PRAGMA table_info(chat_messages)")
+        row["name"] for row in table_info(legacy, "chat_messages")
     ]
     # Without this the test would pass just as happily against an already
     # migrated table, and prove nothing at all.
@@ -1954,13 +1952,13 @@ def _insert_other_user() -> None:
 def _db_second() -> int:
     """The second within the current minute, by the **database's** clock.
 
-    `admit_usage` derives `window_start` from `strftime('%s','now')` on the
+    `admit_usage` derives `window_start` from `now()` on the
     server, never from an instance's clock, so the boundary that matters is the
     server's. Reading Python's clock here would guard the wrong minute.
     """
     with get_connection() as conn:
         return conn.execute(
-            "SELECT CAST(strftime('%s','now') AS INTEGER) % 60 AS s"
+            "SELECT floor(extract(epoch FROM now()))::bigint % 60 AS s"
         ).fetchone()["s"]
 
 
@@ -1995,7 +1993,7 @@ def _usage_row(user_id: str) -> dict:
         row = conn.execute(
             "SELECT requests, window_start, window_requests,"
             " input_tokens + output_tokens + unsplit_tokens AS tokens"
-            " FROM usage_daily WHERE user_id = ? AND day = date('now')",
+            " FROM usage_daily WHERE user_id = %s AND day = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
             (user_id,),
         ).fetchone()
     assert row is not None, f"no usage_daily row today for {user_id}"
@@ -2184,11 +2182,9 @@ def test_a_budget_exhausted_through_instance_a_is_refused_on_instance_b(
 #:  3. No test depends on which instance wins a race. Where both write, the
 #:     assertions are over sets and totals.
 #:  4. The endpoint comes from conftest's `database_url_factory` alone, so
-#:     `HARNESS_TEST_LIBSQL_URL` redirects the children with the rest of the
-#:     suite. Nothing here names a hosted Turso database, and no test needs an
-#:     account.
-#:  5. Every child environment pins `DATABASE_URL` and blanks
-#:     `TURSO_AUTH_TOKEN`, because a child builds its own `Settings()` where
+#:     `HARNESS_TEST_DATABASE_URL` redirects the children with the rest of the
+#:     suite. Nothing here names a hosted database.
+#:  5. Every child environment pins `DATABASE_URL`, because a child builds its own `Settings()` where
 #:     `monkeypatch` cannot reach.
 #:  6. Every session command goes through `app/services/chat_sessions.py` and
 #:     never through `database.py` directly, so the child exercises the

@@ -20,7 +20,7 @@ Three arms are timed, each over `--runs` iterations:
 included), real bearer authentication, the real pipeline and the real
 `call_openrouter`. The upstream is `scripts/stub_openrouter.py`, in this
 process on a loopback port, so every request makes a real HTTP call and
-writes its real audit row to the local libSQL server. What the two arms share
+writes its real audit row to the local PostgreSQL server. What the two arms share
 cancels out; what is left is what `/v1` adds. The report gives both the
 end-to-end difference (v1 p95 - query p95) and the translation-only p95,
 because the first carries two database round trips of jitter per request
@@ -54,12 +54,12 @@ Usage:
 
     python scripts/measure_v1_latency.py
     python scripts/measure_v1_latency.py --runs 50 --pii on
-    python scripts/measure_v1_latency.py --database-url http://127.0.0.1:8080
+    python scripts/measure_v1_latency.py --database-url postgresql://postgres:harness@127.0.0.1:5433/harness_test
 
 The dev server is the one the suite uses (tests/conftest.py):
 
-    docker run -d --name harness-libsql-dev -p 8080:8080 -e SQLD_NODE=primary \
-      ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
+    docker run -d --name harness-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=harness \
+      -e POSTGRES_DB=harness_test postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f -c fsync=off
 """
 
 import argparse
@@ -92,18 +92,18 @@ if str(REPO_ROOT) not in sys.path:
 # `call_openrouter` reads settings.OPENROUTER_BASE_URL on every call
 # (app/services/openrouter_client.py), so assigning it after the bind is
 # enough.
-_DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
+_DEFAULT_ENDPOINT = "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
 
 
 def _database_url(argv: Optional[Sequence[str]]) -> str:
-    """--database-url, else HARNESS_TEST_LIBSQL_URL, else the dev server."""
+    """--database-url, else HARNESS_TEST_DATABASE_URL, else the dev server."""
     args = list(sys.argv[1:] if argv is None else argv)
     for index, item in enumerate(args):
         if item == "--database-url" and index + 1 < len(args):
             return args[index + 1]
         if item.startswith("--database-url="):
             return item.split("=", 1)[1]
-    return os.environ.get("HARNESS_TEST_LIBSQL_URL") or _DEFAULT_ENDPOINT
+    return os.environ.get("HARNESS_TEST_DATABASE_URL") or _DEFAULT_ENDPOINT
 
 
 def _bootstrap_environment(argv: Optional[Sequence[str]] = None) -> str:
@@ -126,9 +126,9 @@ def _guard_local(endpoint: str, allow_remote: bool) -> None:
     if host in _LOCAL_HOSTS:
         return
     raise SystemExit(
-        f"Refusing to write to a non-local database: {endpoint}\n"
+        f"Refusing to write to a non-local database: host {host!r}\n"
         "This script creates a bench user and writes audit rows that cannot "
-        "be deleted. Point --database-url at the local libSQL dev server, or "
+        "be deleted. Point --database-url at the local PostgreSQL test server, or "
         "pass --allow-remote-database if you are certain."
     )
 
@@ -137,7 +137,7 @@ _ENDPOINT = _bootstrap_environment()
 
 # As a program, the guard runs *here*, before the first `app.` import, for the
 # reason scripts/measure_usage_latency.py gives: Settings() would otherwise
-# refuse a remote URL without TURSO_AUTH_TOKEN with its own traceback first.
+# refuse a remote URL without `sslmode` with its own traceback first.
 if __name__ == "__main__":
     _guard_local(_ENDPOINT, "--allow-remote-database" in sys.argv[1:])
 
@@ -344,7 +344,7 @@ def _report(
     lines = [
         "",
         "--- PRD-015 STORY-019 /v1 translation latency ---",
-        f"  endpoint     : {endpoint}",
+        f"  endpoint     : {database._safe_endpoint(endpoint)}",
         f"  stub         : {stub}",
         f"  host         : {platform.node()} ({platform.system()} {platform.release()})",
         f"  python       : {platform.python_version()}",
@@ -455,8 +455,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--database-url",
         default=_ENDPOINT,
         help=(
-            "libSQL endpoint to write to; read before argparse runs "
-            "(default: $HARNESS_TEST_LIBSQL_URL or " + _DEFAULT_ENDPOINT + ")"
+            "PostgreSQL URL to write to; read before argparse runs "
+            "(default: $HARNESS_TEST_DATABASE_URL or " + _DEFAULT_ENDPOINT + ")"
         ),
     )
     parser.add_argument(

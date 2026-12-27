@@ -2,7 +2,7 @@
 
 The real image runs twice behind the shipped docker-compose.lb.yml, laid over by
 tests/e2e/docker/compose.lb-e2e.yml under its own project (`harness-lb-e2e`):
-throwaway libSQL, a stub upstream inside each instance container, the balancer
+throwaway PostgreSQL, a stub upstream inside each instance container, the balancer
 published on a free loopback port. The tests share one stack and run in file
 order; each leaves the stack with both instances up.
 
@@ -152,6 +152,7 @@ def stack(tmp_path_factory):
         "PORT": "8000",
         "HARNESS_LB_E2E_PORT": str(port),
         "LB_COOKIE_SECRET": secrets.token_hex(16),
+        "POSTGRES_PASSWORD": secrets.token_hex(16),
         "HARNESS_LB_E2E_ADMIN_TOKEN": secrets.token_urlsafe(16),
     }
     base = f"http://127.0.0.1:{port}"
@@ -163,7 +164,7 @@ def stack(tmp_path_factory):
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
         )
         assert build.returncode == 0, f"docker build exited {build.returncode}:\n{build.stderr[-3000:]}"
-        _compose(env, "up", "-d", "libsql", timeout=180)
+        _compose(env, "up", "-d", "--wait", "postgres", timeout=180)
 
         def run(*args: str) -> subprocess.CompletedProcess:
             args = tuple(os.path.relpath(a, REPO_ROOT).replace("\\", "/") if a.startswith(str(REPO_ROOT)) else a
@@ -172,7 +173,7 @@ def stack(tmp_path_factory):
                             timeout=300, check=False)
 
         # The users table must have a row before an instance starts (RBAC
-        # bootstrap), and libSQL may still be starting: retry for 30 s.
+        # bootstrap), and the database may still be starting: retry for 30 s.
         deadline = time.monotonic() + 30
         while True:
             try:

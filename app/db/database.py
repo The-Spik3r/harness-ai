@@ -23,9 +23,11 @@ from typing import (
     Sequence,
     TypeVar,
 )
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-import libsql
+import psycopg
+from psycopg import pq
+from psycopg.conninfo import conninfo_to_dict
 
 from app.config import settings
 from app.db.errors import (
@@ -78,60 +80,50 @@ _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 logger = logging.getLogger(__name__)
 
-_client_lock = threading.Lock()
-_client_key: Optional[tuple[str, str]] = None
-_client: Optional[Any] = None
-
-#: `time.monotonic()` when the client was last handed out, for the idle gate
-#: below. Stamped at acquire rather than when the last statement finished, so a
-#: long transaction makes the next call look idler than it really was -- that
-#: over-probes slightly and can never under-probe. `monotonic()` and not
-#: `time.time()`, so a clock adjustment cannot suppress the probe indefinitely.
-_client_used_at: float = 0.0
-
-# PRD-008 STORY-024. How long the client may go without being handed out before
-# it is proved rather than trusted. A **floor on how often we check**, not a
-# model of the server's timeout, which libSQL publishes no constant for and
-# which this repo cannot measure against a hosted endpoint.
-#
-# Against the local dev server the window was measured rather than guessed: a
-# raw client survives a 10 s pause and is dead at 12 s. Five seconds is half of
-# that, which is the property worth having -- any pause long enough to kill the
-# stream is necessarily long enough to have opened the gate, so an expired
-# stream is caught by the probe and never by the caller's statement. A hosted
-# endpoint whose window is shorter would not break this: the `_translated()`
-# arm still drops the dead client, and the call after it recovers.
-#
-# The cost is bounded: one extra `SELECT 1` -- ~1-4 ms against the local
-# endpoint -- on a call that follows a pause, and nothing at all on a busy path,
-# where the gate never opens.
-#
-# A module constant rather than a setting on purpose: a deployment knob whose
-# wrong value silently restores the defect is not a knob worth having.
+# How long a pooled connection may sit unused before it is proved rather than
+# trusted (PRD-008 STORY-024). A connection the server closed is found by the
+# statement that uses it, and the retry below recovers; the probe is for the other
+# kind, one whose server vanished without a word (a NAT entry that expired, a host
+# that lost power), where that statement would wait out its whole deadline first.
+# The cost is one `SELECT 1` on a call that follows a pause and nothing on a busy
+# path. A constant and not a setting: a knob whose wrong value silently restores the
+# defect is not worth having.
 _IDLE_PROBE_AFTER_SECONDS = 5.0
+_PROBE_SECONDS = 1.0
+
+# Idle connections beyond the first are closed after this long, so a burst does not
+# hold server memory for the rest of the process's life.
+_IDLE_CLOSE_AFTER_SECONDS = 300.0
+
+# How much later than the server's own `statement_timeout` the client stops waiting.
+# The server's answer is the better one (the connection survives it), so it gets the
+# time to arrive.
+_CLIENT_GRACE_SECONDS = 1.0
+
+# A transaction left open by a stuck thread holds its locks and stops vacuum. The
+# server ends it.
+_IDLE_IN_TRANSACTION_SECONDS = 60
 
 # PRD-018 D5, Section 6.1 / 6.6. The retry budget of `_unit_of_work()`: how many
 # times one storage operation may be run, how long it waits between runs, and how
 # long after its first run it may still *start* another.
 #
-# Small on purpose. A dead stream is replaced on the first rebuild, so the one
-# retry that matters is the first; the third attempt is slack for a rebuild that
+# Small on purpose. A dead connection is replaced on the first retry, so the one
+# retry that matters is the first; the third attempt is slack for a retry that
 # itself races a restart. The waits are **full jitter** -- `uniform(0, cap)` --
-# so a burst of requests that all lost the same stream do not all come back on
+# so a burst of requests that all lost their connections do not all come back on
 # the same millisecond: at most 50 ms before the second attempt and 200 ms before
 # the third, 250 ms of sleeping in the worst case. A budget this small is the
 # point (6.6): a storage outage must be answered quickly with a refusal, not
 # absorbed into a request that hangs.
 #
 # **The deadline gates starting an attempt. It cannot cut one already running.**
-# The driver has no read timeout (spike F3a), so an attempt that stalls -- a
-# contended first write holds ~2.1 s (spike Q3), a connect to a black hole ~21 s
-# -- takes the time it takes, and the loop then sees that the deadline has
-# passed and raises instead of starting another.
+# What bounds the running one is DB_CONNECT_TIMEOUT_SECONDS and
+# DB_STATEMENT_TIMEOUT_SECONDS, and after an attempt that spent either of them the
+# loop sees that this deadline has passed and raises instead of starting another.
 #
 # Module constants rather than settings (O6) for the reason `_IDLE_PROBE_AFTER_SECONDS`
-# is one: a deployment knob whose wrong value silently restores the defect is not
-# a knob worth having.
+# is one.
 _RETRY_MAX_ATTEMPTS = 3
 _RETRY_BACKOFF_CAPS_SECONDS = (0.05, 0.2)
 _RETRY_START_DEADLINE_SECONDS = 2.0
@@ -142,11 +134,10 @@ def _full_jitter(cap: float) -> float:
 
 
 # The three seams of the retry loop, read at call time so a test can drive it with
-# a fake clock and no real sleeping -- the mechanism every existing test already
-# uses on `_shared_client` / `get_connection`. `_retry_jitter` is handed the
-# **cap**, so a test can ask for the worst case (`lambda cap: cap`), for none
-# (`0.0`), or record which caps were requested. `_retry_clock` is deliberately not
-# `time.monotonic` itself, so a fake clock cannot disturb the idle gate above.
+# a fake clock and no real sleeping. `_retry_jitter` is handed the **cap**, so a
+# test can ask for the worst case (`lambda cap: cap`), for none (`0.0`), or record
+# which caps were requested. `_retry_clock` is deliberately not `time.monotonic`
+# itself, so a fake clock cannot disturb the pool's idle times above.
 _retry_sleep: Callable[[float], None] = time.sleep
 _retry_clock: Callable[[], float] = time.monotonic
 _retry_jitter: Callable[[float], float] = _full_jitter
@@ -161,155 +152,241 @@ _BREAKER_FAILURE_THRESHOLD = 5
 _BREAKER_OPEN_SECONDS = 10.0
 
 
-def _shared_client() -> Any:
-    """The process-wide libSQL client, constructed once and reused.
+# --------------------------------------------------------------------------
+# Connections
+# --------------------------------------------------------------------------
 
-    PRD-007 Section 6 Pattern 1: against a remote endpoint every construction is
-    a TCP + TLS handshake, so connection-per-operation would make a single admin
-    console load pay ten of them.
 
-    **One client for the whole process, not one per thread.** STORY-006 measured
-    both against the local server with eight threads writing concurrently: the
-    shared client completed all 200 writes with no error, while a client per
-    thread lost 169 of them to `TRANSACTION_TIMEOUT`. Independent clients contend
-    for the database's single writer; one client serializes its own callers.
-    That is what makes this safe to reach from `chat_ui/chat_ui/admin_state.py`'s
-    `asyncio.to_thread(...)` worker threads, and it is why the obvious defensive
-    move -- a thread-local client -- is the wrong one here.
+class _PgConnection(psycopg.Connection):
+    """A psycopg connection that never waits longer than `deadline` for an answer.
 
-    Keyed by URL and token: every test repoints `settings.DATABASE_URL` on the
-    constructed `Settings` instance, and a client cached without regard to it
-    would serve one test's reads from another test's endpoint.
+    `statement_timeout` is enforced by the server, so it does nothing when the server
+    is what stopped: with `docker pause` neither it nor `tcp_user_timeout` returned
+    control (.agents/spikes/postgres-evaluation.md, measure f), because the paused
+    host's kernel still acknowledges every packet. `wait()` is the one place psycopg
+    blocks on the socket for an execute, a commit or a rollback, and it takes a
+    timeout. The GIL is released meanwhile, so only the calling thread waits.
 
-    **Cached forever is not the same as usable forever (STORY-024).** The stream
-    behind this client is server-side state the server expires when it goes
-    quiet, and before this story nothing ever set `_client = None` -- so the
-    first request after an idle period failed, and so did every request after
-    it, until the process was restarted. An idle process was a dead one.
-
-    So a client that has not been handed out for `_IDLE_PROBE_AFTER_SECONDS` is
-    **proved before it is lent**, and a dead one is replaced once (`_proved()`).
-    Validating here rather than around the caller's statement is what makes the
-    recovery safe: it happens before `_session()` opens its transaction, so
-    there is no partial work any of this could replay (AC 6). A statement that
-    dies mid-transaction is handled the other way, by `_translated()`, which
-    invalidates the cache and re-raises without retrying anything.
-
-    A newly built client is not probed -- it has just opened its stream, and
-    probing it would put a second statement on the boot path `init_db()`'s guard
-    deliberately keeps at one.
+    `generation` is the pool's, when it lent this connection (`_Pool.discard`).
     """
-    global _client_key, _client, _client_used_at
-    key = (settings.DATABASE_URL, settings.TURSO_AUTH_TOKEN)
-    with _client_lock:
-        if _client is None or _client_key != key:
-            # Not closing the previous client: close() discards uncommitted work
-            # (STORY-001 §2.2) and the key only changes under test.
-            _client = libsql.connect(key[0], auth_token=key[1])
-            _client_key = key
-        elif time.monotonic() - _client_used_at >= _IDLE_PROBE_AFTER_SECONDS:
-            _client = _proved(_client, key)
-        _client_used_at = time.monotonic()
-        return _client
+
+    deadline: Optional[float] = None
+    generation: int = 0
+
+    def wait(self, gen: Any, interval: float = 0.1, timeout: Optional[float] = None) -> Any:
+        return super().wait(
+            gen, interval=interval, timeout=self.deadline if timeout is None else timeout
+        )
 
 
-def _proved(client: Any, key: tuple[str, str]) -> Any:
-    """`client` if its stream still answers, otherwise one replacement.
+def _normal_deadline() -> float:
+    return settings.DB_STATEMENT_TIMEOUT_SECONDS + _CLIENT_GRACE_SECONDS
 
-    **Called with `_client_lock` already held, and it must stay that way.** Two
-    threads that discovered a dead client together and rebuilt independently
-    would produce the client-per-thread configuration STORY-006 measured losing
-    169 of 200 writes to `TRANSACTION_TIMEOUT`. The cost is that the lock is held
-    across one round trip on the idle path; those callers would serialize on the
-    single client regardless.
 
-    **The statement, not the function.** It issues `SELECT 1` on the raw client
-    it was handed -- never through `get_connection()`, which re-enters
-    `_shared_client()` and would deadlock on the non-reentrant `_client_lock`,
-    and never through `check_database_reachable()`, which is a *boot-time*
-    classifier that must keep failing loudly and which
-    `tests/test_db.py::test_guard_does_not_run_outside_init_db` pins out of the
-    operational path.
+def _open_connection() -> _PgConnection:
+    """One new connection to `DATABASE_URL`, with this application's session settings.
 
-    **Any driver failure condemns the client here, which is broader than
-    `_is_dead_stream()` on purpose.** A `SELECT 1` cannot fail for a statement
-    reason: there is no table to be missing and no constraint to violate. So
-    whatever the driver is complaining about, this client is not usable -- and
-    a third way of saying "the stream is gone" would still be caught. A
-    `ValueError` without the driver's prefix is our own code's and is re-raised
-    untouched, exactly as `_translated()` treats one.
+    **`autocommit` stays off, and the failure rules rest on it**: every statement
+    runs inside a transaction that only an explicit COMMIT ends, so whatever breaks
+    before the COMMIT is sent, nothing was applied (`_classify`).
 
-    **One replacement, never a loop.** The new client is not probed in turn, so
-    an endpoint that is genuinely down surfaces through the caller's own
-    statement as a `StorageError` (AC 2) instead of becoming a retry loop
-    against a database nobody has fixed yet.
+    The session settings travel in the startup packet (`options`) rather than as
+    `SET` statements, so a connection costs no extra round trip. Options already in
+    the URL come first and are kept.
     """
-    try:
-        client.execute("SELECT 1").fetchone()
-    except ValueError as exc:
-        if _DRIVER_ERROR not in str(exc):
+    url = settings.DATABASE_URL
+    given = conninfo_to_dict(url).get("options") or ""
+    statement_ms = max(1, round(settings.DB_STATEMENT_TIMEOUT_SECONDS * 1000))
+    connection = _PgConnection.connect(
+        url,
+        autocommit=False,
+        row_factory=_row_factory,
+        connect_timeout=settings.DB_CONNECT_TIMEOUT_SECONDS,
+        application_name="harness-ai",
+        options=(
+            f"{given} -c statement_timeout={statement_ms} "
+            f"-c idle_in_transaction_session_timeout={_IDLE_IN_TRANSACTION_SECONDS * 1000}"
+        ).strip(),
+    )
+    connection.deadline = _normal_deadline()
+    return connection
+
+
+class _PoolExhausted(psycopg.OperationalError):
+    """Every pooled connection stayed busy for DB_CONNECT_TIMEOUT_SECONDS."""
+
+
+class _Pool:
+    """At most `max_size` connections, opened on demand and reused newest first.
+
+    **Why not `psycopg_pool`.** There, opening a connection is a background worker's
+    job and the caller only waits for the result. With the server down the caller
+    waits out the whole pool timeout and gets a `PoolTimeout` that names no cause,
+    where this application must refuse at once and say why (PRD-018 6.6), and after
+    an outage the workers come back on an exponential backoff of up to minutes
+    instead of when the circuit breaker asks. Here the calling thread connects, so a
+    refused connection raises in that thread, immediately, as what it is. Measured
+    in .agents/spikes/postgres-evaluation.md.
+
+    **A slot is taken before a connection and given back after it**, so the number
+    open can never pass `max_size`, whatever fails in between. A caller that finds no
+    free slot waits up to DB_CONNECT_TIMEOUT_SECONDS and then gets `_PoolExhausted`.
+
+    **Generations.** A server restart kills every idle connection at once. If each
+    were discovered dead by the statement that borrowed it, one operation could spend
+    its three attempts on three corpses. So the first loss discards the whole
+    generation: idle connections are closed and lent ones are closed when they come
+    back. A loss reported by a connection of an older generation changes nothing,
+    because the pool was already renewed.
+    """
+
+    def __init__(self, max_size: int) -> None:
+        self.max_size = max_size
+        self._slots = threading.BoundedSemaphore(max_size)
+        self._lock = threading.Lock()
+        self._idle: list[tuple[_PgConnection, float]] = []  # newest last
+        self._generation = 0
+
+    def acquire(self) -> _PgConnection:
+        if not self._slots.acquire(timeout=settings.DB_CONNECT_TIMEOUT_SECONDS):
+            raise _PoolExhausted(
+                f"all {self.max_size} pooled connections were busy for "
+                f"{settings.DB_CONNECT_TIMEOUT_SECONDS} s (DB_POOL_MAX_SIZE)"
+            )
+        try:
+            with self._lock:
+                generation = self._generation
+                connection, since = self._idle.pop() if self._idle else (None, 0.0)
+            if connection is not None:
+                if time.monotonic() - since < _IDLE_PROBE_AFTER_SECONDS or _answers(connection):
+                    connection.deadline = _normal_deadline()
+                    return connection
+                self._close(connection)
+                self.renew(generation)  # the others have been idle at least as long
+                generation = self._generation
+            connection = _open_connection()
+            connection.generation = generation
+            return connection
+        except BaseException:
+            self._slots.release()
             raise
-        # Dropped, not closed: close() discards uncommitted work rather than
-        # flushing it (STORY-001 §2.2), and a dead stream has none to flush.
-        return libsql.connect(key[0], auth_token=key[1])
-    return client
+
+    def release(self, connection: _PgConnection) -> None:
+        """Take back a connection whose transaction has ended."""
+        now = time.monotonic()
+        with self._lock:
+            keep = (
+                not connection.closed
+                and connection.generation == self._generation
+                and connection.info.transaction_status == pq.TransactionStatus.IDLE
+            )
+            if keep:
+                self._idle.append((connection, now))
+            expired = []
+            while len(self._idle) > 1 and now - self._idle[0][1] > _IDLE_CLOSE_AFTER_SECONDS:
+                expired.append(self._idle.pop(0)[0])
+        if not keep:
+            expired.append(connection)
+        for each in expired:
+            self._close(each)
+        self._slots.release()
+
+    def discard(self, connection: _PgConnection) -> None:
+        """Take back a connection that is lost, and renew the pool it came from."""
+        self._close(connection)
+        self.renew(connection.generation)
+        self._slots.release()
+
+    def renew(self, generation: Optional[int] = None) -> None:
+        """Close every idle connection; the lent ones are closed on return.
+
+        With `generation`, only if the pool has not been renewed since.
+        """
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return
+            self._generation += 1
+            idle, self._idle = self._idle, []
+        for connection, _ in idle:
+            self._close(connection)
+
+    @staticmethod
+    def _close(connection: _PgConnection) -> None:
+        try:
+            connection.close()
+        except psycopg.Error:
+            pass  # already gone, which is what closing it was for
 
 
-def _invalidate_client(stale: Optional[Any] = None) -> None:
-    """Drops the cached client so the next `_shared_client()` builds a fresh one.
+def _answers(connection: _PgConnection) -> bool:
+    """Whether an idle connection still has a server behind it."""
+    connection.deadline = _PROBE_SECONDS
+    try:
+        connection.execute("SELECT 1")
+        connection.rollback()
+    except psycopg.Error:
+        return False
+    return True
 
-    The recovery half that cannot live in `_shared_client()`: a stream can die
-    between the probe and the statement, or during a long transaction, and
-    without this the dead client stays cached and the *next* caller fails too.
 
-    Takes `_client_lock` itself, because every mutation of `_client` happens
-    under it. `stale` is an identity guard for callers that hold the client they
-    found dead -- if another thread has already replaced it, this must not throw
-    the good one away. `_translated()` has no client reference to pass (it is
-    used standalone in `_add_missing_columns()` and `find_user_by_token_hash()`),
-    so it drops whatever is cached; the cost of that rare over-drop is one extra
-    construction on the next call, and construction stays serialized under the
-    lock, so it is not the client-per-thread configuration either.
+_pool_lock = threading.Lock()
+_pool_key: Optional[tuple] = None
+_pool: Optional[_Pool] = None
 
-    It does not close what it drops, for the reason `_shared_client()` gives.
+
+def _shared_pool() -> _Pool:
+    """This process's pool, built on first use: importing the module connects to nothing.
+
+    Keyed by the settings it was built from, so a test that repoints
+    `settings.DATABASE_URL` never gets another endpoint's connections, and by the
+    process id: a connection inherited through `fork()` is one socket with two
+    readers, so a child starts its own pool and leaves the parent's alone.
     """
-    global _client_key, _client
-    with _client_lock:
-        if stale is None or _client is stale:
-            _client = None
-            _client_key = None
+    global _pool_key, _pool
+    key = (
+        os.getpid(),
+        settings.DATABASE_URL,
+        settings.db_pool_max_size,
+        settings.DB_STATEMENT_TIMEOUT_SECONDS,
+    )
+    with _pool_lock:
+        if _pool is None or _pool_key != key:
+            replaced = _pool if _pool_key is not None and _pool_key[0] == key[0] else None
+            _pool, _pool_key = _Pool(settings.db_pool_max_size), key
+        else:
+            replaced = None
+        current = _pool
+    if replaced is not None:
+        replaced.renew()
+    return current
 
 
-def _probe_fresh_client() -> bool:
-    """The breaker's half-open probe: one `SELECT 1` on a brand-new client (PRD-018 6.5).
+def _renew_pool() -> None:
+    """Drop this process's pooled connections; the next call opens new ones."""
+    _shared_pool().renew()
 
-    Runs under `_client_lock` on a raw `libsql.connect`, never through
-    `get_connection()` -- the `_proved()` rule: re-entering `_shared_client()`
-    would deadlock on the non-reentrant lock -- and never through
-    `check_database_reachable()`, which is the boot-time classifier (D17). On
-    success the new client replaces the cached one, so the first request after
-    recovery does not pay a second handshake. On a driver failure it returns
-    `False` and leaves the cache alone. A `ValueError` without the driver's
-    prefix is our own code's and is re-raised, as `_proved()` does.
+
+def _probe_fresh_connection() -> bool:
+    """The breaker's half-open probe: one `SELECT 1` on a new connection (PRD-018 6.5).
+
+    The pool is renewed first, so the answer is about the server now and not about a
+    connection from before the outage. On success the connection stays in the pool
+    and the first request after the recovery does not pay for another. Not
+    `check_database_reachable()`, which is the boot-time classifier (D17).
 
     Called only by the breaker, which never holds its own lock while it runs the
-    probe, so no thread holds both locks (see `CircuitBreaker`).
+    probe (see `CircuitBreaker`).
     """
-    global _client_key, _client, _client_used_at
-    key = (settings.DATABASE_URL, settings.TURSO_AUTH_TOKEN)
-    with _client_lock:
-        try:
-            client = libsql.connect(key[0], auth_token=key[1])
-            client.execute("SELECT 1").fetchone()
-        except ValueError as exc:
-            if _DRIVER_ERROR not in str(exc):
-                raise
-            return False
-        _client, _client_key, _client_used_at = client, key, time.monotonic()
-        return True
+    _renew_pool()
+    try:
+        with get_connection() as conn:
+            conn.execute("SELECT 1")
+    except StorageError:
+        return False
+    return True
 
 
-# One per process, matching the one client per process (`_shared_client`): `/query`,
+# One per process, matching the one pool per process (`_shared_pool`): `/query`,
 # `/v1` and the chat UI share it in a Reflex deployment. `storage_status()`
 # (STORY-012) reads `.status()`. Tests swap it per test
 # (`tests/conftest.py::_fresh_storage_breaker`, which builds through
@@ -326,7 +403,7 @@ def _new_storage_breaker() -> CircuitBreaker:
         "storage",
         _BREAKER_FAILURE_THRESHOLD,
         _BREAKER_OPEN_SECONDS,
-        probe=_probe_fresh_client,
+        probe=_probe_fresh_connection,
         on_transition=_count_breaker_open,
     )
 
@@ -337,20 +414,14 @@ _storage_breaker = _new_storage_breaker()
 class _Row:
     """A result row that answers both `row["timestamp"]` and `(count,) = row`.
 
-    libSQL returns plain tuples and offers no `row_factory` hook (STORY-001
-    §2.1), but `cursor.description` is populated -- for `SELECT *`, for aliased
-    aggregates like `COUNT(*) AS n`, and for `PRAGMA table_info` alike. Mapping
-    those names back on is what lets `_row_to_audit_log()`'s 20 named reads, the
-    seven `row["n"]` counters and `_add_missing_columns()`'s `row["name"]` stay
-    exactly as they were.
-
-    Both a mapping and a sequence, like the `sqlite3.Row` it replaces: callers
-    index it by name, and tests unpack it positionally.
+    Both a mapping and a sequence, like the `sqlite3.Row` the readers were written
+    against: callers index it by name, and tests unpack it positionally. psycopg's
+    `dict_row` and `tuple_row` each do one of the two.
     """
 
     __slots__ = ("_values", "_names")
 
-    def __init__(self, values: tuple, names: dict) -> None:
+    def __init__(self, values: Sequence[Any], names: dict) -> None:
         self._values = tuple(values)
         self._names = names
 
@@ -383,274 +454,334 @@ class _Row:
         return f"_Row({dict(zip(self._names, self._values))!r})"
 
 
-class _Cursor:
-    """The driver's cursor, made iterable and mapped through `_Row`.
+def _row_factory(cursor: Any) -> Callable[[Sequence[Any]], _Row]:
+    names = {column.name: index for index, column in enumerate(cursor.description or ())}
+    return lambda values: _Row(values, names)
 
-    Two gaps to close (STORY-001 §2.5): the driver's cursor is **not iterable**,
-    which `_add_missing_columns()` and four test modules rely on, and its rows
-    are bare tuples.
 
-    PRD-018 STORY-002 (D2): each driver call labels a `ValueError` it raises with
-    the call's name via `_mark_phase()` and re-raises the same object, exactly as
-    `_Connection` does. `__iter__` goes through `fetchall`, so it is covered.
+def _storable(parameters: Optional[Sequence[Any]]) -> Optional[tuple]:
+    """The parameters with NUL characters replaced by U+FFFD.
+
+    PostgreSQL text cannot hold U+0000 and the driver refuses it. libSQL stored it,
+    and the text is the caller's: a prompt with one NUL in it would otherwise lose
+    its audit row. The stored hashes are computed before this, from the original.
     """
-
-    __slots__ = ("_cursor", "_name_index")
-
-    def __init__(self, cursor: Any) -> None:
-        self._cursor = cursor
-        self._name_index: Optional[dict] = None
-
-    def _names(self) -> dict:
-        if self._name_index is None:
-            description = self._cursor.description
-            self._name_index = (
-                {column[0]: index for index, column in enumerate(description)}
-                if description
-                else {}
-            )
-        return self._name_index
-
-    def _wrap(self, values):
-        return None if values is None else _Row(values, self._names())
-
-    def execute(self, sql: str, *parameters) -> "_Cursor":
-        try:
-            self._cursor.execute(sql, *parameters)
-        except ValueError as exc:
-            _mark_phase(exc, "execute")
-            raise
-        self._name_index = None
-        return self
-
-    def fetchone(self) -> Optional[_Row]:
-        try:
-            values = self._cursor.fetchone()
-        except ValueError as exc:
-            _mark_phase(exc, "fetchone")
-            raise
-        return self._wrap(values)
-
-    def fetchall(self) -> list:
-        try:
-            rows = self._cursor.fetchall()
-        except ValueError as exc:
-            _mark_phase(exc, "fetchall")
-            raise
-        return [self._wrap(values) for values in rows]
-
-    def fetchmany(self, *args) -> list:
-        try:
-            rows = self._cursor.fetchmany(*args)
-        except ValueError as exc:
-            _mark_phase(exc, "fetchmany")
-            raise
-        return [self._wrap(values) for values in rows]
-
-    def __iter__(self):
-        return iter(self.fetchall())
-
-    @property
-    def description(self):
-        return self._cursor.description
-
-    @property
-    def lastrowid(self):
-        return self._cursor.lastrowid
-
-    @property
-    def rowcount(self):
-        return self._cursor.rowcount
-
-    def close(self) -> None:
-        self._cursor.close()
+    if parameters is None:
+        return None
+    return tuple(
+        value.replace("\x00", "\ufffd") if isinstance(value, str) and "\x00" in value else value
+        for value in parameters
+    )
 
 
 class _Connection:
-    """A transaction over the shared client, with the old block's semantics.
+    """One transaction over a pooled connection.
 
-    `with get_connection() as conn:` still means "a transaction", never "a
-    connection lifetime" -- the same thing `with sqlite3.Connection` meant. The
-    commit is issued **explicitly** on exit rather than inherited from the
-    driver's own context manager, which is PRD-007 Risk 1's mitigation: a write
-    that leaves the block uncommitted is lost with no error and no warning
-    (STORY-001 §2.2, re-verified by STORY-006).
+    `with get_connection() as conn:` means "a transaction", never "a connection
+    lifetime": commit on a clean exit, rollback on an exception, and the pooled
+    connection goes back either way. It is borrowed by the first statement, so a
+    handle nobody uses costs nothing, and after a commit or rollback the next
+    statement starts a new transaction.
 
-    **PRD-018 STORY-002 (D2): each driver call labels a `ValueError` it raises
-    with the call's name (`_mark_phase`) and re-raises the same object.** Type,
-    message, `args` and identity are untouched, so `_translated()` and
-    `_is_dead_stream()` behave as before; `_classify()` reads the label through
-    `_phase_of()`. `__slots__` is unchanged on purpose: the phase rides on the
-    exception, not on the connection, so it stays correct under concurrency and
-    nesting. Do not "simplify" this into `raise StorageError(...) from exc`.
+    **Failures leave here already translated** (`_storage_error`), and raised
+    outside the `except` block that caught psycopg's exception: its text can quote
+    the values of a row (`Key (token_hash)=(...) already exists`), and neither
+    `__cause__` nor `__context__` may carry that into a traceback.
+
+    **A transaction that failed stays failed.** After an error the server refuses
+    further statements and turns a COMMIT into a ROLLBACK without raising, and after
+    a lost connection the next statement would start a *new* transaction with half
+    the work missing. So the first failure is kept and raised again by every later
+    `execute` or `commit`, until the transaction is rolled back.
     """
 
-    __slots__ = ("_client",)
+    __slots__ = ("_pool", "_raw", "_failure")
 
-    def __init__(self, client: Any) -> None:
-        self._client = client
+    def __init__(self, pool: _Pool) -> None:
+        self._pool = pool
+        self._raw: Optional[_PgConnection] = None
+        self._failure: Optional[StorageError] = None
 
-    def execute(self, sql: str, *parameters) -> _Cursor:
+    def execute(
+        self, sql: str, parameters: Optional[Sequence[Any]] = None
+    ) -> "psycopg.Cursor[_Row]":
+        """Run one statement. psycopg reads the whole result here, so a fetch cannot fail."""
+        if self._failure is not None:
+            raise self._failure
+        phase = "connect"
         try:
-            cursor = self._client.execute(sql, *parameters)
-        except ValueError as exc:
-            _mark_phase(exc, "execute")
-            raise
-        return _Cursor(cursor)
-
-    def cursor(self) -> _Cursor:
-        return _Cursor(self._client.cursor())
+            if self._raw is None:
+                self._raw = self._pool.acquire()
+            phase = "execute"
+            return self._raw.execute(sql, _storable(parameters))
+        except psycopg.Error as exc:
+            failure = self._failed(exc, phase)
+        raise failure
 
     def commit(self) -> None:
+        if self._failure is not None:
+            failure = self._failure
+            self.rollback()
+            raise failure
+        if self._raw is None:
+            return
         try:
-            self._client.commit()
-        except ValueError as exc:
-            _mark_phase(exc, "commit")
-            raise
+            self._raw.commit()
+        except psycopg.Error as exc:
+            failure = self._failed(exc, "commit")
+        else:
+            raw, self._raw = self._raw, None
+            self._pool.release(raw)
+            return
+        self.rollback()
+        raise failure
 
     def rollback(self) -> None:
+        """End the transaction. Never raises: a rollback that cannot be sent closes the
+        connection instead, which makes the server roll back as surely, so it can never
+        replace the error that led here."""
+        raw, self._raw, self._failure = self._raw, None, None
+        if raw is None:
+            return
         try:
-            self._client.rollback()
-        except ValueError as exc:
-            _mark_phase(exc, "rollback")
-            raise
+            raw.rollback()
+        except psycopg.Error:
+            self._pool.discard(raw)
+        else:
+            self._pool.release(raw)
 
-    def close(self) -> None:
-        """Deliberately a no-op.
+    close = rollback
 
-        The client is shared by every caller in the process, so closing it here
-        would strand the others -- and `close()` discards uncommitted work rather
-        than flushing it (STORY-001 §2.2). Nothing in `app/db/` closes it; the
-        process exit does.
-        """
+    def allow(self, seconds: float) -> None:
+        """Give this transaction's statements `seconds` instead of the normal timeout."""
+        self.execute(
+            "SELECT set_config('statement_timeout', %s, true)", (str(round(seconds * 1000)),)
+        )
+        self._raw.deadline = seconds + _CLIENT_GRACE_SECONDS
+
+    def _failed(self, exc: psycopg.Error, phase: "Phase") -> StorageError:
+        """Translate, remember, and give up a connection that can no longer be trusted."""
+        self._failure = _storage_error(exc, phase)
+        lost = _failure_of(self._failure) in (
+            FailureClass.DEAD_STREAM,
+            FailureClass.OUTCOME_UNKNOWN,
+        )
+        if lost and self._raw is not None:
+            raw, self._raw = self._raw, None
+            self._pool.discard(raw)
+        return self._failure
 
     def __enter__(self) -> "_Connection":
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> bool:
-        # Through `self.commit()` / `self.rollback()` so each call is recorded in
-        # one place (PRD-018 STORY-002). A rollback that fails while the body is
-        # already raising replaces the body's exception, as `with` always did; the
-        # body's exception stays on `__context__` for `_failure_of()` to read.
         if exc_type is None:
             self.commit()
         else:
             self.rollback()
         return False
 
+    def __del__(self) -> None:
+        # A handle dropped without `with` (a test, a script) must not keep a slot.
+        if getattr(self, "_raw", None) is not None:
+            self.rollback()
+
 
 def get_connection() -> _Connection:
-    """A transaction handle over the process-wide client.
+    """A transaction handle over the process-wide pool. Public: tests and scripts use it."""
+    return _Connection(_shared_pool())
 
-    Public because thirteen test modules open one directly. The signature is
-    unchanged from the `sqlite3` version; only what it hands back moved, and the
-    wrapper above exists so that nothing downstream can tell.
 
-    PRD-018 STORY-002: a failure to obtain the client is labelled `connect`. That
-    covers `libsql.connect` and anything `_proved()` re-raises.
+# --------------------------------------------------------------------------
+# Failures
+# --------------------------------------------------------------------------
+
+# PRD-018 STORY-002 (D2, Section 6.2). The one place that sorts a storage failure
+# into "was anything applied?", and the only one that knows a psycopg type or a
+# SQLSTATE: no module outside `app/db/` learns the driver's failure shape (PRD-007
+# Section 7.2, PRD-018 6.10).
+
+
+class FailureClass(str, Enum):
+    """What a storage failure says about whether the work was applied (PRD 6.2).
+
+    The values are the names logs and `GET /storage/status` use; the first three
+    keep the spelling they had before PostgreSQL because operators read them.
+
+    - `NOT_SENT`: no connection, or none free; nothing ran.
+    - `DEAD_STREAM`: the connection was lost before the COMMIT was sent. The server
+      rolls back a transaction whose client is gone, so nothing was applied.
+    - `OUTCOME_UNKNOWN`: the answer to a COMMIT was lost. It may have been applied.
+    - `ROLLED_BACK`: the server ended the transaction for a reason that is not the
+      statement's: a deadlock, a statement timeout, no memory or disk. Nothing was
+      applied and the connection is fine.
+    - `STATEMENT`: the server refused the statement itself (constraint, missing
+      relation, bad SQL). Never retried, never counts toward the breaker.
     """
-    try:
-        client = _shared_client()
-    except ValueError as exc:
-        _mark_phase(exc, "connect")
-        raise
-    return _Connection(client)
+
+    NOT_SENT = "not_sent"
+    DEAD_STREAM = "dead_stream"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+    ROLLED_BACK = "rolled_back"
+    STATEMENT = "statement"
 
 
-# The driver states both conditions in the exception message and nowhere else.
-# STORY-006 re-verified both patterns against the live endpoint rather than
-# assuming them, and they match libSQL's text unchanged:
-#   Hrana: `stream error: `Error { message: "SQLite error: UNIQUE constraint
-#       failed: users.token_hash", code: "SQLITE_CONSTRAINT" }``
-#   Hrana: `stream error: `Error { message: "SQLite error: no such table:
-#       users", code: "SQLITE_UNKNOWN" }``
-# Matching on the code is not an option: SQLITE_UNKNOWN covers both a missing
-# table and a duplicate column, and SQLITE_CONSTRAINT covers both duplicates.
-#   Hrana: `stream error: `Error { message: "SQLite error: duplicate column
-#       name: pii_detected_input", code: "SQLITE_UNKNOWN" }``
-# The third is the one STORY-007 needs, and it is why the second sentence above
-# is not a footnote: `no such table` and `duplicate column name` arrive under
-# the same SQLITE_UNKNOWN, so only the message separates "another instance
-# already added this column" from "the table is gone".
-_MISSING_RELATION = re.compile(r"no such table: (\w+)")
-_CONSTRAINT = re.compile(r"constraint failed: ([\w.]+)")
-_DUPLICATE_COLUMN = re.compile(r"duplicate column name: (\w+)")
+class StatementKind(str, Enum):
+    """How safe it is to run a unit of work twice (PRD-018 D3, Section 6.3).
 
-# libSQL raises a bare `builtins.ValueError` for every failure -- there is no
-# exception hierarchy to catch, and `libsql.Error` is not what gets raised
-# (STORY-001 §3.5). Every one of them carries this prefix, including a failure
-# to reach the server at all, so it is what separates a driver error from a
-# genuine ValueError raised by our own code, which must not be swallowed.
-_DRIVER_ERROR = "Hrana:"
+    Declared per public function in `database.py`, at its `_unit_of_work()` call;
+    the two audit inserts choose it per call with `_keyed_kind()` (STORY-004).
 
-# PRD-008 STORY-024. The stream is **server-side** state: HRANA_3_SPEC states
-# that HTTP is stateless, so a stream lives on the server and is addressed by a
-# baton the client presents on every request. `libsql-server`'s
-# `hrana/http/stream.rs` returns `StreamExpired` for a handle it has expired and
-# `BatonInvalid` for one it no longer has at all -- which is the same server code
-# a hosted Turso endpoint runs, so this is Hrana's behaviour and not the local
-# container's. Both mean the same thing operationally: no client holding that
-# baton can be talked back into a working stream, and only a new client, which
-# opens one with `baton: null`, recovers.
-#
-#   idle expiry, captured live (PRD-007 STORY-009 report, PRD-008 STORY-014):
-#     Hrana: `api error: `status=400 Bad Request,
-#       body={"message":"The stream has expired due to inactivity","code":"STREAM_EXPIRED"}``
-#   after the server restarts, captured by restarting libSQL under a live
-#   process (STORY-024) -- note the plain-text body, with no JSON and no `code`
-#   field, which is a second reason the classifier reads message text:
-#     Hrana: `api error: `status=400 Bad Request, body=Received an invalid baton``
-#
-# Pinned as literals for the same reason `_MISSING_RELATION` and `_CONSTRAINT`
-# are: libSQL raises a bare `ValueError` and there is no type and no code to
-# branch on (STORY-001 §3.5). Both spellings of the expiry are listed because
-# the message carries the prose and the JSON body carries the code, and a driver
-# that stopped quoting one would still quote the other.
-_DEAD_STREAM = ("stream has expired", "stream_expired", "invalid baton")
-
-
-def _is_dead_stream(message: str) -> bool:
-    """True when the driver is reporting that the server no longer has the stream.
-
-    Deliberately **narrow**, and narrower than the rule the probe in
-    `_shared_client()` applies. This predicate decides whether a *statement*
-    failure should discard the process-wide client, and a statement fails for
-    statement reasons far more often than for connection ones: a
-    `UNIQUE constraint failed` or a `no such table` must leave the client exactly
-    where it is (STORY-024 AC 3), because throwing away a working client on a
-    constraint violation would turn a correctly refused write into a reconnect.
+    - `READ`: changes nothing, so a replay is always safe.
+    - `IDEMPOTENT`: a replay lands the same state (a fixed-value UPDATE, a DELETE,
+      an INSERT whose duplicate is recognised as the first attempt's).
+    - `NON_IDEMPOTENT`: a replay could land the effect twice (a counter increment,
+      an INSERT with no key to recognise it by), so it is retried only when the
+      failure proves the first attempt did not land.
     """
-    haystack = message.lower()
-    return any(marker in haystack for marker in _DEAD_STREAM)
+
+    READ = "read"
+    IDEMPOTENT = "idempotent"
+    NON_IDEMPOTENT = "non_idempotent"
 
 
-def _constraint_of(exc: ValueError) -> Optional[str]:
-    match = _CONSTRAINT.search(str(exc))
-    return match.group(1) if match is not None else None
+#: The calls that reach the server and can therefore fail. A rollback is not one of
+#: them: `_Connection.rollback()` never raises. Nor is a fetch: `execute` has read
+#: the whole result.
+Phase = Literal["connect", "execute", "commit"]
+
+# SQLSTATE classes (PostgreSQL manual, Appendix A).
+#: The connection is over: connection exception, and the operator-intervention codes
+#: that end a session (shutdown, crash, starting up, database dropped, idle).
+_LOST_CONNECTION_CLASS = "08"
+_LOST_CONNECTION = frozenset({"57P01", "57P02", "57P03", "57P04", "57P05", "25P03", "25P04"})
+#: The server gave this transaction up although the statement was fine: transaction
+#: rollback (serialization failure, deadlock), insufficient resources, statement or
+#: lock timeout, a standby that was promoted or demoted, and server-side faults.
+_ROLLED_BACK_CLASSES = ("40", "53", "58", "XX")
+_ROLLED_BACK = frozenset({"57014", "55P03", "25006"})
+#: Another instance added a column, so a plan this connection prepared no longer
+#: matches `SELECT *`. A new connection has no old plans.
+_STALE_PLAN = "0A000"
 
 
-def _is_duplicate_column(exc: StorageError, name: str) -> bool:
-    """True when the driver is reporting that `name` already exists.
+def _classify(exc: psycopg.Error, phase: Phase) -> FailureClass:
+    """Sort a driver failure into a `FailureClass` (PRD-018 D2, Section 6.2).
 
-    Narrow on two counts, both deliberate. It reads a `StorageError` -- the
-    translated type, not the driver's bare `ValueError` -- so a `ValueError`
-    raised by our own code can never reach it. And it requires the driver to
-    name *the column we just tried to add*: a duplicate reported for some other
-    column means the statement that failed was not the one we think, which is a
-    real failure and must reach the caller, as must a permissions problem or an
-    unreachable endpoint.
+    **Pure**: a function of the exception and the phase.
+
+    The phase carries most of the answer. Every statement runs in an explicit
+    transaction, so a failure to `connect` or during `execute` proves nothing was
+    applied, whatever the reason. Only a `commit` can leave the question open, and
+    there **everything not positively known to be a refusal is `OUTCOME_UNKNOWN`**:
+    a miss costs a retry that was skipped, never a replay that should not have
+    happened. A `COMMIT` the client gave up waiting for is the clearest case: the
+    server may still apply it.
+
+    No SQLSTATE means the failure was found by the client: `OperationalError` and
+    `InterfaceError` are the connection, anything else (a value it cannot adapt) is
+    the statement.
     """
-    match = _DUPLICATE_COLUMN.search(str(exc))
-    return match is not None and match.group(1) == name
+    state = exc.sqlstate
+    if phase == "connect":
+        return FailureClass.NOT_SENT
+    if phase == "commit":
+        if state is not None and state[:2] == "40":
+            return FailureClass.ROLLED_BACK
+        if state is not None and state[:2] == "23":
+            return FailureClass.STATEMENT
+        return FailureClass.OUTCOME_UNKNOWN
+    if state is None:
+        lost = isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+        return FailureClass.DEAD_STREAM if lost else FailureClass.STATEMENT
+    if state[:2] == _LOST_CONNECTION_CLASS or state in _LOST_CONNECTION or state == _STALE_PLAN:
+        return FailureClass.DEAD_STREAM
+    if state[:2] in _ROLLED_BACK_CLASSES or state in _ROLLED_BACK:
+        return FailureClass.ROLLED_BACK
+    return FailureClass.STATEMENT
 
 
-# STORY-008. The credential can travel in the URL itself -- a libSQL endpoint
-# accepts `?authToken=...` -- so anything that quotes the URL in a message quotes
-# the token unless it is stripped first. `app/config.py:_scheme_of()` solves the
-# same problem by quoting the scheme alone; the guard needs one segment more,
-# because a message that says "cannot reach the database at libsql://" has not
-# told the operator which database.
-_AUTH_TOKEN_IN_URL = re.compile(r"(auth_?token=)[^&\s\"'`]+", re.IGNORECASE)
+#: What `IntegrityError.constraint` says for each unique constraint: the column, as
+#: callers know it. PostgreSQL names the constraint and not the column.
+_CONSTRAINT_COLUMNS = {
+    "users_pkey": "users.user_id",
+    "idx_users_token_hash": "users.token_hash",
+    "chat_sessions_pkey": "chat_sessions.session_id",
+    "dedup_embeddings_pkey": "dedup_embeddings.audit_id",
+    "idx_audit_logs_write_id": "audit_logs.write_id",
+    "idx_action_decisions_write_id": "action_decisions.write_id",
+}
+
+_MISSING_TABLE = "42P01"
+_RELATION_NAME = re.compile(r'"([^"]+)"')
+
+#: SQLSTATE classes whose primary message names objects, limits and roles but never
+#: a value from a row or the text of the statement.
+_VALUE_FREE_CLASSES = frozenset({"08", "23", "25", "28", "3D", "40", "53", "55", "57", "58"})
+
+
+def _describe(exc: psycopg.Error, phase: Phase) -> str:
+    """What a message may say about a driver failure: no value, no SQL, no credential.
+
+    Built from the parts known to be safe rather than by removing the unsafe ones. The
+    server's DETAIL line quotes the row, a syntax error quotes the statement, a bad
+    cast quotes the parameter and a malformed URL quotes the password, so only the
+    primary message of `_VALUE_FREE_CLASSES` and the text of a connection failure
+    are repeated.
+    """
+    kind = type(exc).__name__.lstrip("_")
+    state = exc.sqlstate
+    detail = ""
+    if state is not None:
+        if state[:2] in _VALUE_FREE_CLASSES or state == _MISSING_TABLE:
+            detail = exc.diag.message_primary or ""
+        kind = f"{state} {kind}"
+    elif isinstance(exc, psycopg.OperationalError):
+        detail = " ".join(str(exc).split())
+    text = f"PostgreSQL {phase} failed: {kind}"
+    return _redacted(f"{text}: {detail}" if detail else text)
+
+
+_FAILURE_ATTRIBUTE = "_db_failure"
+
+
+def _storage_error(exc: psycopg.Error, phase: Phase) -> StorageError:
+    """A driver exception as the `app/db/errors.py` type callers catch.
+
+    The class rides on the error as an attribute, which is also what tells a driver
+    failure from a `StorageError` this module raised itself (`_failure_of`).
+    """
+    failure = _classify(exc, phase)
+    message = _describe(exc, phase)
+    error = StorageError(message)
+    if failure is FailureClass.STATEMENT and exc.sqlstate is not None:
+        if exc.sqlstate[:2] == "23":
+            error = IntegrityError(_constraint_of(exc), message)
+        elif exc.sqlstate == _MISSING_TABLE:
+            named = _RELATION_NAME.search(exc.diag.message_primary or "")
+            error = MissingRelationError(named.group(1) if named else "", message)
+    setattr(error, _FAILURE_ATTRIBUTE, failure)
+    return error
+
+
+def _constraint_of(exc: psycopg.Error) -> Optional[str]:
+    """`table.column` of a refused constraint, or its own name when it has no column."""
+    diag = exc.diag
+    if diag.column_name:
+        return f"{diag.table_name}.{diag.column_name}"
+    return _CONSTRAINT_COLUMNS.get(diag.constraint_name or "", diag.constraint_name)
+
+
+def _failure_of(exc: BaseException) -> Optional[FailureClass]:
+    """The class `_storage_error()` gave `exc`; None for an error of our own."""
+    return getattr(exc, _FAILURE_ATTRIBUTE, None)
+
+
+# STORY-008. The credential travels in the URL itself, so anything that quotes the
+# URL in a message quotes the password unless it is stripped first.
+# `app/config.py:_scheme_of()` solves the same problem by quoting the scheme alone;
+# the guard needs one segment more, because a message that says "cannot reach the
+# database at postgresql://" has not told the operator which database.
 _REDACTED = "***"
 
 
@@ -664,63 +795,49 @@ def _safe_endpoint(url: str) -> str:
     """
     try:
         parts = urlsplit(url.strip())
+        port = parts.port
     except ValueError:
         return "(unparseable DATABASE_URL)"
 
     if not parts.scheme:
         return "(unparseable DATABASE_URL)"
 
-    # `hostname` and `port` are the parsed pieces; `netloc` would carry any
+    # `hostname` and `port` are the parsed pieces; `netloc` would carry the
     # `user:password@` prefix straight into the message.
     host = parts.hostname or ""
     if not host:
         return f"{parts.scheme}://"
-    port = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://{host}{port}"
+    return f"{parts.scheme}://{host}{f':{port}' if port else ''}"
 
 
 def _redacted(message: str) -> str:
-    """Driver text with the credential removed, in both forms it can take.
+    """`message` without the database password, as configured or percent-decoded.
 
-    Belt and braces, deliberately. The driver formats the endpoint into its own
-    `http error:` text, so a token carried in the query string arrives inside a
-    message this module did not compose -- and a token configured through
-    `TURSO_AUTH_TOKEN` can be echoed back by a server that quotes what it was
-    sent. Neither is hypothetical enough to leave to chance: PRD Section 9 says
-    the credential is "never logged, never echoed in error messages", and
-    `tests/test_config.py:178` already treats the in-URL form as a real case.
+    Belt and braces: `_describe()` repeats only text that should not hold it. PRD-007
+    Section 9 says the credential is "never logged, never echoed in error messages",
+    which is too strong to leave to "should not".
     """
-    scrubbed = _AUTH_TOKEN_IN_URL.sub(rf"\1{_REDACTED}", message)
-    token = settings.TURSO_AUTH_TOKEN.strip()
-    if token:
-        scrubbed = scrubbed.replace(token, _REDACTED)
-    return scrubbed
+    try:
+        parts = urlsplit(settings.DATABASE_URL)
+        password = parts.password or parse_qs(parts.query).get("password", [""])[-1]
+    except ValueError:
+        return message
+    for secret in {password, unquote(password)}:
+        if secret:
+            message = message.replace(secret, _REDACTED)
+    return message
 
 
-# The two boot-time failures, told apart by message text for the same reason
-# `_MISSING_RELATION` above is: libSQL raises a bare `ValueError` for everything
-# and the unreachable case carries **no `code:` field at all** (STORY-006's
-# error-surface table), so there is no type and no code to branch on.
-#
-#   unreachable: `Hrana: `http error: error sending request for url
-#       (http://127.0.0.1:1/v2/pipeline): ... Connection refused``  -- verified
-#
-# The auth case is **not** verified against a live Turso: the suite runs against
-# a local libSQL primary, which takes no token and cannot produce a 401, and
-# PRD Section 12 makes "no account needed" non-negotiable for the test
-# infrastructure. These markers are therefore inference, and the fallback below
-# is chosen accordingly. STORY-014's first real deployment is where to confirm
-# them -- if the text differs, add the marker; the failure mode of a miss is a
-# still-legible unreachable message, not a wrong one.
+# What a server says when it answered and refused the login. The SQLSTATE class is 28,
+# but psycopg has no SQLSTATE for a failed connection, only libpq's text, which quotes
+# the server's (`FATAL:  password authentication failed for user "harness"`). A server
+# configured for another language is missed; see `_classify_startup_failure` for why
+# that is the harmless direction.
 _AUTH_MARKERS = (
-    "401",
-    "unauthorized",
-    "authentication",
-    "auth token",
-    "auth_token",
-    "authtoken",
-    "invalid token",
-    "expired token",
+    "authentication failed",
+    "no password supplied",
+    "no pg_hba.conf entry",
+    "is not permitted to log in",
     "permission denied",
 )
 
@@ -729,9 +846,9 @@ def _classify_startup_failure(exc: Exception, endpoint: str) -> StorageError:
     """Which of the two boot-time failures this is, and what to tell an operator.
 
     **Unclassified failures fall to unreachable, never to auth.** The asymmetry
-    is deliberate: telling an operator the endpoint is unreachable when the token
-    was actually rejected costs them one wrong guess before they check the token,
-    while telling them the token was rejected during a real outage sends them to
+    is deliberate: telling an operator the endpoint is unreachable when the password
+    was actually rejected costs them one wrong guess before they check it,
+    while telling them the password was rejected during a real outage sends them to
     rotate a credential that was fine.
     """
     detail = _redacted(str(exc))
@@ -740,10 +857,10 @@ def _classify_startup_failure(exc: Exception, endpoint: str) -> StorageError:
     if any(marker in haystack for marker in _AUTH_MARKERS):
         return DatabaseAuthError(
             endpoint,
-            f"TURSO_AUTH_TOKEN was rejected by the database at {endpoint}. The "
-            "endpoint answered; the credential did not authenticate. Check that "
-            "TURSO_AUTH_TOKEN matches the database named by DATABASE_URL and has "
-            f"not expired. Driver said: {detail}",
+            f"The user or password in DATABASE_URL was rejected by the database at "
+            f"{endpoint}. The server answered; the credential did not authenticate. "
+            "Check both, and that any special character in the password is "
+            f"percent-encoded. Driver said: {detail}",
         )
 
     return DatabaseUnreachableError(
@@ -758,26 +875,24 @@ def _classify_startup_failure(exc: Exception, endpoint: str) -> StorageError:
 def check_database_reachable() -> None:
     """One round trip, at boot, so an unreachable database is not a runtime surprise.
 
-    PRD-007 Section 7.7. `_shared_client()` is lazy -- importing this module
+    PRD-007 Section 7.7. `_shared_pool()` is lazy -- importing this module
     connects to nothing -- so without this the first contact with the database is
     whatever statement happens to run first, and for `insert_audit_log()` that is
     a write the query pipeline treats as fire-and-forget. An audit trail that
     silently stops recording is the failure this exists to prevent.
 
-    Deliberately **not** wrapped in `_translated()`. That helper exists to give
-    operational callers the module's error surface, and it re-raises anything
-    without the `Hrana:` prefix untouched -- correct there, wrong here, where the
-    guard's job is that *every* boot-time failure comes out classified and
-    legible rather than as a raw driver `ValueError`.
-
-    One statement, no transaction, no commit: a read needs neither, and
-    `_Connection.close()` is already a no-op because the client is shared.
+    *Every* boot-time failure comes out classified and legible, whatever raised it.
     """
     endpoint = _safe_endpoint(settings.DATABASE_URL)
     try:
-        get_connection().execute("SELECT 1").fetchone()
+        _select_one()
     except Exception as exc:  # noqa: BLE001 -- every failure is classified below
         raise _classify_startup_failure(exc, endpoint) from exc
+
+
+def _select_one() -> None:
+    with get_connection() as conn:
+        conn.execute("SELECT 1")
 
 
 # Closed vocabulary of `/ready` reasons (PRD-019 Section 7 F1). `check_ready()` never
@@ -799,9 +914,9 @@ class ReadyCheck:
     retry_after_seconds: Optional[int] = None
 
 
-# One probe at a time per process (PRD-019 F1.3). A probe stuck on a blackholed
-# endpoint is abandoned, not cancelled, and keeps the slot until the driver returns,
-# so a stalled database never piles up statements behind `/ready`.
+# One probe at a time per process (PRD-019 F1.3). A probe stuck on a server that
+# stopped answering is abandoned, not cancelled, and keeps the slot until its own
+# timeout, so a stalled database never piles up statements behind `/ready`.
 _ready_lock = threading.Lock()
 _ready_executor: Optional[ThreadPoolExecutor] = None
 _ready_future: Optional[Future] = None
@@ -837,7 +952,7 @@ def check_ready() -> ReadyCheck:
                 return ReadyCheck("database_unreachable", breaker)
             if _ready_executor is None:
                 _ready_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ready-probe")
-            future = _ready_executor.submit(lambda: get_connection().execute("SELECT 1").fetchone())
+            future = _ready_executor.submit(_select_one)
             _ready_future = future
 
         try:
@@ -867,310 +982,31 @@ def _reset_ready_probe_for_tests() -> None:
         _ready_future = None
 
 
-@contextmanager
-def _translated() -> Iterator[None]:
-    """Driver exceptions in, app.db.errors exceptions out.
-
-    The single seam in the codebase where the driver's failure shape is known.
-    STORY-004 wrote this to be rewritten here, and `app/db/errors.py` did not
-    have to change.
-
-    **It invalidates a dead stream, and it does not retry one (STORY-024).** By
-    the time a statement fails, this generator has already yielded: the caller's
-    body has run, possibly inside `_session()`'s open transaction, and a retry
-    from here could replay half of it. A partial transaction replayed is a worse
-    defect than the one STORY-024 fixes, so the recovery is split -- the *retry*
-    lives in `_shared_client()`, before any transaction opens, and what happens
-    here is only that the dead client is dropped so the next call rebuilds. This
-    call still raises `StorageError`, exactly as it did before.
-
-    **The order of the branches is load-bearing.** Constraint and missing-relation
-    are classified first, so a statement-level failure can never reach the
-    dead-stream arm and be reclassified: a `UNIQUE constraint failed` is still an
-    `IntegrityError` and still leaves the client cached (AC 3).
-    """
-    try:
-        yield
-    except ValueError as exc:
-        message = str(exc)
-        if _DRIVER_ERROR not in message:
-            raise
-        constraint = _constraint_of(exc)
-        if constraint is not None:
-            raise IntegrityError(constraint, message) from exc
-        relation = _MISSING_RELATION.search(message)
-        if relation is not None:
-            raise MissingRelationError(relation.group(1), message) from exc
-        if _is_dead_stream(message):
-            _invalidate_client()
-        raise StorageError(message) from exc
-
-
-# PRD-018 STORY-002 (D2, Section 6.2). The one place that sorts a storage failure
-# into "did the statement run?". It lives beside `_translated()` because that is
-# the seam where the driver's failure shape is known (PRD 6.10, PRD-007 §7.2): no
-# module outside `app/db/` learns a driver string. Its caller is `_failure_of()`,
-# which `_unit_of_work()` uses.
-
-
-class FailureClass(str, Enum):
-    """What a storage failure says about whether the statement ran (PRD 6.2).
-
-    The values are the names logs and `storage_status()` use.
-
-    - `NOT_SENT`: the request never reached the server; nothing ran.
-    - `DEAD_STREAM`: the server no longer has the stream; the statement did not
-      run, but the stream must be rebuilt.
-    - `OUTCOME_UNKNOWN`: the request may or may not have been applied.
-    - `STATEMENT`: the server refused the statement itself (constraint, missing
-      relation, duplicate column). Never retried, never counts toward the breaker
-      (6.2 rule 2; wired by STORY-003/005).
-    """
-
-    NOT_SENT = "not_sent"
-    DEAD_STREAM = "dead_stream"
-    OUTCOME_UNKNOWN = "outcome_unknown"
-    STATEMENT = "statement"
-
-
-class StatementKind(str, Enum):
-    """How safe it is to run a unit of work twice (PRD-018 D3, Section 6.3).
-
-    Declared per public function in `database.py`, at its `_unit_of_work()` call;
-    the two audit inserts choose it per call with `_keyed_kind()` (STORY-004).
-
-    - `READ`: changes nothing, so a replay is always safe.
-    - `IDEMPOTENT`: a replay lands the same state (a fixed-value UPDATE, a DELETE,
-      an INSERT whose duplicate is recognised as the first attempt's).
-    - `NON_IDEMPOTENT`: a replay could land the effect twice (a counter increment,
-      an INSERT with no key to recognise it by), so it is retried only when the
-      failure proves the first attempt did not run.
-    """
-
-    READ = "read"
-    IDEMPOTENT = "idempotent"
-    NON_IDEMPOTENT = "non_idempotent"
-
-
-Phase = Literal[
-    "connect", "execute", "fetchone", "fetchall", "fetchmany", "commit", "rollback"
-]
-# `fetchmany` is added to the story's six names because `_Cursor.fetchmany` is a
-# driver call too, and an unrecorded call would classify with phase `None`.
-_PHASES: tuple[str, ...] = (
-    "connect",
-    "execute",
-    "fetchone",
-    "fetchall",
-    "fetchmany",
-    "commit",
-    "rollback",
+# PRD-018 D3, Section 6.3: which classes each kind may be retried on. In all but
+# `OUTCOME_UNKNOWN` nothing was applied, so a replay cannot repeat an effect.
+_NOTHING_APPLIED = frozenset(
+    {FailureClass.NOT_SENT, FailureClass.DEAD_STREAM, FailureClass.ROLLED_BACK}
 )
-_PHASE_ATTRIBUTE = "_db_phase"
-
-
-def _mark_phase(exc: BaseException, phase: Phase) -> None:
-    """Label a driver exception with the call that raised it. First mark wins.
-
-    The innermost (true) call is kept if the same object ever crosses two
-    recording sites. The attribute is the **only** change: type, message, `args`
-    and identity stay as raised, so `_translated()` and `_is_dead_stream()` behave
-    as before (PRD 6.2 last bullet; the PRD-014 `_RecordedClient` same-object rule).
-    """
-    if getattr(exc, _PHASE_ATTRIBUTE, None) is None:
-        setattr(exc, _PHASE_ATTRIBUTE, phase)
-
-
-def _phase_of(exc: BaseException) -> Optional[str]:
-    """The phase `_mark_phase` recorded on `exc`, or on its `__cause__`, else `None`.
-
-    `_translated()` raises `... from exc` in all three arms, so the label on the
-    driver's own exception is reachable from the translated one without changing
-    `_translated()` (D1). A thread-local was rejected: it goes stale on the happy
-    path and can disagree with the exception being classified when
-    `_translated()` nests (`find_user_by_token_hash`) or workers share the client.
-    `None` means "not raised through the wrapper" (a test proxy, a raw client).
-    """
-    phase = getattr(exc, _PHASE_ATTRIBUTE, None)
-    if phase is None and exc.__cause__ is not None:
-        phase = getattr(exc.__cause__, _PHASE_ATTRIBUTE, None)
-    return phase
-
-
-# Lower-case, matched against `message.lower()`. Today's text, captured by
-# STORY-001 (spike row F1), surfaces on `execute` because the client is lazy:
-#   Hrana: `http error: `error trying to connect: tcp connect error: ...``
-# and the older spelling (`tests/test_db.py`, `tests/test_db_isolation_harness.py`):
-#   Hrana: `api error: `error sending request for url (...): client error
-#       (Connect): tcp connect error: ... (os error 10060)``
-# `os error 110` / `10060` / `10061` / `111` all share the `tcp connect error`
-# tail. `error sending request` alone is deliberately **not** a marker: it is
-# reqwest's generic prefix for any request-level failure, including a connection
-# reset after the request was written, and reading it as "never sent" would allow
-# a non-idempotent replay, the miss 6.2's first rule forbids.
-_CONNECT_FAILURE = ("tcp connect error", "client error (connect)")
-
-
-def _classify(exc: BaseException, phase: Optional[str]) -> FailureClass:
-    """Sort a storage failure into a `FailureClass` (PRD-018 D2, Section 6.2).
-
-    **Pure**: a function of the exception and the phase. No I/O, no settings, no
-    client, no logging. Its caller is `_failure_of()`, which `_unit_of_work()`
-    uses. It reads `str(exc)`, so the driver's `ValueError` and the
-    translated `StorageError` classify alike.
-
-    **Unrecognised text is `OUTCOME_UNKNOWN`, never `NOT_SENT`**: a miss costs a
-    retry that was skipped, never a replay that should not have happened. This
-    includes the 503 / 404 restart-window texts (spike Recommendation 3),
-    `SQLITE_BUSY` and any unrecognised `Hrana:` text.
-
-    **The order is load-bearing**, as in `_translated()`: statement first, so a
-    constraint can never be read as infrastructure.
-
-    **A dead stream on `commit` is `NOT_SENT`.** Orchestrator decision of
-    2026-11-17, PRD 6.2 amended, spike Verdict V1: DML is not durable before
-    `commit()`, and `commit()` with no open transaction is a local no-op, so a
-    commit-phase dead stream always means an open transaction that was lost
-    (9/9 captures left nothing landed). A reset, a timeout or unrecognised text on
-    `commit` stays `OUTCOME_UNKNOWN`. A dead stream on `rollback` is `DEAD_STREAM`
-    (spike row 9): there is nothing to replay. `phase=None` is safe because only
-    the `commit` rule reads the phase.
-    """
-    if isinstance(exc, (IntegrityError, MissingRelationError)):
-        return FailureClass.STATEMENT
-    message = str(exc)
-    if (
-        _CONSTRAINT.search(message)
-        or _MISSING_RELATION.search(message)
-        or _DUPLICATE_COLUMN.search(message)
-    ):
-        return FailureClass.STATEMENT
-    if any(marker in message.lower() for marker in _CONNECT_FAILURE):
-        return FailureClass.NOT_SENT
-    if _is_dead_stream(message):
-        if phase == "commit":
-            return FailureClass.NOT_SENT
-        return FailureClass.DEAD_STREAM
-    return FailureClass.OUTCOME_UNKNOWN
-
-
-# Rank of a failure from "least pessimistic" to "most": what `_failure_of()` takes
-# when a rollback masks the body's own error. `STATEMENT` is on top because "never
-# retried" is the safe end of the scale.
-_FAILURE_RANK = {
-    FailureClass.NOT_SENT: 0,
-    FailureClass.DEAD_STREAM: 1,
-    FailureClass.OUTCOME_UNKNOWN: 2,
-    FailureClass.STATEMENT: 3,
-}
-
-
-def _failure_of(exc: BaseException) -> tuple[FailureClass, Optional[str]]:
-    """The class and phase `_unit_of_work()` decides on (PRD-018 D3, Section 6.2).
-
-    **The open rule STORY-002 left for this story.** `_Connection.__exit__` rolls
-    back when the body raised, and a rollback that fails replaces the body's
-    exception (the body's stays on `__context__`). A dead stream makes exactly
-    that happen: the body's real failure, say an `OUTCOME_UNKNOWN` mid-write, would
-    be read as the rollback's baton text and look like a harmless `DEAD_STREAM`,
-    which a `NON_IDEMPOTENT` unit would then replay. So when the phase is
-    `rollback` the body's failure is classified too, and **the more pessimistic of
-    the two wins**: `NOT_SENT` < `DEAD_STREAM` < `OUTCOME_UNKNOWN` < `STATEMENT`.
-
-    A tie goes to the body, so its phase decides `NON_IDEMPOTENT`'s "`DEAD_STREAM`
-    on `execute` only". A body exception that is not a storage failure (our own
-    `KeyError` mid-block) proves nothing about what the server did, so it counts
-    as `OUTCOME_UNKNOWN`. The exception that propagates is unchanged: this only
-    reads, it never replaces.
-
-    Pure: a function of the exception chain. It lives beside `_classify()` because
-    it is the same knowledge (PRD 6.10).
-    """
-    phase = _phase_of(exc)
-    result = (_classify(exc, phase), phase)
-    if phase != "rollback":
-        return result
-    driver = exc.__cause__ if exc.__cause__ is not None else exc
-    body = driver.__context__
-    if body is None:
-        return result
-    if isinstance(body, StorageError) or (
-        isinstance(body, ValueError) and _DRIVER_ERROR in str(body)
-    ):
-        body_phase = _phase_of(body)
-        body_result = (_classify(body, body_phase), body_phase)
-    else:
-        body_result = (FailureClass.OUTCOME_UNKNOWN, None)
-    if _FAILURE_RANK[result[0]] > _FAILURE_RANK[body_result[0]]:
-        return result
-    return body_result
-
-
-# PRD-018 D3, Section 6.3: which classes each kind may be retried on.
-# `NOT_SENT` covers a dead stream on `commit` too (orchestrator decision, PRD 6.2
-# as amended): so a `NON_IDEMPOTENT` unit is retried after one.
 _RETRIED_ON: Mapping[StatementKind, frozenset[FailureClass]] = {
-    StatementKind.READ: frozenset(
-        {
-            FailureClass.NOT_SENT,
-            FailureClass.DEAD_STREAM,
-            FailureClass.OUTCOME_UNKNOWN,
-        }
-    ),
-    StatementKind.IDEMPOTENT: frozenset(
-        {
-            FailureClass.NOT_SENT,
-            FailureClass.DEAD_STREAM,
-            FailureClass.OUTCOME_UNKNOWN,
-        }
-    ),
-    StatementKind.NON_IDEMPOTENT: frozenset(
-        {FailureClass.NOT_SENT, FailureClass.DEAD_STREAM}
-    ),
+    StatementKind.READ: _NOTHING_APPLIED | {FailureClass.OUTCOME_UNKNOWN},
+    StatementKind.IDEMPOTENT: _NOTHING_APPLIED | {FailureClass.OUTCOME_UNKNOWN},
+    StatementKind.NON_IDEMPOTENT: _NOTHING_APPLIED,
 }
 
 
-def _retryable(
-    kind: StatementKind, failure: FailureClass, phase: Optional[str]
-) -> bool:
+def _retryable(kind: StatementKind, failure: FailureClass) -> bool:
     """Whether a unit of this kind may be run again after this failure (D3).
 
     Pure. `STATEMENT` is never retried (the server refused the statement; running
     it again refuses it again). `OUTCOME_UNKNOWN` is retried only when a replay is
-    harmless. A `DEAD_STREAM` on a `NON_IDEMPOTENT` unit is proof the statement did
-    not run only when it arrived on `execute`: one on a fetch says the statement
-    was accepted and its answer was lost.
+    harmless.
     """
-    if failure not in _RETRIED_ON[kind]:
-        return False
-    if kind is StatementKind.NON_IDEMPOTENT and failure is FailureClass.DEAD_STREAM:
-        return phase == "execute"
-    return True
-
-
-# SQLite's only statement-echoing form in an error is `near "<token>"` on a syntax
-# error; the infrastructure texts quote no SQL and no parameters (spike captures).
-_STATEMENT_ECHO = re.compile(r'near\s+\\?"[^"\\]*\\?"')
+    return failure in _RETRIED_ON[kind]
 
 
 def _retry_detail(exc: BaseException) -> str:
-    """The failure text for a retry log line: credential-free, no echoed SQL, short."""
-    text = _STATEMENT_ECHO.sub('near "<elided>"', _redacted(str(exc)))
-    return text[:500]
-
-
-@contextmanager
-def _session() -> Iterator[_Connection]:
-    """`with get_connection() as conn:` plus translation.
-
-    Same commit-on-success, rollback-on-exception, do-not-close semantics as the
-    block it replaces -- `with sqlite3.Connection` was a transaction, not a
-    closing context manager, and `_Connection` keeps that meaning.
-    """
-    with _translated():
-        conn = get_connection()
-        with conn:
-            yield conn
+    """The failure text for a log line: credential-free, no SQL, no values, short."""
+    return _redacted(str(exc))[:500]
 
 
 _T = TypeVar("_T")
@@ -1179,45 +1015,37 @@ _T = TypeVar("_T")
 def _unit_of_work(
     name: str, kind: StatementKind, fn: Callable[[_Connection], _T]
 ) -> _T:
-    """Run `fn(conn)` in a fresh `_session()`, again if the failure proves that is safe.
+    """Run `fn(conn)` in one transaction, again if the failure proves that is safe.
 
-    **The retry boundary of PRD-018 D1.** One attempt is one `_session()`: a new
-    `get_connection()`, a new transaction, and `fn` run from its first statement.
-    `_translated()` stays the inner seam that translates and drops a dead stream;
-    it never retries, because from inside it a replay could repeat half a
-    transaction. This is the only place a retry exists.
+    **The retry boundary of PRD-018 D1.** One attempt is one `get_connection()`
+    block: one connection, one transaction, and `fn` run from its first statement.
+    `_Connection` translates a failure and gives up a lost connection; it never
+    retries, because from inside it a replay could repeat half a transaction. This
+    is the only place a retry exists.
 
-    **What is retried is decided by `_retryable(kind, class, phase)` (D3).** The
-    failure is classified by `_failure_of()`, which also resolves a rollback that
-    masked the body's own error. `STATEMENT` failures, and `OUTCOME_UNKNOWN` on a
-    `NON_IDEMPOTENT` unit, raise on the first attempt with the exception they
-    always raised. Anything that is not a driver failure (our own `StorageError`
-    such as `append_chat_message`'s ownership refusal, a `ValueError`, a
-    `KeyError`) passes through untouched and unclassified, exactly as
-    `_translated()` treats a non-driver `ValueError`.
-
-    **A fresh client for every infrastructure failure**, not only a dead stream:
-    `_translated()` already dropped that one, and `NOT_SENT` / `OUTCOME_UNKNOWN`
-    leave a client that may be half-dead. It is dropped here, with an identity
-    guard so a client another thread already rebuilt is kept, and never inside
-    `_translated()` (D1).
+    **What is retried is decided by `_retryable(kind, class)` (D3).** `STATEMENT`
+    failures, and `OUTCOME_UNKNOWN` on a `NON_IDEMPOTENT` unit, raise on the first
+    attempt. Anything that is not a driver failure (our own `StorageError` such as
+    `append_chat_message`'s ownership refusal, a `ValueError`, a `KeyError`) passes
+    through untouched and unclassified.
 
     **Budget (D5).** At most `_RETRY_MAX_ATTEMPTS` runs, full-jitter waits, and no
     attempt *started* more than `_RETRY_START_DEADLINE_SECONDS` after the first.
-    The deadline cannot cut a call that is already running (there is no driver
-    read timeout, spike F3a/Q3); it only refuses to begin another after a stall.
-    The last attempt's exception is what propagates as the `__cause__` of a
-    `StorageUnavailableError` carrying its message (see Breaker). The start check projects `now + delay`, so the loop never
-    sleeps into a start it would then refuse.
+    The deadline cannot cut a call that is already running; the connect and
+    statement timeouts do that. The start check projects `now + delay`, so the loop
+    never sleeps into a start it would then refuse. The last attempt's exception is
+    what propagates, as the `__cause__` of a `StorageUnavailableError` carrying its
+    message (see Breaker).
 
     **`fn` must be re-runnable.** Nothing it holds may survive an attempt: values
     that must be the same on every attempt (an id, a timestamp) are minted by the
     caller *before* the unit, and anything accumulated (ids, counts) is created
-    inside `fn`.
+    inside `fn`. A deadlock or a serialization failure makes a second run ordinary,
+    not only an outage.
 
     **Logs (AC 5).** One INFO line per retry. One WARNING when a retryable failure
     runs out of budget, and one when an infrastructure failure is refused a retry
-    (`retry refused`: e.g. `NON_IDEMPOTENT` on `OUTCOME_UNKNOWN`). `STATEMENT`
+    (`retry refused`: `NON_IDEMPOTENT` on `OUTCOME_UNKNOWN`). `STATEMENT`
     failures and our own `StorageError`s log nothing. The text goes through
     `_retry_detail()`: credential-free, no SQL, no parameters. Each retry and
     each final infrastructure failure also bumps a `storage_counters` count
@@ -1225,7 +1053,7 @@ def _unit_of_work(
     retries included).
 
     **Breaker (D6, D7).** `_storage_breaker.before()` runs first: open means a
-    `StorageUnavailableError` with no client touched. One `record_failure()` per
+    `StorageUnavailableError` with no connection touched. One `record_failure()` per
     *operation* whose final failure is an infrastructure class -- retry budget
     exhausted **or** a retry refused, counted once, never per attempt -- and one
     `record_success()` otherwise. `STATEMENT` failures and our own errors leave
@@ -1249,19 +1077,15 @@ def _unit_of_work(
     first_started = _retry_clock()
     attempt = 1
     while True:
-        stale = None
         try:
-            with _session() as conn:
-                # `getattr`: a test may install a proxy with no `_client`.
-                stale = getattr(conn, "_client", None)
+            with get_connection() as conn:
                 result = fn(conn)
         except StorageError as exc:
-            if _DRIVER_ERROR not in str(exc):
+            failure = _failure_of(exc)
+            if failure is None:
                 raise
-            failure, phase = _failure_of(exc)
             if failure is not FailureClass.STATEMENT:
-                _invalidate_client(stale)
-                if _retryable(kind, failure, phase):
+                if _retryable(kind, failure):
                     delay: Optional[float] = None
                     reason: Optional[str] = None
                     if attempt >= _RETRY_MAX_ATTEMPTS:
@@ -1347,10 +1171,10 @@ class StorageStatus:
 def storage_status() -> StorageStatus:
     """Breaker, journal and counters of this process (PRD-018 F8, D16).
 
-    **Zero driver calls and never `_client_lock`**: it reads only in-memory state
+    **Zero driver calls and never the pool**: it reads only in-memory state
     (the breaker's lock, the journal's mutex, the drainer's lock and the counter
-    lock, none held across a driver call), so it answers during a 21 s stall
-    and while the breaker is open. Never raises.
+    lock, none held across a driver call), so it answers while the database is
+    stalled and while the breaker is open. Never raises.
 
     `draining` is true iff the drainer thread runs AND the breaker is closed AND
     some entry is not held back: while the breaker is open the drainer idles, and
@@ -1399,6 +1223,64 @@ def storage_status() -> StorageStatus:
     )
 
 
+# The advisory lock `init_db()` holds: an arbitrary number, the same in every instance.
+_SCHEMA_LOCK = 0x6861726E657373
+_SCHEMA_TIMEOUT_SECONDS = 600.0
+
+#: Table, its CREATE, the columns added since, and its indexes by name. In the order
+#: `init_db()` runs them.
+_SCHEMA: tuple[tuple[str, str, Mapping[str, str], Mapping[str, str]], ...] = (
+    (
+        "audit_logs",
+        CREATE_AUDIT_LOGS_TABLE,
+        AUDIT_LOGS_ADDED_COLUMNS,
+        {
+            "idx_audit_logs_dedup": CREATE_AUDIT_LOGS_DEDUP_INDEX,
+            "idx_audit_logs_write_id": CREATE_AUDIT_LOGS_WRITE_ID_INDEX,
+        },
+    ),
+    (
+        "users",
+        CREATE_USERS_TABLE,
+        USERS_ADDED_COLUMNS,
+        {"idx_users_token_hash": CREATE_USERS_TOKEN_HASH_INDEX},
+    ),
+    (
+        "chat_sessions",
+        CREATE_CHAT_SESSIONS_TABLE,
+        {},
+        {"idx_chat_sessions_user_updated": CREATE_CHAT_SESSIONS_USER_INDEX},
+    ),
+    (
+        "chat_messages",
+        CREATE_CHAT_MESSAGES_TABLE,
+        CHAT_MESSAGES_ADDED_COLUMNS,
+        {"idx_chat_messages_session_id": CREATE_CHAT_MESSAGES_SESSION_INDEX},
+    ),
+    ("usage_daily", CREATE_USAGE_DAILY_TABLE, {}, {}),
+    (
+        "action_decisions",
+        CREATE_ACTION_DECISIONS_TABLE,
+        ACTION_DECISIONS_ADDED_COLUMNS,
+        {
+            "idx_action_decisions_user_ts": CREATE_ACTION_DECISIONS_USER_TS_INDEX,
+            "idx_action_decisions_audit": CREATE_ACTION_DECISIONS_AUDIT_INDEX,
+            "idx_action_decisions_write_id": CREATE_ACTION_DECISIONS_WRITE_ID_INDEX,
+            "idx_action_decisions_link": CREATE_ACTION_DECISIONS_LINK_INDEX,
+        },
+    ),
+    (
+        "dedup_embeddings",
+        CREATE_DEDUP_EMBEDDINGS_TABLE,
+        {},
+        {
+            "idx_dedup_embeddings_scope": CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
+            "idx_dedup_embeddings_ts": CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
+        },
+    ),
+)
+
+
 def init_db() -> None:
     """Create or migrate the schema -- and, first, prove the database answers.
 
@@ -1415,199 +1297,114 @@ def init_db() -> None:
     reachable database. See the setting's comment in `app/config.py` for why it
     gates the schema work too and not just the probe.
 
-    **One `_session()` block builds the whole schema** -- `audit_logs`, `users`
-    and, since PRD-008 STORY-003, the two transcript tables and their indexes.
-    One block is one transaction on one connection, so a boot either lands the
-    whole shape or none of it, and the added statements cost no extra round
-    trip. PRD-008 Risk 7 is about exactly that cost: this function runs at
-    import time on every Reflex hot reload, and what the transcript tables add
-    there is four `CREATE ... IF NOT EXISTS` no-ops, idempotent by construction.
-    The one thing PRD-008 adds that is *not* idempotent by construction is a
-    column, `audit_logs.session_id`, and it needed no new code here -- it rides
-    `_add_missing_columns()` below, which iterates the mapping it was already
-    iterating.
+    **One transaction builds the whole schema.** DDL is transactional in PostgreSQL,
+    so a boot lands the whole shape or none of it.
 
-    PRD-009 STORY-002 adds one more column, `audit_logs.dedup_key`, on the same
-    path and with no new code in `_add_missing_columns()` either. It also adds
-    the first index on `audit_logs`, and that is the one statement in this block
-    whose position is load-bearing: on a database created before PRD-009 the
-    column does not exist until `_add_missing_columns()` has run, and an index
-    on a missing column fails the boot. So it sits on the line after. In steady
-    state it is one more `CREATE INDEX IF NOT EXISTS` no-op.
+    **One instance at a time.** `CREATE TABLE IF NOT EXISTS` is not safe against
+    itself: two instances booting together both find no table, both create it, and
+    the loser dies on a duplicate key in `pg_type`. This function runs at import
+    time, so that is a container that does not boot. The advisory lock makes the
+    second instance wait for the first one's commit, after which it finds nothing to
+    do. The lock ends with the transaction, so a killed instance cannot keep it.
 
-    PRD-010 STORY-010 adds `chat_messages.history_trimmed`, which makes
-    `chat_messages` the second table to need a column convergence. So
-    `_add_missing_columns()` now takes the table and the mapping to apply and is
-    called twice from this block, once per table -- the same guarantee run
-    again, not a second mechanism. The `chat_messages` pass sits **after**
-    `CREATE_CHAT_MESSAGES_TABLE`, and that position is load-bearing the way the
-    dedup index's is, for the opposite reason: on a fresh database the table
-    does not exist until that CREATE, and `PRAGMA table_info` against a missing
-    table reports no columns, which is indistinguishable from a table missing
-    every column -- so a pass placed earlier would try to ALTER a table that is
-    not there. In steady state it costs one more `PRAGMA table_info` and issues
-    no `ALTER`.
+    **In steady state it issues no DDL.** It runs on every start and every Reflex hot
+    reload, while other instances serve traffic, and even a `CREATE INDEX IF NOT
+    EXISTS` that has nothing to create locks its table against writes first. So the
+    catalog is read once and only what is missing is issued. When something *is*
+    missing on a large table, that statement may take long; the transaction gets
+    `_SCHEMA_TIMEOUT_SECONDS` instead of the normal statement timeout.
 
-    PRD-011 STORY-009 adds `audit_logs.pattern_role` and
-    `audit_logs.pattern_action` on the `session_id`/`dedup_key` path, with no
-    new code here: both are nullable with no default, and neither is indexed.
-
-    PRD-012 STORY-011 adds `audit_logs.profile` on the same path, again with
-    no new code here: nullable, no default, no backfill, not indexed.
-
-    PRD-013 STORY-002 adds eight `audit_logs` columns on the same path, again
-    with no new code here. Six are nullable with no default and no backfill.
-    `streamed` and `has_tool_calls` are `NOT NULL DEFAULT 0`, which `ADD
-    COLUMN` accepts because the default is non-NULL. None is indexed.
-
-    PRD-013 STORY-008 makes `users` the third table on this path, for the
-    per-user limit overrides `token_budget_daily` and `requests_per_minute`.
-    The pass sits **after** `CREATE_USERS_TABLE` for the reason the
-    `chat_messages` pass gives: on a fresh database there is no table to
-    interrogate until that CREATE. Both columns are nullable with no default,
-    so every existing user reads NULL -- "use the role's limit".
-
-    PRD-013 STORY-009 adds `usage_daily`, a new table, so it arrives by CREATE
-    alone with no added-columns mapping. In steady state it is one more
-    `CREATE ... IF NOT EXISTS` no-op in the same transaction. Its position is
-    not load-bearing: no other statement in this block reads it.
-
-    PRD-016 STORY-015 adds `action_decisions` and its two indexes (Section
-    6.10, D8), a new table, so it too arrives by CREATE alone with no
-    added-columns mapping and alters no existing table. No other statement in
-    this block reads it, so its position is not load-bearing; the indexes
-    follow their table, as every index here does.
-
-    PRD-018 STORY-004 adds `write_id` to `audit_logs` and `action_decisions`
-    (D4). The `audit_logs` UNIQUE index sits after that table's pass, for the
-    dedup index's reason: on an older database the column does not exist until
-    the pass adds it. The `action_decisions` pass sits after its CREATE, for the
-    `chat_messages` pass's reason, which makes it the fourth table on this path.
-    In steady state the cost is one more `PRAGMA table_info` and two
-    `CREATE INDEX IF NOT EXISTS` no-ops.
-
-    PRD-024 STORY-004 adds `dedup_embeddings` and its two indexes (Section 4,
-    D5), a new table, so it arrives by CREATE alone with no added-columns
-    mapping, and `audit_logs.semantic_outcome`, `semantic_match_id` and
-    `semantic_similarity` ride the existing `audit_logs` pass: nullable, no
-    default, no backfill, not indexed. No other statement in this block reads
-    the new table, so its position is not load-bearing. In steady state the
-    cost is three more `CREATE ... IF NOT EXISTS` no-ops.
+    **Order.** Each table's CREATE, then its added columns, then its indexes: on a
+    database from before a column existed, an index on that column fails until the
+    column does. The added columns are the mappings in `app/db/models.py`, each
+    nullable or with a default, so existing rows are not rewritten.
 
     PRD-024 STORY-005 ends the block with the `dedup_embeddings` retention
     (D5, F5, T6): with `DUPLICATE_SEMANTIC_MODE` off, `DELETE FROM
     dedup_embeddings` empties the table; otherwise a global sweep deletes rows
-    older than `_DEDUP_EMBEDDING_RETENTION`. It rides the same session and the
+    older than `_DEDUP_EMBEDDING_RETENTION`. It rides the same transaction and the
     same `DB_BOOTSTRAP_ENABLED` gate, and the off path reads no clock.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
 
     check_database_reachable()
-    with _session() as conn:
-        conn.execute(CREATE_AUDIT_LOGS_TABLE)
-        _add_missing_columns(conn, "audit_logs", AUDIT_LOGS_ADDED_COLUMNS)
-        conn.execute(CREATE_AUDIT_LOGS_DEDUP_INDEX)
-        conn.execute(CREATE_AUDIT_LOGS_WRITE_ID_INDEX)  # after the pass: the column may be new
-        conn.execute(CREATE_USERS_TABLE)
-        _add_missing_columns(conn, "users", USERS_ADDED_COLUMNS)
-        conn.execute(CREATE_USERS_TOKEN_HASH_INDEX)
-        conn.execute(CREATE_CHAT_SESSIONS_TABLE)
-        conn.execute(CREATE_CHAT_SESSIONS_USER_INDEX)
-        conn.execute(CREATE_CHAT_MESSAGES_TABLE)
-        _add_missing_columns(conn, "chat_messages", CHAT_MESSAGES_ADDED_COLUMNS)
-        conn.execute(CREATE_CHAT_MESSAGES_SESSION_INDEX)
-        conn.execute(CREATE_USAGE_DAILY_TABLE)
-        conn.execute(CREATE_ACTION_DECISIONS_TABLE)
-        _add_missing_columns(conn, "action_decisions", ACTION_DECISIONS_ADDED_COLUMNS)
-        conn.execute(CREATE_ACTION_DECISIONS_USER_TS_INDEX)
-        conn.execute(CREATE_ACTION_DECISIONS_AUDIT_INDEX)
-        conn.execute(CREATE_ACTION_DECISIONS_WRITE_ID_INDEX)
-        # PRD-023 STORY-008: after the added-columns pass (it indexes a new column).
-        conn.execute(CREATE_ACTION_DECISIONS_LINK_INDEX)
-        # PRD-024 STORY-004: a new table by CREATE alone, indexes after it.
-        conn.execute(CREATE_DEDUP_EMBEDDINGS_TABLE)
-        conn.execute(CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX)
-        conn.execute(CREATE_DEDUP_EMBEDDINGS_TS_INDEX)
+    with get_connection() as conn:
+        conn.allow(_SCHEMA_TIMEOUT_SECONDS)
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
+        existing = _existing_schema(conn)
+        for table, create, added_columns, indexes in _SCHEMA:
+            if table not in existing:
+                conn.execute(create)
+            _add_missing_columns(conn, table, added_columns)
+            for index, create_index in indexes.items():
+                if index not in existing:
+                    conn.execute(create_index)
         # PRD-024 STORY-005 (D5, F5, T6): retention at boot. Off purges the
         # whole table, so a deployment that turns the feature off keeps no
         # embeddings of users' prompts; any other mode sweeps by age across
-        # all users. Both are idempotent, so two instances booting at once
-        # are harmless.
+        # all users.
         if settings.DUPLICATE_SEMANTIC_MODE == "off":
             conn.execute("DELETE FROM dedup_embeddings")
         else:
             cutoff = (
                 datetime.now(timezone.utc) - _DEDUP_EMBEDDING_RETENTION
             ).strftime(_TIMESTAMP_FORMAT)
+            # SKIP LOCKED: a row another instance is pruning at this moment is going
+            # away anyway, and waiting for it could deadlock with that prune, which
+            # here would be a container that does not boot.
             conn.execute(
-                "DELETE FROM dedup_embeddings WHERE timestamp < ?", (cutoff,)
+                "DELETE FROM dedup_embeddings WHERE audit_id IN ("
+                "SELECT audit_id FROM dedup_embeddings WHERE timestamp < %s"
+                " FOR UPDATE SKIP LOCKED)",
+                (cutoff,),
             )
 
 
+def _existing_schema(conn: _Connection) -> set[str]:
+    """The names of this schema's tables and indexes. Both share one namespace."""
+    rows = conn.execute(
+        "SELECT relname FROM pg_class "
+        "WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'p', 'i')"
+    )
+    return {row["relname"] for row in rows}
+
+
 def _add_missing_columns(
-    conn: _Connection, table: str, columns: dict[str, str]
+    conn: _Connection, table: str, columns: Mapping[str, str]
 ) -> None:
     """Brings a pre-existing `table` up to the current schema.
 
-    Additive only: existing rows keep their data and take the column default.
-    That constraint is unchanged; what STORY-007 adds is convergence.
-
-    **The read and the write are not atomic, and cannot be made so.**
-    `ALTER TABLE ADD COLUMN` has no `IF NOT EXISTS` form, so this is the one
-    non-idempotent step in `init_db()` -- the rest is `CREATE ... IF NOT EXISTS`
-    by construction. Against a shared database, N instances booting together can
-    all read the same missing column and all try to add it, and every loser gets
-    `duplicate column name`. Since `init_db()` runs at import time
-    (`chat_ui/chat_ui/chat_ui.py`, `app/main.py`), that is a container that will
-    not boot. So the loser treats that one condition as success and converges.
-
-    Two things this deliberately does not do. It does not drop the pre-check:
-    the guard is what makes a steady-state boot issue no `ALTER` at all, which
-    `test_init_db_issues_no_alter_when_schema_is_current` asserts and which
-    matters because `init_db()` re-runs on every Reflex hot reload. And it does
-    not catch broadly -- `_is_duplicate_column()` requires the driver to name
-    the column being added, so a permissions failure, an unreachable endpoint or
-    a locked database still propagates. Swallowing those would hide a broken
-    migration behind a healthy-looking boot.
-
-    The `_translated()` here is not redundant with the one in `_session()`.
-    That one converts on the way out of the *whole* block, so a statement
-    failing mid-block arrives as the driver's bare `ValueError`; wrapping the
-    single `ALTER` is what lets this decide on `app/db/errors.py`'s types rather
-    than on the driver's. A re-raised `StorageError` is not a `ValueError`, so
-    it passes back out through `_session()` untouched rather than being parsed
-    twice.
-
-    **PRD-010 STORY-010 made the table and the mapping parameters**, because
-    `chat_messages.history_trimmed` needs exactly the convergence above and
-    nothing about it is audit-specific. Four calls rather than one loop over a
-    list of tables: `init_db()` has to run the passes at different points in its
-    block -- `audit_logs` before `CREATE_AUDIT_LOGS_DEDUP_INDEX`, which reads a
-    migrated column, and `chat_messages` and `action_decisions` (PRD-018
-    STORY-004) after their CREATE, without which there is no table to
-    interrogate on a fresh database. The body
-    is unchanged: the same pre-check, the same single tolerated failure, the
-    same `PRAGMA` read per table.
+    Additive only: existing rows keep their data and take the column default. The
+    read and the write are safe together because `init_db()` holds the schema lock.
+    The pre-check is what makes a steady-state boot issue no `ALTER`, which would
+    lock the table against everyone; `IF NOT EXISTS` is for a column someone added
+    by hand in between.
     """
-    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if not columns:
+        return
+    existing = {
+        row["attname"]
+        for row in conn.execute(
+            "SELECT attname FROM pg_attribute "
+            "WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped",
+            (table,),
+        )
+    }
     for name, ddl in columns.items():
-        if name in existing:
-            continue
-        try:
-            with _translated():
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-        except StorageError as exc:
-            if not _is_duplicate_column(exc, name):
-                raise
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {ddl}")
 
 
 # Appended to a keyed insert (PRD-018 D4, STORY-004). `DO NOTHING` makes a replay
 # of a landed write a no-op rather than a second row; `RETURNING id` hands back
 # the new row's id on the healthy path in the same round trip as the INSERT. On
 # a conflict `RETURNING` yields no row, and the caller falls back to one
-# `SELECT id ... WHERE write_id = ?` (orchestrator decision, STORY-004).
+# `SELECT id ... WHERE write_id = %s` (orchestrator decision, STORY-004).
 _ON_WRITE_ID_CONFLICT = " ON CONFLICT(write_id) DO NOTHING RETURNING id"
+
+# Appended to an insert with no key to conflict on.
+_RETURNING_ID = " RETURNING id"
 
 _INSERT_AUDIT_LOG_SQL = """
             INSERT INTO audit_logs (
@@ -1627,9 +1424,9 @@ _INSERT_AUDIT_LOG_SQL = """
                 request_id, attempt, route_model, fallback_reason,
                 skipped_providers, cache_read_tokens, cache_write_tokens,
                 semantic_outcome, semantic_match_id, semantic_similarity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -1648,22 +1445,22 @@ def _keyed_kind(write_ids: Sequence[Optional[str]]) -> StatementKind:
     return StatementKind.NON_IDEMPOTENT
 
 
-def _keyed_row_id(conn: _Connection, table: str, cursor: _Cursor, write_id: str) -> int:
+def _keyed_row_id(conn: _Connection, table: str, cursor: Any, write_id: str) -> int:
     """The id of the row a keyed INSERT ... RETURNING id left for `write_id`.
 
     PRD-018 D4, STORY-004. PRD 6.4 first said "SELECT rather than RETURNING";
     the orchestrator reversed it so the healthy path costs no extra round trip
     (PRD Section 11): `RETURNING id` answers a fresh insert, and only when it
     yields no row -- a conflict, i.e. a replay -- does one `SELECT id ... WHERE
-    write_id = ?` run, on the same connection and so inside the same
-    transaction. `lastrowid` is never read on this path: after a conflicting
-    DO NOTHING the driver reports 0 or the previous insert's id (STORY-004
-    probe).
+    write_id = %s` run, on the same connection and so inside the same
+    transaction. It is a second statement and not a CTE on purpose: a conflict with
+    a row another transaction has just committed is only visible to a statement that
+    starts after it.
     """
     row = cursor.fetchone()
     if row is None:
         row = conn.execute(
-            f"SELECT id FROM {table} WHERE write_id = ?", (write_id,)
+            f"SELECT id FROM {table} WHERE write_id = %s", (write_id,)
         ).fetchone()
     if row is None:
         # Cannot happen: either the insert or an earlier attempt left the row.
@@ -1677,14 +1474,14 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
     """One audit row on `conn`; its id. Keyed by `entry.write_id` when present (D4).
 
     Keyed: `ON CONFLICT(write_id) DO NOTHING RETURNING id`, then, only when
-    that returned no row (a replay), `SELECT id ... WHERE write_id = ?` on the
+    that returned no row (a replay), `SELECT id ... WHERE write_id = %s` on the
     same connection (see `_keyed_row_id`), so the id is the row's whichever
-    attempt inserted it. `lastrowid` is never read on this path. Unkeyed:
-    today's plain INSERT (`write_id` NULL, no `ON CONFLICT`) and `lastrowid`.
+    attempt inserted it. Unkeyed:
+    a plain INSERT (`write_id` NULL, no `ON CONFLICT`) and its `RETURNING id`.
     """
     keyed = entry.write_id is not None
     cursor = conn.execute(
-        _INSERT_AUDIT_LOG_SQL + (_ON_WRITE_ID_CONFLICT if keyed else ""),
+        _INSERT_AUDIT_LOG_SQL + (_ON_WRITE_ID_CONFLICT if keyed else _RETURNING_ID),
         (
             entry.timestamp,
             entry.user_id,
@@ -1742,7 +1539,7 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
     )
     if keyed:
         return _keyed_row_id(conn, "audit_logs", cursor, entry.write_id)
-    return cursor.lastrowid
+    return cursor.fetchone()["id"]
 
 
 def insert_audit_log(entry: AuditLog) -> int:
@@ -1790,12 +1587,12 @@ _FIND_SEMANTIC_CANDIDATES_SQL = f"""
     SELECT e.audit_id, a.timestamp, e.embedding, e.veto_hash
     FROM dedup_embeddings e
     JOIN audit_logs a ON a.id = e.audit_id
-    WHERE e.user_id = ? AND e.context_hash = ? AND e.model_version = ?
-      AND e.timestamp >= ?
+    WHERE e.user_id = %s AND e.context_hash = %s AND e.model_version = %s
+      AND e.timestamp >= %s
       AND a.user_id = e.user_id
       AND {_PRIOR_QUERY_PREDICATES}
     ORDER BY e.timestamp DESC, e.audit_id DESC
-    LIMIT ?
+    LIMIT %s
 """
 
 
@@ -1816,7 +1613,7 @@ def find_duplicate_timestamp(user_id: str, dedup_key: str, since: str) -> Option
         # Matches on dedup_key (PRD-009 STORY-007, Section 6.3), served by
         # idx_audit_logs_dedup. The evidence column is still written but no longer
         # read here: it is what /audit reports (D5). A pre-PRD row has a NULL key
-        # and never matches, since NULL = ? is never true -- a one-off gap of at
+        # and never matches, since NULL = %s is never true -- a one-off gap of at
         # most 24h after deploy, accepted (D6, T8, Risk 3).
         # A pattern *flag* row (PRD-011 D6) is excluded too: it is not a
         # verdict, because the request it records went on to redaction and
@@ -1834,7 +1631,7 @@ def find_duplicate_timestamp(user_id: str, dedup_key: str, since: str) -> Option
         row = conn.execute(
             """
             SELECT timestamp FROM audit_logs
-            WHERE user_id = ? AND dedup_key = ? AND timestamp >= ?
+            WHERE user_id = %s AND dedup_key = %s AND timestamp >= %s
               AND success = 1
               AND was_duplicate_blocked = 0
               AND denied_permission IS NULL
@@ -1902,10 +1699,10 @@ def list_semantic_shadow_rows(
     clauses = ["a.semantic_outcome IN ('shadow', 'vetoed')"]
     params: list[str] = []
     if since is not None:
-        clauses.append("a.timestamp >= ?")
+        clauses.append("a.timestamp >= %s")
         params.append(since)
     if until is not None:
-        clauses.append("a.timestamp < ?")
+        clauses.append("a.timestamp < %s")
         params.append(until)
     clauses.append(
         "(a.request_id IS NULL OR a.id = (SELECT MAX(x.id) FROM audit_logs x "
@@ -1974,13 +1771,13 @@ def insert_dedup_embedding(
             INSERT INTO dedup_embeddings
                 (audit_id, user_id, context_hash, timestamp, model_version,
                  veto_hash, embedding)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
             (audit_id, user_id, context_hash, timestamp, model_version,
              veto_hash, embedding),
         )
         conn.execute(
-            "DELETE FROM dedup_embeddings WHERE user_id = ? AND timestamp < ?",
+            "DELETE FROM dedup_embeddings WHERE user_id = %s AND timestamp < %s",
             (user_id, cutoff),
         )
 
@@ -2003,7 +1800,7 @@ def mark_audit_log_failed(audit_id: int, error_message: str) -> None:
 
     def _op(conn: _Connection) -> None:
         conn.execute(
-            "UPDATE audit_logs SET success = 0, error_message = ? WHERE id = ?",
+            "UPDATE audit_logs SET success = 0, error_message = %s WHERE id = %s",
             (error_message, audit_id),
         )
 
@@ -2015,13 +1812,13 @@ def _row_to_audit_log(row: Mapping[str, Any]) -> AuditLog:
 
     Annotated as a `Mapping`, not `_Row`, because it takes both: `_Row` for a
     row off the wire, and the plain `dict` `summary_snapshot()` decodes out of
-    `json_object(...)` (STORY-010). Every access below is `row["name"]` and
+    `json_agg(...)` (STORY-010). Every access below is `row["name"]` and
     nothing else, so one mapper serves both shapes -- which is the point. A
     second mapper for the batched path is exactly how the two would drift, and
     AC 5 is that they agree figure for figure.
 
-    The `bool(...)` coercions are load-bearing on the JSON path too: SQLite's
-    INTEGER columns come back through `json_object` as 0 and 1.
+    The `bool(...)` coercions are load-bearing on both paths: the flags are BIGINT
+    columns and come back as 0 and 1.
     """
     return AuditLog(
         id=row["id"],
@@ -2080,7 +1877,7 @@ def _row_to_audit_log(row: Mapping[str, Any]) -> AuditLog:
 def get_audit_log(audit_id: int) -> Optional[AuditLog]:
     def _op(conn: _Connection) -> Optional[AuditLog]:
         row = conn.execute(
-            "SELECT * FROM audit_logs WHERE id = ?", (audit_id,)
+            "SELECT * FROM audit_logs WHERE id = %s", (audit_id,)
         ).fetchone()
         if row is None:
             return None
@@ -2107,13 +1904,13 @@ def _audit_filter(
     clauses: list[str] = []
     params: list[Any] = []
     if user_id is not None:
-        clauses.append("user_id = ?")
+        clauses.append("user_id = %s")
         params.append(user_id)
     if completion_id is not None:
-        clauses.append("completion_id = ?")
+        clauses.append("completion_id = %s")
         params.append(completion_id)
     if request_id is not None:
-        clauses.append("request_id = ?")
+        clauses.append("request_id = %s")
         params.append(request_id)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return where, params
@@ -2135,6 +1932,11 @@ def count_audit_logs(
     return _unit_of_work("count_audit_logs", StatementKind.READ, _op)
 
 
+# `timestamp` has second resolution, so rows of one second tie, and PostgreSQL returns
+# ties in no fixed order. The id settles it, in the order the rows were written.
+_NEWEST_FIRST = "timestamp DESC, id ASC"
+
+
 def list_audit_logs(
     limit: int = 100,
     user_id: Optional[str] = None,
@@ -2145,7 +1947,7 @@ def list_audit_logs(
 
     def _op(conn: _Connection) -> list[AuditLog]:
         rows = conn.execute(
-            f"SELECT * FROM audit_logs{where} ORDER BY timestamp DESC LIMIT ?",
+            f"SELECT * FROM audit_logs{where} ORDER BY {_NEWEST_FIRST} LIMIT %s",
             tuple(params) + (limit,),
         ).fetchall()
         return [_row_to_audit_log(row) for row in rows]
@@ -2213,8 +2015,8 @@ def top_models(limit: int = 5) -> list[str]:
             SELECT model_used FROM audit_logs
             WHERE model_used IS NOT NULL
             GROUP BY model_used
-            ORDER BY COUNT(*) DESC
-            LIMIT ?
+            ORDER BY COUNT(*) DESC, model_used ASC
+            LIMIT %s
             """,
             (limit,),
         ).fetchall()
@@ -2229,8 +2031,8 @@ def top_users(limit: int = 5) -> list[str]:
             """
             SELECT user_id FROM audit_logs
             GROUP BY user_id
-            ORDER BY COUNT(*) DESC
-            LIMIT ?
+            ORDER BY COUNT(*) DESC, user_id ASC
+            LIMIT %s
             """,
             (limit,),
         ).fetchall()
@@ -2257,16 +2059,9 @@ def top_pii_entities(limit: int = 5) -> list[str]:
 
     `pii_entities` is comma-separated TEXT, not a normalized table, so ranking it
     means splitting it -- and the split belongs in the database. This used to
-    read every PII-bearing row and count them in a Python dict, which was free
-    against a local file and is the whole PII history over the network against a
-    remote one (PRD-007 Section 6 Pattern 4). The recursive CTE peels one entity
-    off the front of each value per step, and at most `limit` rows come back.
-
-    **The seed row selects `NULL`, not `''`.** The usual idiom seeds with `''`
-    and drops the seed with `WHERE entity <> ''`, which would also drop a genuine
-    empty segment -- `"A,,B"` would lose its middle where `"A,,B".split(",")`
-    keeps it. `NULL` distinguishes the seed from an empty entity, so this counts
-    exactly what the loop it replaces counted.
+    read every PII-bearing row and count them in a Python dict, which is the whole
+    PII history over the network (PRD-007 Section 6 Pattern 4). At most `limit` rows
+    come back.
 
     **The tie-break is chosen here, not inherited.** The old `sorted(...,
     key=count, reverse=True)` was stable over dict insertion order, so equal
@@ -2278,21 +2073,11 @@ def top_pii_entities(limit: int = 5) -> list[str]:
     def _op(conn: _Connection) -> list[str]:
         rows = conn.execute(
             """
-            WITH RECURSIVE split(entity, rest) AS (
-                SELECT NULL, pii_entities || ','
-                  FROM audit_logs
-                 WHERE pii_entities IS NOT NULL
-                UNION ALL
-                SELECT substr(rest, 1, instr(rest, ',') - 1),
-                       substr(rest, instr(rest, ',') + 1)
-                  FROM split
-                 WHERE rest <> ''
-            )
-            SELECT entity FROM split
-            WHERE entity IS NOT NULL
+            SELECT entity
+              FROM audit_logs, string_to_table(pii_entities, ',') AS entity
             GROUP BY entity
             ORDER BY COUNT(*) DESC, entity ASC
-            LIMIT ?
+            LIMIT %s
             """,
             (limit,),
         ).fetchall()
@@ -2304,11 +2089,11 @@ def top_pii_entities(limit: int = 5) -> list[str]:
 # PRD-013 Section 6.10: the two token totals are sums over every row with NULL
 # as 0. `SUM` alone returns NULL over an empty table or a column that is NULL
 # on every row, so the COALESCE is what makes an empty table read 0 rather
-# than None. Written once and shared by the standalone functions and
+# than None; the cast is because a sum of BIGINT is NUMERIC, a `Decimal` in Python. Written once and shared by the standalone functions and
 # `_SUMMARY_SQL`, as `_BLOCKED_SUSPICIOUS_WHERE` is, so the batched and
 # figure-by-figure reads cannot drift apart.
-_SUM_INPUT_TOKENS = "COALESCE(SUM(input_tokens), 0)"
-_SUM_OUTPUT_TOKENS = "COALESCE(SUM(output_tokens), 0)"
+_SUM_INPUT_TOKENS = "COALESCE(SUM(input_tokens), 0)::bigint"
+_SUM_OUTPUT_TOKENS = "COALESCE(SUM(output_tokens), 0)::bigint"
 
 # PRD-013 Section 6.2: a usage-limit refusal is the only row that names a
 # limit, so a non-NULL `limit_exceeded` is the whole definition. 0 until
@@ -2352,7 +2137,7 @@ def _top_answering_providers(limit: int = 5) -> list[dict]:
         rows = conn.execute(
             "SELECT provider, COUNT(*) AS n FROM audit_logs "
             f"WHERE {_ANSWERS_BY_PROVIDER_WHERE} "
-            "GROUP BY provider ORDER BY n DESC, provider ASC LIMIT ?",
+            "GROUP BY provider ORDER BY n DESC, provider ASC LIMIT %s",
             (limit,),
         ).fetchall()
         return [{"provider": r["provider"], "count": r["n"]} for r in rows]
@@ -2529,153 +2314,81 @@ class SummarySnapshot:
         return self._figure("answers_by_provider")
 
 
-# One statement, sixteen named columns -- **not** a client batch, because there is
-# no client batch to use. STORY-001 §2.6 pasted the driver's whole surface:
+# One statement, sixteen named columns, rather than sixteen statements: one round
+# trip, one snapshot of the table, and `cursor.description` gives every figure its own
+# column name -- which is what carries the attribution (PRD-007 Risk 6) that a single
+# failing statement otherwise loses.
 #
-#   dir(connection) = ['close','commit','cursor','execute','executemany',
-#                      'executescript','in_transaction','isolation_level',
-#                      'rollback','sync']
-#   has conn.batch: False        has conn.execute_batch: False
-#
-# `executescript()` returns None, and multi-statement `execute()` is worse than
-# unsupported -- it returns only statement 1 and reports success for a batch
-# containing `SELECT * FROM no_such_table`. Per-statement results and
-# per-statement errors are both unavailable, so Risk 6 cannot be answered with
-# a batch API at all. §3.4 recorded the workaround this constant is: one SELECT
-# of scalar subqueries, measured at 1.7 ms against 16.3 ms for the ten
-# sequential statements, with `cursor.description` giving every figure its own
-# column name -- which is what carries the attribution that statements cannot.
-#
-# Every subquery is its standalone function's predicates copied verbatim, and
-# `split` is STORY-009's recursive CTE hoisted to the top so `top_pii_entities`
-# can be read from a scalar subquery beside the rest. Copied, not paraphrased:
+# Every figure uses its standalone function's predicates, shared or copied verbatim:
 # AC 5 is that every figure agrees with the individual functions figure for figure.
+# The eleven counts and sums come from one scan (`totals`), not one each.
+# The lists travel as JSON text and are decoded per figure (`_SUMMARY_DECODERS`), so
+# one that does not decode is one bad figure. Each `json_agg` states its own ORDER BY:
+# an aggregate does not promise the order of the subquery under it.
 #
 # **The five parameters bind positionally, in column order**:
 #     (row_limit, ranked_limit, ranked_limit, ranked_limit, ranked_limit)
-# Reordering or inserting a column silently reorders them. Named placeholders
-# were not among STORY-001's six verified behaviors, so this does not use them.
-# PRD-013's three columns (`input_tokens`, `output_tokens`,
-# `blocked_usage_limits`) take no parameter and come after every existing one,
-# so the tuple did not change (PRD-013 Risk 8). A future column with a `?`
-# must also go last, and its value goes at the end of the tuple.
-# PRD-022 STORY-015's `answers_by_provider` is that column: its `LIMIT ?` is the
-# last placeholder (the fifth), after `top_pii_entities`', so the first four
-# did not move. `fallback_answers` and `failed_attempts` take no parameter.
-# PRD-015 STORY-007's `ignored_params` is a key in the row's `json_object`, not
-# a figure: no `?`, so the tuple is unchanged again. It must be there, though:
-# `_row_to_audit_log` reads every key, and a missing one is a KeyError.
-# PRD-018 STORY-004's `write_id` is likewise a key, not a figure: no `?`, so the
-# tuple is unchanged a third time, and it must be there for the same reason.
+# Reordering or inserting a column silently reorders them, so a future column that
+# takes one goes last, and its value goes at the end of the tuple.
 #
 # `"rows"` is quoted: ROWS is a keyword (window frames) and an unquoted alias
 # is a syntax error.
 _SUMMARY_SQL = f"""
-WITH RECURSIVE split(entity, rest) AS (
-    SELECT NULL, pii_entities || ','
-      FROM audit_logs
-     WHERE pii_entities IS NOT NULL
-    UNION ALL
-    SELECT substr(rest, 1, instr(rest, ',') - 1),
-           substr(rest, instr(rest, ',') + 1)
-      FROM split
-     WHERE rest <> ''
-)
 SELECT
-  (SELECT json_group_array(json_object(
-              'id', id,
-              'timestamp', timestamp,
-              'user_id', user_id,
-              'device', device,
-              'prompt_hash', prompt_hash,
-              'prompt_preview', prompt_preview,
-              'response_hash', response_hash,
-              'response_preview', response_preview,
-              'model_used', model_used,
-              'tokens_used', tokens_used,
-              'was_duplicate_blocked', was_duplicate_blocked,
-              'suspicious_pattern', suspicious_pattern,
-              'success', success,
-              'error_message', error_message,
-              'pii_detected_input', pii_detected_input,
-              'pii_detected_output', pii_detected_output,
-              'pii_entities', pii_entities,
-              'role', role,
-              'denied_permission', denied_permission,
-              'session_id', session_id,
-              'dedup_key', dedup_key,
-              'pattern_role', pattern_role,
-              'pattern_action', pattern_action,
-              'profile', profile,
-              'ingress', ingress,
-              'message_count', message_count,
-              'input_tokens', input_tokens,
-              'output_tokens', output_tokens,
-              'streamed', streamed,
-              'has_tool_calls', has_tool_calls,
-              'conversation_key', conversation_key,
-              'limit_exceeded', limit_exceeded,
-              'ignored_params', ignored_params,
-              'write_id', write_id,
-              'provider', provider,
-              'upstream_model', upstream_model,
-              'provider_trust', provider_trust,
-              'pii_input_relaxed', pii_input_relaxed,
-              'usage_estimated', usage_estimated,
-              'streamed_realtime', streamed_realtime,
-              'reasoning_shown', reasoning_shown,
-              'stream_redaction_divergence', stream_redaction_divergence,
-              'completion_id', completion_id,
-              'request_id', request_id,
-              'attempt', attempt,
-              'route_model', route_model,
-              'fallback_reason', fallback_reason,
-              'skipped_providers', skipped_providers,
-              'cache_read_tokens', cache_read_tokens,
-              'cache_write_tokens', cache_write_tokens))
-     FROM (SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?)
+  (SELECT COALESCE(json_agg(r ORDER BY {_NEWEST_FIRST}), '[]')::text
+     FROM (SELECT * FROM audit_logs ORDER BY {_NEWEST_FIRST} LIMIT %s) AS r
   ) AS "rows",
-  (SELECT COUNT(*) FROM audit_logs) AS total_recorded,
-  (SELECT COUNT(*) FROM audit_logs WHERE was_duplicate_blocked = 1)
-      AS blocked_duplicates,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_BLOCKED_SUSPICIOUS_WHERE})
-      AS blocked_suspicious,
-  (SELECT COUNT(DISTINCT user_id) FROM audit_logs) AS unique_users,
-  (SELECT COUNT(*) FROM audit_logs WHERE success = 1) AS successful_queries,
-  (SELECT COUNT(*) FROM audit_logs
-    WHERE pii_detected_input = 1 OR pii_detected_output = 1)
-      AS pii_detected_queries,
-  (SELECT json_group_array(model_used) FROM (
-      SELECT model_used FROM audit_logs
-       WHERE model_used IS NOT NULL
-       GROUP BY model_used
-       ORDER BY COUNT(*) DESC
-       LIMIT ?)) AS top_models,
-  (SELECT json_group_array(user_id) FROM (
-      SELECT user_id FROM audit_logs
-       GROUP BY user_id
-       ORDER BY COUNT(*) DESC
-       LIMIT ?)) AS top_users,
-  (SELECT json_group_array(entity) FROM (
-      SELECT entity FROM split
-       WHERE entity IS NOT NULL
-       GROUP BY entity
-       ORDER BY COUNT(*) DESC, entity ASC
-       LIMIT ?)) AS top_pii_entities,
-  (SELECT {_SUM_INPUT_TOKENS} FROM audit_logs) AS input_tokens,
-  (SELECT {_SUM_OUTPUT_TOKENS} FROM audit_logs) AS output_tokens,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_BLOCKED_USAGE_LIMITS_WHERE})
-      AS blocked_usage_limits,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_FALLBACK_ANSWERS_WHERE})
-      AS fallback_answers,
-  (SELECT COUNT(*) FROM audit_logs WHERE {_FAILED_ATTEMPTS_WHERE})
-      AS failed_attempts,
-  (SELECT json_group_array(json_object('provider', provider, 'count', n))
+  total_recorded,
+  blocked_duplicates,
+  blocked_suspicious,
+  unique_users,
+  successful_queries,
+  pii_detected_queries,
+  (SELECT COALESCE(json_agg(model_used ORDER BY n DESC, model_used), '[]')::text
+     FROM (SELECT model_used, COUNT(*) AS n FROM audit_logs
+            WHERE model_used IS NOT NULL
+            GROUP BY model_used
+            ORDER BY n DESC, model_used
+            LIMIT %s) AS ranked) AS top_models,
+  (SELECT COALESCE(json_agg(user_id ORDER BY n DESC, user_id), '[]')::text
+     FROM (SELECT user_id, COUNT(*) AS n FROM audit_logs
+            GROUP BY user_id
+            ORDER BY n DESC, user_id
+            LIMIT %s) AS ranked) AS top_users,
+  (SELECT COALESCE(json_agg(entity ORDER BY n DESC, entity), '[]')::text
+     FROM (SELECT entity, COUNT(*) AS n
+             FROM audit_logs, string_to_table(pii_entities, ',') AS entity
+            GROUP BY entity
+            ORDER BY n DESC, entity
+            LIMIT %s) AS ranked) AS top_pii_entities,
+  input_tokens,
+  output_tokens,
+  blocked_usage_limits,
+  fallback_answers,
+  failed_attempts,
+  (SELECT COALESCE(
+            json_agg(json_build_object('provider', provider, 'count', n)
+                     ORDER BY n DESC, provider), '[]')::text
      FROM (SELECT provider, COUNT(*) AS n FROM audit_logs
             WHERE {_ANSWERS_BY_PROVIDER_WHERE}
             GROUP BY provider
-            ORDER BY n DESC, provider ASC
-            LIMIT ?)) AS answers_by_provider
+            ORDER BY n DESC, provider
+            LIMIT %s) AS ranked) AS answers_by_provider
+FROM (
+  SELECT COUNT(*) AS total_recorded,
+         COUNT(*) FILTER (WHERE was_duplicate_blocked = 1) AS blocked_duplicates,
+         COUNT(*) FILTER (WHERE {_BLOCKED_SUSPICIOUS_WHERE}) AS blocked_suspicious,
+         COUNT(DISTINCT user_id) AS unique_users,
+         COUNT(*) FILTER (WHERE success = 1) AS successful_queries,
+         COUNT(*) FILTER (WHERE pii_detected_input = 1 OR pii_detected_output = 1)
+             AS pii_detected_queries,
+         {_SUM_INPUT_TOKENS} AS input_tokens,
+         {_SUM_OUTPUT_TOKENS} AS output_tokens,
+         COUNT(*) FILTER (WHERE {_BLOCKED_USAGE_LIMITS_WHERE}) AS blocked_usage_limits,
+         COUNT(*) FILTER (WHERE {_FALLBACK_ANSWERS_WHERE}) AS fallback_answers,
+         COUNT(*) FILTER (WHERE {_FAILED_ATTEMPTS_WHERE}) AS failed_attempts
+    FROM audit_logs
+) AS totals
 """
 
 
@@ -2783,10 +2496,7 @@ def summary_snapshot(row_limit: int = 100, ranked_limit: int = 5) -> SummarySnap
     nine. Against a local file that cost nothing; against a remote endpoint it
     is ten round trips per page load (PRD-007 Section 6 Pattern 3).
 
-    This is one statement. Not a client batch -- the driver has none, and its
-    multi-statement `execute()` swallows errors (STORY-001 §2.6); see
-    `_SUMMARY_SQL` for the whole finding and for the fact that the single
-    SELECT measured 1.7 ms against 16.3 ms for the ten it replaces.
+    This is one statement; see `_SUMMARY_SQL`.
 
     **Attribution rides on column names, not on statements.** Each figure is a
     named column, so the `READ_LABEL_*` entries map one-to-one onto them
@@ -2842,7 +2552,7 @@ def get_user(user_id: str) -> Optional[User]:
 
     def _op(conn: _Connection) -> Optional[User]:
         row = conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            "SELECT * FROM users WHERE user_id = %s", (user_id,)
         ).fetchone()
         if row is None:
             return None
@@ -2865,25 +2575,24 @@ def find_user_by_token_hash(token_hash: str) -> Optional[User]:
     a silent 401, because a real outage must not read as a bad credential."""
 
     def _op(conn: _Connection) -> Optional[User]:
-        try:
-            with _translated():
-                row = conn.execute(
-                    "SELECT * FROM users WHERE token_hash = ? AND active = 1",
-                    (token_hash,),
-                ).fetchone()
-        except MissingRelationError:
-            return None
+        row = conn.execute(
+            "SELECT * FROM users WHERE token_hash = %s AND active = 1",
+            (token_hash,),
+        ).fetchone()
         if row is None:
             return None
         return _row_to_user(row)
 
-    return _unit_of_work("find_user_by_token_hash", StatementKind.READ, _op)
+    try:
+        return _unit_of_work("find_user_by_token_hash", StatementKind.READ, _op)
+    except MissingRelationError:
+        return None
 
 
 def list_users(limit: int = 100) -> list[User]:
     def _op(conn: _Connection) -> list[User]:
         rows = conn.execute(
-            "SELECT * FROM users ORDER BY created_at DESC LIMIT ?",
+            "SELECT * FROM users ORDER BY created_at DESC, user_id ASC LIMIT %s",
             (limit,),
         ).fetchall()
         return [_row_to_user(row) for row in rows]
@@ -2914,7 +2623,7 @@ def insert_user(entry: User) -> str:
         conn.execute(
             """
             INSERT INTO users (user_id, role, token_hash, active, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s)
             """,
             (
                 entry.user_id,
@@ -2936,7 +2645,7 @@ def deactivate_user(user_id: str) -> bool:
 
     def _op(conn: _Connection) -> bool:
         cursor = conn.execute(
-            "UPDATE users SET active = 0 WHERE user_id = ?", (user_id,)
+            "UPDATE users SET active = 0 WHERE user_id = %s", (user_id,)
         )
         return cursor.rowcount == 1
 
@@ -2949,7 +2658,7 @@ def set_user_token_hash(user_id: str, token_hash: str) -> bool:
 
     def _op(conn: _Connection) -> bool:
         cursor = conn.execute(
-            "UPDATE users SET token_hash = ? WHERE user_id = ?",
+            "UPDATE users SET token_hash = %s WHERE user_id = %s",
             (token_hash, user_id),
         )
         return cursor.rowcount == 1
@@ -2989,11 +2698,11 @@ def set_user_limits(
     if not assignments:
         raise ValueError("set_user_limits() needs at least one limit to set")
 
-    set_clause = ", ".join(f"{column} = ?" for column, _ in assignments)
+    set_clause = ", ".join(f"{column} = %s" for column, _ in assignments)
 
     def _op(conn: _Connection) -> bool:
         cursor = conn.execute(
-            f"UPDATE users SET {set_clause} WHERE user_id = ?",
+            f"UPDATE users SET {set_clause} WHERE user_id = %s",
             (*(value for _, value in assignments), user_id),
         )
         return cursor.rowcount == 1
@@ -3004,35 +2713,31 @@ def set_user_limits(
 # Usage counters (PRD-013 Section 6.5). One statement each, both on the
 # (user_id, day) primary key.
 #
-# **`RETURNING` works on the pinned driver** -- verified by STORY-009, because
-# it was not among STORY-001's six behaviors. The admit statement below, run
-# verbatim through raw `libsql==0.1.11` against the dev server, twice (the
-# second after a server restart):
-#
-#   insert path:   fetchall() = [('2026-10-18', 29872699, 1, 0)]
-#   conflict path: fetchall() = [('2026-10-18', 29872699, 2, 0)]
-#   description   = day, window_start, window_requests, tokens_today
-#   a fresh client reads the row back after commit(); window_start is an int
-#
-# So the gate is the one statement, one round trip, and `_Row` reads the four
-# columns by name. One thing to know: **`rowcount` is 0 on a RETURNING
-# statement**, insert and update alike, so nothing here may branch on it. The
-# returned row is the evidence the attempt was counted. (The plain UPDATE in
-# _CHARGE_USAGE_SQL reports `rowcount` 1 as STORY-001 found.)
-#
 # `day` and the window are the database's clock, never Python's: instances
-# with skewed clocks share one day and one minute. `strftime` returns TEXT,
-# which SQLite coerces for the integer division, so `window_start` is the
-# integer unix minute. Both statements bind positionally -- named
-# placeholders are not a verified behavior (see the _SUMMARY_SQL comment).
-_ADMIT_USAGE_SQL = """
+# with skewed clocks share one day and one minute. `statement_timestamp()` and not
+# `now()`, which is when the transaction began. `window_start` is the integer unix
+# minute.
+_TODAY = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+_TOMORROW = (
+    "to_char(statement_timestamp() AT TIME ZONE 'UTC' + interval '1 day', 'YYYY-MM-DD')"
+)
+_THIS_MINUTE = "floor(extract(epoch FROM statement_timestamp()) / 60)::bigint"
+
+# Two admits of one user run one after the other: the second waits on the row and then
+# reads what the first wrote, so each gets its own count.
+#
+# **The window never moves back.** The minute is read when the statement starts, before
+# that wait, so of two admits around a minute boundary the earlier one can be applied
+# last. Taking its minute as the current window would reset the count to 1 and hand the
+# user a second allowance; it is counted in the later window instead.
+_ADMIT_USAGE_SQL = f"""
 INSERT INTO usage_daily (user_id, day, requests, window_start, window_requests)
-VALUES (?, date('now'), 1, strftime('%s','now') / 60, 1)
+VALUES (%s, {_TODAY}, 1, {_THIS_MINUTE}, 1)
 ON CONFLICT(user_id, day) DO UPDATE SET
-    requests = requests + 1,
-    window_requests = CASE WHEN window_start = excluded.window_start
-                           THEN window_requests + 1 ELSE 1 END,
-    window_start = excluded.window_start
+    requests = usage_daily.requests + 1,
+    window_requests = CASE WHEN usage_daily.window_start >= excluded.window_start
+                           THEN usage_daily.window_requests + 1 ELSE 1 END,
+    window_start = GREATEST(usage_daily.window_start, excluded.window_start)
 RETURNING day, window_start, window_requests,
           input_tokens + output_tokens + unsplit_tokens AS tokens_today
 """
@@ -3040,9 +2745,9 @@ RETURNING day, window_start, window_requests,
 # Binds (input_tokens, output_tokens, unsplit_tokens, user_id, day).
 _CHARGE_USAGE_SQL = """
 UPDATE usage_daily
-   SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
-       unsplit_tokens = unsplit_tokens + ?
- WHERE user_id = ? AND day = ?
+   SET input_tokens = input_tokens + %s, output_tokens = output_tokens + %s,
+       unsplit_tokens = unsplit_tokens + %s
+ WHERE user_id = %s AND day = %s
 """
 
 
@@ -3098,8 +2803,7 @@ def charge_usage(
 
 
 # The admin console's usage table (PRD-013 STORY-016, Section 6.10): one
-# statement, and no parameters at all, so the positional-binding caveat on
-# _SUMMARY_SQL does not arise.
+# statement, and no parameters at all.
 #
 # `usage_daily` drives the query. A user denied today necessarily has a counted
 # attempt today, because admit_usage() increments before the limit is compared
@@ -3111,10 +2815,10 @@ def charge_usage(
 # kept; its role is resolved in Python (admin_formatting.to_usage_rows), never
 # as a SQL COALESCE that would also label any orphan row "admin".
 #
-# Every "today" is the database's clock, as usage_daily.day is: SQLite
-# evaluates 'now' once per statement, so the three uses agree. audit_logs
+# Every "today" is the database's clock, as usage_daily.day is, read once per
+# statement, so the three uses agree. audit_logs
 # stores `timestamp` as _TIMESTAMP_FORMAT ('YYYY-MM-DDTHH:MM:SSZ'), so the
-# lexical range [date('now'), date('now','+1 day')) is exactly that UTC day.
+# lexical range [today, tomorrow) is exactly that UTC day.
 # The audit timestamp is the writing instance's clock, so skew can move a
 # denial written within seconds of midnight across the boundary.
 #
@@ -3129,10 +2833,10 @@ SELECT d.user_id, u.role, u.token_budget_daily, u.requests_per_minute,
   LEFT JOIN (SELECT user_id, COUNT(*) AS denied
                FROM audit_logs
               WHERE {_BLOCKED_USAGE_LIMITS_WHERE}
-                AND timestamp >= date('now')
-                AND timestamp < date('now', '+1 day')
+                AND timestamp >= {_TODAY}
+                AND timestamp < {_TOMORROW}
               GROUP BY user_id) AS r ON r.user_id = d.user_id
- WHERE d.day = date('now')
+ WHERE d.day = {_TODAY}
  ORDER BY d.user_id
 """
 
@@ -3215,7 +2919,7 @@ def create_chat_session(user_id: str, title: str) -> str:
             """
             INSERT INTO chat_sessions
                 (session_id, user_id, title, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s)
             """,
             (session_id, user_id, title, now, now),
         )
@@ -3253,7 +2957,7 @@ def get_chat_session(session_id: str, user_id: str) -> Optional[ChatSession]:
 
     def _op(conn: _Connection) -> Optional[ChatSession]:
         row = conn.execute(
-            "SELECT * FROM chat_sessions WHERE session_id = ? AND user_id = ?",
+            "SELECT * FROM chat_sessions WHERE session_id = %s AND user_id = %s",
             (session_id, user_id),
         ).fetchone()
         if row is None:
@@ -3266,7 +2970,7 @@ def get_chat_session(session_id: str, user_id: str) -> Optional[ChatSession]:
 def list_chat_sessions(user_id: str, limit: int = 50) -> list[ChatSession]:
     """One user's sessions, newest activity first.
 
-    `WHERE user_id = ? ORDER BY updated_at DESC` is `idx_chat_sessions_user_updated`
+    `WHERE user_id = %s ORDER BY updated_at DESC` is `idx_chat_sessions_user_updated`
     read exactly (`app/db/models.py`), which is why the index was declared with
     that column order.
 
@@ -3278,9 +2982,8 @@ def list_chat_sessions(user_id: str, limit: int = 50) -> list[ChatSession]:
     `CHAT_HISTORY_ENABLED` short-circuit.
 
     **Known tie.** `updated_at` is a second-resolution TEXT timestamp, so two
-    sessions touched within the same second order arbitrarily -- the defect
-    PRD-006 Section 13 already recorded for `audit_logs`. For the rail a tie is
-    cosmetic. For a transcript it would not be, which is why `chat_messages` is
+    sessions touched within the same second order by id, which is fixed but means
+    nothing. For the rail a tie is cosmetic. For a transcript it would not be, which is why `chat_messages` is
     read by `id` and never by time.
     """
 
@@ -3288,9 +2991,9 @@ def list_chat_sessions(user_id: str, limit: int = 50) -> list[ChatSession]:
         rows = conn.execute(
             """
             SELECT * FROM chat_sessions
-             WHERE user_id = ?
-             ORDER BY updated_at DESC
-             LIMIT ?
+             WHERE user_id = %s
+             ORDER BY updated_at DESC, session_id ASC
+             LIMIT %s
             """,
             (user_id, limit),
         ).fetchall()
@@ -3317,7 +3020,7 @@ def rename_chat_session(session_id: str, user_id: str, title: str) -> bool:
 
     def _op(conn: _Connection) -> bool:
         cursor = conn.execute(
-            "UPDATE chat_sessions SET title = ? WHERE session_id = ? AND user_id = ?",
+            "UPDATE chat_sessions SET title = %s WHERE session_id = %s AND user_id = %s",
             (title, session_id, user_id),
         )
         return cursor.rowcount == 1
@@ -3336,7 +3039,7 @@ def touch_chat_session(session_id: str, user_id: str) -> bool:
 
     def _op(conn: _Connection) -> bool:
         cursor = conn.execute(
-            "UPDATE chat_sessions SET updated_at = ? WHERE session_id = ? AND user_id = ?",
+            "UPDATE chat_sessions SET updated_at = %s WHERE session_id = %s AND user_id = %s",
             (now, session_id, user_id),
         )
         return cursor.rowcount == 1
@@ -3347,20 +3050,17 @@ def touch_chat_session(session_id: str, user_id: str) -> bool:
 def delete_chat_session(session_id: str, user_id: str) -> bool:
     """Removes an owned session and its messages in one transaction.
 
-    **The message delete is scoped by ownership, not by `session_id`.**
-    `chat_messages` carries no `user_id` column, so the obvious
-    `DELETE FROM chat_messages WHERE session_id = ?` would destroy a foreign
-    owner's transcript while the statement below correctly refused to delete
-    their session row -- this function would return False and the messages would
-    be gone anyway. The subselect makes both statements answer to one predicate,
-    and it is the whole of this story's AC 7.
+    **Session first, messages second, and only if the first matched.** The
+    session's DELETE carries the ownership predicate, so a foreign or unknown id
+    matches nothing and the messages are not touched: `chat_messages` has no
+    `user_id` column, and deleting by `session_id` alone would destroy a foreign
+    owner's transcript.
 
-    **Messages first, session second, one `_session()` block.** One block is one
-    transaction (`_Connection.__exit__` commits on clean exit and rolls back on
-    exception), so there is no window in which the session is gone and its
-    messages are not. STORY-002 declared no foreign key on purpose; *this* is
-    the enforcement, and a later story that adds `ON DELETE CASCADE` has to
-    replace it rather than simply drop it.
+    **The order is also what closes the race with `append_chat_message()`.** The
+    DELETE waits for the row lock an append in progress holds, and the message
+    delete, which starts after it, then sees that append's row. An append that comes
+    later waits for this transaction and finds no session. The other order would miss
+    a message committed between the two statements and leave it behind for good.
 
     **`audit_logs` is not touched, by any statement, ever.** PRD Section 9: the
     orphaned `session_id` on those rows is expected, and it is what preserves
@@ -3375,22 +3075,14 @@ def delete_chat_session(session_id: str, user_id: str) -> bool:
     """
 
     def _op(conn: _Connection) -> bool:
-        conn.execute(
-            """
-            DELETE FROM chat_messages
-             WHERE session_id = ?
-               AND session_id IN (
-                   SELECT session_id FROM chat_sessions
-                    WHERE session_id = ? AND user_id = ?
-               )
-            """,
-            (session_id, session_id, user_id),
-        )
         cursor = conn.execute(
-            "DELETE FROM chat_sessions WHERE session_id = ? AND user_id = ?",
+            "DELETE FROM chat_sessions WHERE session_id = %s AND user_id = %s",
             (session_id, user_id),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount != 1:
+            return False
+        conn.execute("DELETE FROM chat_messages WHERE session_id = %s", (session_id,))
+        return True
 
     return _unit_of_work("delete_chat_session", StatementKind.IDEMPOTENT, _op)
 
@@ -3399,18 +3091,18 @@ def _row_to_stored_message(row: _Row) -> StoredMessage:
     """One `chat_messages` row as the dataclass STORY-002 declared.
 
     **`pii_redacted` is the only coercion, and it is the only one that belongs
-    here.** It is `INTEGER NOT NULL DEFAULT 0` in the DDL against a `bool` field,
+    here.** It is `BIGINT NOT NULL DEFAULT 0` in the DDL against a `bool` field,
     the same shape `users.active` has -- so it gets the same `bool()` that
     `_row_to_user` gives that column, and for the same reason.
 
     `tokens_used`, `audit_id` and `history_trimmed` are pointedly *not* coerced.
-    All three are `INTEGER` columns against `Optional[int]` fields, and an
+    All three are `BIGINT` columns against `Optional[int]` fields, and an
     `int()` around them would turn a genuine `NULL` into `0` -- a lie on a bubble
     that never called a model, and indistinguishable from a real zero-token
     response. On `history_trimmed` (PRD-010) the lie is worse, because both
     values are meaningful and the column is how a reload reproduces the footer:
     `0` says "this send dropped nothing" and `NULL` says "this row was written
-    before the feature existed". The driver returns Python integers for INTEGER
+    before the feature existed". The driver returns Python integers for BIGINT
     columns already; there is nothing to convert and everything to lose by
     converting.
     """
@@ -3437,19 +3129,21 @@ def _row_to_stored_message(row: _Row) -> StoredMessage:
 def append_chat_message(message: StoredMessage, session_id: str, user_id: str) -> int:
     """Writes one message into an owned session and returns its new `id`.
 
-    **One statement, not two.** The ownership check is the `WHERE EXISTS` on the
-    INSERT itself, so the database decides "does this session exist and belong to
-    this caller" and "write the row" in a single evaluation. A `get_chat_session`
-    followed by an INSERT would be two statements over a table whose id comes
-    from `ChatState.active_session_id` -- a Reflex state var, serialized to the
-    client and mutable by client-originated events (PRD-008 Risk 3). Between the
-    read and the write the session can be deleted or, in a two-instance
-    deployment, re-created; one statement has no such window.
+    **One statement, not two.** The database decides "does this session exist and
+    belong to this caller" and "write the row" in a single evaluation, over a table
+    whose id comes from `ChatState.active_session_id` -- a Reflex state var,
+    serialized to the client and mutable by client-originated events (PRD-008 Risk 3).
+
+    **`FOR KEY SHARE` holds the session until this row is committed.** Without it the
+    session could be deleted between the check and the commit, by a transaction that
+    cannot see this row yet, and the message would outlive it. It blocks a delete and
+    nothing else: `touch_chat_session()`, `rename_chat_session()` and other appends
+    go on.
 
     **`session_id` and `user_id` are the parameters, and `message.session_id` is
     never read.** `StoredMessage` carries a `session_id` field of its own, so
     there are two candidate values and only one may win. The parameter wins in
-    *both* places -- the column written and the `EXISTS` predicate -- because
+    *both* places -- the column written and the ownership predicate -- because
     reading one value twice is what makes it impossible to check ownership
     against one session and file the row under another. A caller that hands in a
     `StoredMessage` built for someone else's session gets it written to the
@@ -3470,16 +3164,12 @@ def append_chat_message(message: StoredMessage, session_id: str, user_id: str) -
     arm reports "the turn was not saved" instead of taking the request down with
     an unhandled `PermissionError`.
 
-    **`rowcount` is checked before `lastrowid` is read, and the order is load-
-    bearing.** `lastrowid` after an insert that matched nothing carries over from
-    whatever ran before it, so a caller reading it first gets a plausible integer
-    for a write that never happened. Raising inside the `with` block also rolls
-    the transaction back (`_Connection.__exit__`), so "no row is written" holds
-    twice over.
+    No returned row means nothing was written. Raising inside the unit also rolls
+    the transaction back, so "no row is written" holds twice over.
 
     `created_at` is stamped here when the caller leaves it `None`, the way
     `insert_user` stamps its own; `id` is always the column's, never the
-    dataclass's, because `AUTOINCREMENT` is what makes it the transcript's order.
+    dataclass's, because the identity column is what makes it the transcript's order.
 
     **`history_trimmed` gets no `or None` and no `int()`** (PRD-010). It is the
     one optional field here where `0` and `NULL` say different things -- "this
@@ -3502,19 +3192,23 @@ def append_chat_message(message: StoredMessage, session_id: str, user_id: str) -
     def _op(conn: _Connection) -> int:
         cursor = conn.execute(
             """
+            WITH owned AS (
+                SELECT session_id FROM chat_sessions
+                 WHERE session_id = %s AND user_id = %s
+                   FOR KEY SHARE
+            )
             INSERT INTO chat_messages (
                 session_id, kind, content, created_at, prompt, model_used,
                 tokens_used, audit_id, pii_redacted, pii_entities, pattern,
                 required_permission, first_query_at, detail, history_trimmed
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-             WHERE EXISTS (
-                 SELECT 1 FROM chat_sessions
-                  WHERE session_id = ? AND user_id = ?
-             )
+            SELECT session_id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+              FROM owned
+            RETURNING id
             """,
             (
                 session_id,
+                user_id,
                 message.kind,
                 message.content,
                 created_at,
@@ -3529,13 +3223,12 @@ def append_chat_message(message: StoredMessage, session_id: str, user_id: str) -
                 message.first_query_at,
                 message.detail,
                 message.history_trimmed,
-                session_id,
-                user_id,
             ),
         )
-        if cursor.rowcount != 1:
+        row = cursor.fetchone()
+        if row is None:
             raise StorageError("chat session not available for this owner")
-        return cursor.lastrowid
+        return row["id"]
 
     return _unit_of_work("append_chat_message", StatementKind.NON_IDEMPOTENT, _op)
 
@@ -3549,15 +3242,13 @@ def list_chat_messages(session_id: str, user_id: str) -> list[StoredMessage]:
     `audit_logs`, and the one `list_chat_sessions` above accepts as cosmetic for
     the rail. It is not cosmetic here: a transcript that reorders itself on
     reload is the same conversation read wrong, which is precisely the bug this
-    PRD exists to remove. `AUTOINCREMENT` is the order; `created_at` is
+    PRD exists to remove. The identity column is the order; `created_at` is
     displayed. `(session_id, id)` is `idx_chat_messages_session_id` read exactly,
     which is why the index was declared with that column order.
 
     **Ownership is a subselect, because `chat_messages` has no `user_id`
-    column.** The obvious `WHERE session_id = ?` would hand a foreign owner's
-    transcript to anyone who guessed an id. This is `delete_chat_session`'s
-    predicate, reused deliberately: one rule, expressed the same way in the two
-    places that reach this table.
+    column.** The obvious `WHERE session_id = %s` would hand a foreign owner's
+    transcript to anyone who guessed an id.
 
     A foreign or unknown session yields `[]` -- not an exception, and not a
     special-cased branch. The empty list falls out of the predicate, which is why
@@ -3576,10 +3267,10 @@ def list_chat_messages(session_id: str, user_id: str) -> list[StoredMessage]:
         rows = conn.execute(
             """
             SELECT * FROM chat_messages
-             WHERE session_id = ?
+             WHERE session_id = %s
                AND session_id IN (
                    SELECT session_id FROM chat_sessions
-                    WHERE session_id = ? AND user_id = ?
+                    WHERE session_id = %s AND user_id = %s
                )
              ORDER BY id ASC
             """,
@@ -3608,7 +3299,7 @@ def count_chat_sessions(user_id: str) -> int:
 
     def _op(conn: _Connection) -> int:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM chat_sessions WHERE user_id = ?",
+            "SELECT COUNT(*) AS n FROM chat_sessions WHERE user_id = %s",
             (user_id,),
         ).fetchone()
         return row["n"]
@@ -3626,12 +3317,12 @@ def _insert_action_decision_rows(
 
     Per row, keyed by `row.write_id` when present: `ON CONFLICT(write_id) DO
     NOTHING RETURNING id`, then only when that returned no row (a replay) a
-    `SELECT id ... WHERE write_id = ?` on the same connection (see
-    `_keyed_row_id`). `lastrowid` is never read on a keyed row. An unkeyed row
-    is today's plain INSERT and `lastrowid`. `ids` is created inside: a retry
+    `SELECT id ... WHERE write_id = %s` on the same connection (see
+    `_keyed_row_id`). An unkeyed row is a plain INSERT and its `RETURNING id`.
+    `ids` is created inside: a retry
     starts the batch over, and a replay must not append a second set of ids.
     Per-row statements keep input order without depending on multi-row
-    `RETURNING` ordering, which SQLite does not guarantee.
+    `RETURNING` ordering, which PostgreSQL does not guarantee.
     """
     ids: list[int] = []
     for row in rows:
@@ -3646,10 +3337,10 @@ def _insert_action_decision_rows(
                 surface, mcp_server, skills, arguments_canonical_hash,
                 linked_decision_id, outcome, duration_ms, result_bytes,
                 result_hash, result_flags, mcp_config_digest
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
-            + (_ON_WRITE_ID_CONFLICT if keyed else ""),
+            + (_ON_WRITE_ID_CONFLICT if keyed else _RETURNING_ID),
             (
                 row.timestamp,
                 row.audit_id,
@@ -3685,18 +3376,18 @@ def _insert_action_decision_rows(
         if keyed:
             ids.append(_keyed_row_id(conn, "action_decisions", cursor, row.write_id))
         else:
-            ids.append(cursor.lastrowid)
+            ids.append(cursor.fetchone()["id"])
     return ids
 
 
 def insert_action_decisions(rows: Sequence[ActionDecisionRow]) -> list[int]:
     """Write one batch of action decision rows (PRD-016 Section 6.10, F10, D8).
 
-    **One `_session()` block, so one transaction.** Each row is its own
+    **One unit, so one transaction.** Each row is its own
     `INSERT`, and `_Connection.__exit__` rolls back on any exception, so a
     failure on row *k* leaves no row of the batch: all land or none do. One
     statement per row rather than `executemany` (which reports no per-row id)
-    or a multi-row `INSERT ... RETURNING id` (whose row order SQLite does not
+    or a multi-row `INSERT ... RETURNING id` (whose row order PostgreSQL does not
     guarantee): one statement per row gives the ids in input order.
 
     An empty `rows` returns `[]` without opening a session: a response with no
@@ -3821,7 +3512,7 @@ def list_action_decisions(
     **`ORDER BY id DESC`, never by the timestamp.** `timestamp` is a
     second-resolution TEXT column, and every row of one `record()` call shares
     one, so ordering by it ties arbitrarily (PRD-006 Section 13, as
-    `list_chat_messages` documents). `AUTOINCREMENT` is the order.
+    `list_chat_messages` documents). The identity column is the order.
 
     `user_id`, `decision` and `audit_id` filter when given and combine with
     AND. The clauses are fixed strings and only the values are bound, so no
@@ -3841,22 +3532,22 @@ def list_action_decisions(
     clauses: list[str] = []
     params: list[Any] = []
     if user_id is not None:
-        clauses.append("user_id = ?")
+        clauses.append("user_id = %s")
         params.append(user_id)
     if decision is not None:
-        clauses.append("decision = ?")
+        clauses.append("decision = %s")
         params.append(decision)
     if audit_id is not None:
-        clauses.append("audit_id = ?")
+        clauses.append("audit_id = %s")
         params.append(audit_id)
     if surface is not None:
-        clauses.append("surface = ?")
+        clauses.append("surface = %s")
         params.append(surface)
     if mcp_server is not None:
-        clauses.append("mcp_server = ?")
+        clauses.append("mcp_server = %s")
         params.append(mcp_server)
     if outcome is not None:
-        clauses.append("outcome = ?")
+        clauses.append("outcome = %s")
         params.append(outcome)
     if linked is True:
         clauses.append("linked_decision_id IS NOT NULL")
@@ -3867,7 +3558,7 @@ def list_action_decisions(
 
     def _op(conn: _Connection) -> list[ActionDecisionRow]:
         rows = conn.execute(
-            f"SELECT * FROM action_decisions {where}ORDER BY id DESC LIMIT ?",
+            f"SELECT * FROM action_decisions {where}ORDER BY id DESC LIMIT %s",
             tuple(params),
         ).fetchall()
         return [_row_to_action_decision_row(row) for row in rows]
@@ -3885,7 +3576,7 @@ def update_action_outcome(
 ) -> None:
     """Record what a forwarded gateway call came to, on its decision row (PRD-023 D21).
 
-    One UPDATE of the five outcome columns, `WHERE id = ?`. IDEMPOTENT: the same
+    One UPDATE of the five outcome columns, `WHERE id = %s`. IDEMPOTENT: the same
     values written twice are the same row, so an infra retry is safe. An unknown
     `row_id` updates nothing and is not an error. The caller
     (`action_audit.record_outcome`) validates `outcome` and never lets a failure
@@ -3894,8 +3585,8 @@ def update_action_outcome(
 
     def _op(conn: _Connection) -> None:
         conn.execute(
-            "UPDATE action_decisions SET outcome = ?, duration_ms = ?, "
-            "result_bytes = ?, result_hash = ?, result_flags = ? WHERE id = ?",
+            "UPDATE action_decisions SET outcome = %s, duration_ms = %s, "
+            "result_bytes = %s, result_hash = %s, result_flags = %s WHERE id = %s",
             (outcome, duration_ms, result_bytes, result_hash, result_flags_json, row_id),
         )
 
@@ -3906,11 +3597,11 @@ def update_action_outcome(
 #: and the claim (`insert_mcp_decision_linked`) so the two cannot drift. Rows
 #: are aliased `v`; `{placeholders}` is the candidate-name list. Parameters, in
 #: order: user_id, server, names..., arguments_canonical_hash, since.
-_LINKABLE_V1_CONDITION = """v.user_id = ? AND v.surface = 'v1' AND v.mcp_server = ?
+_LINKABLE_V1_CONDITION = """v.user_id = %s AND v.surface = 'v1' AND v.mcp_server = %s
               AND v.tool_name IN ({placeholders})
-              AND v.arguments_canonical_hash = ?
+              AND v.arguments_canonical_hash = %s
               AND v.decision IN ('allow', 'flag')
-              AND v.timestamp >= ?
+              AND v.timestamp >= %s
               AND NOT EXISTS (
                   SELECT 1 FROM action_decisions l
                   WHERE l.linked_decision_id = v.id
@@ -3932,16 +3623,21 @@ def insert_mcp_decision_linked(
 ) -> int:
     """Insert one gateway row, claiming the `/v1` alias row it continues (PRD-023 M7, D21).
 
-    One statement, so the lookup and the claim are atomic: `INSERT ... SELECT`
-    reads the newest row meeting `_LINKABLE_V1_CONDITION` (the caller's, for
-    `row.mcp_server`, a name in `candidate_names`, `row.arguments_canonical_hash`,
-    within `window_seconds`, not already some row's `linked_decision_id`) and
-    writes `linked_decision_id = its id` and `audit_id = its audit_id` on the
-    new row. The new row commits only if the claim holds: write transactions
-    are serialised, so a second call sees the first's row as claimed and one
-    alias row is linked at most once. The `LEFT JOIN` keeps the insert when
-    nothing matches (both fields stay as `row` carries them); `WHERE true`
-    ends the select before `ON CONFLICT` (SQLite's parsing ambiguity). A
+    `INSERT ... SELECT` reads the newest row meeting `_LINKABLE_V1_CONDITION` (the
+    caller's, for `row.mcp_server`, a name in `candidate_names`,
+    `row.arguments_canonical_hash`, within `window_seconds`, not already some row's
+    `linked_decision_id`) and writes `linked_decision_id = its id` and
+    `audit_id = its audit_id` on the new row. The `LEFT JOIN` keeps the insert when
+    nothing matches (both fields stay as `row` carries them).
+
+    **One claim at a time.** "Not already linked" is a look at other rows, and two
+    transactions that look before either commits both see the `/v1` row as free. So
+    calls that could match the same row (same user, server and arguments) take the
+    same advisory lock first, held until commit: the second one looks only after the
+    first one's row is visible, and one alias row is linked at most once. The lock is
+    its own statement because a statement sees the rows committed when it *starts*.
+
+    A
     replay of a landed `write_id` meets the conflict and reads its original
     id back (`_keyed_row_id`). `row.write_id` is required; the unit is
     `IDEMPOTENT`. No candidate names (an unconfigured server) is a plain
@@ -3953,9 +3649,13 @@ def insert_mcp_decision_linked(
     if not names or row.mcp_server is None or row.arguments_canonical_hash is None:
         return insert_action_decisions([row])[0]
     since = _link_since(window_seconds, now)
-    placeholders = ", ".join("?" for _ in names)
+    placeholders = ", ".join("%s" for _ in names)
 
     def _op(conn: _Connection) -> int:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"mcp-link:{row.user_id}:{row.mcp_server}:{row.arguments_canonical_hash}",),
+        )
         cursor = conn.execute(
             f"""
             INSERT INTO action_decisions (
@@ -3967,16 +3667,15 @@ def insert_mcp_decision_linked(
                 linked_decision_id, outcome, duration_ms, result_bytes,
                 result_hash, result_flags, mcp_config_digest
             )
-            SELECT ?, COALESCE(c.audit_id, ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                   ?, ?, ?, ?, ?, ?, ?, ?, c.id, ?, ?, ?, ?, ?, ?
+            SELECT %s, COALESCE(c.audit_id, %s), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s, %s, %s, %s, %s, c.id, %s, %s, %s, %s, %s, %s
             FROM (SELECT 1) one
             LEFT JOIN (
                 SELECT v.id, v.audit_id FROM action_decisions v
                 WHERE {_LINKABLE_V1_CONDITION.format(placeholders=placeholders)}
                 ORDER BY v.id DESC
                 LIMIT 1
-            ) c ON 1
-            WHERE true
+            ) c ON true
             """
             + _ON_WRITE_ID_CONFLICT,
             (
@@ -4047,7 +3746,7 @@ def find_linkable_v1_decision(
     if not names:
         return None
     since = _link_since(window_seconds, now)
-    placeholders = ", ".join("?" for _ in names)
+    placeholders = ", ".join("%s" for _ in names)
 
     def _op(conn: _Connection) -> Optional[ActionDecisionRow]:
         row = conn.execute(

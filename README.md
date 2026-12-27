@@ -98,13 +98,13 @@ All captures were taken from a running instance with [agent-browser](https://www
         ┌───────────────────────┐
         │   Harness AI (FastAPI)│
         │                       │
-        │  0. Resolve identity  │◄──── Turso (users)
+        │  0. Resolve identity  │◄──── Postgres (users)
         │     + authorize       │
-        │  1. Usage gate        │◄──── Turso (usage_daily)
+        │  1. Usage gate        │◄──── Postgres (usage_daily)
         │     (admit / refuse)  │
         │  2. Validate request  │
         │  3. Hash prompt       │
-        │  4. Duplicate check   │◄──── Turso (audit_logs)
+        │  4. Duplicate check   │◄──── Postgres (audit_logs)
         │     (24h window)      │
         │  5. Pattern check     │
         │     (prompt injection)│
@@ -125,12 +125,12 @@ All captures were taken from a running instance with [agent-browser](https://www
         └───────────┬───────────┘
                      ▼
         ┌───────────────────────┐
-        │   Charge tokens       │────► Turso (usage_daily)
+        │   Charge tokens       │────► Postgres (usage_daily)
         │   (reported usage)    │
         └───────────┬───────────┘
                      ▼
         ┌───────────────────────┐
-        │   Audit log write     │────► Turso (audit_logs)
+        │   Audit log write     │────► Postgres (audit_logs)
         │  user · device · hash │
         │  model · tokens · flag│
         └───────────┬───────────┘
@@ -140,14 +140,16 @@ All captures were taken from a running instance with [agent-browser](https://www
                      │ chat UI only, after the pipeline has returned
                      ▼
         ┌───────────────────────┐
-        │   Transcript write    │────► Turso (chat_sessions,
-        │   (owner-scoped)      │              chat_messages)
+        │   Transcript write    │────► Postgres (chat_sessions,
+        │   (owner-scoped)      │                 chat_messages)
         └───────────────────────┘
 ```
 
-Blocked requests (missing/invalid credential, missing permission, usage limit, duplicate, or suspicious pattern) short-circuit before the provider — the model provider is never called, and the block is still logged. The usage gate sits right after step 0's authorization: it counts the attempt in Turso (`usage_daily`) and refuses a user over a limit, and after the provider answers, the tokens it reported are charged back to the same row — see [Usage limits](docs/features.md#usage-limits). Redaction sits after every check, so a blocked request is never analyzed for PII. The diagram shows the `chat` profile, the one both ingresses run; under the `code` profile the response-redaction box is skipped and `system` turns are not redacted — see [PII redaction](docs/features.md#pii-redaction). On `/v1` with tool calling on, every tool call in the response is decided by the action policy after the token charge and before the audit row and the response (step 7c) — see [Tool calling](docs/features.md#tool-calling).
+Blocked requests (missing/invalid credential, missing permission, usage limit, duplicate, or suspicious pattern) short-circuit before the provider — the model provider is never called, and the block is still logged. The usage gate sits right after step 0's authorization: it counts the attempt in PostgreSQL (`usage_daily`) and refuses a user over a limit, and after the provider answers, the tokens it reported are charged back to the same row — see [Usage limits](docs/features.md#usage-limits). Redaction sits after every check, so a blocked request is never analyzed for PII. The diagram shows the `chat` profile, the one both ingresses run; under the `code` profile the response-redaction box is skipped and `system` turns are not redacted — see [PII redaction](docs/features.md#pii-redaction). On `/v1` with tool calling on, every tool call in the response is decided by the action policy after the token charge and before the audit row and the response (step 7c) — see [Tool calling](docs/features.md#tool-calling).
 
 The transcript write is **not** a pipeline step. It happens in the chat UI after the pipeline has returned, it is allowed to fail without taking the answer with it, and `CHAT_HISTORY_ENABLED=false` removes it entirely — which is why removing it leaves the request pipeline exactly as the previous release ran it. `POST /query` writes no transcript at all; it only records which conversation a row belonged to.
+
+**Why PostgreSQL.** Up to version 0.6.0 the harness stored in libSQL / Turso. There a slow database call froze the whole process, and under concurrency an audit row reported as saved could be lost. PostgreSQL fixed both, and in our local benchmark 16 simultaneous requests went from a median of 8.7 s to 0.8 s. The reasoning, the numbers and the costs are in [Architecture decisions](docs/decisions.md#2-postgresql-replaces-libsql--turso).
 
 ---
 
@@ -167,8 +169,8 @@ The transcript write is **not** a pipeline step. It happens in the chat UI after
 | **Prompt-injection blocking** | Word-boundary matching against a per-deployment pattern file, applied per message role: the caller's own turns are blocked on a hit, and an instruction planted in a tool result is flagged in the audit rather than blocked. See [Pattern policy](docs/features.md#pattern-policy). |
 | **PII redaction** | Under the `chat` profile (`POST /query` and the chat UI), [Microsoft Presidio](https://microsoft.github.io/presidio/) masks personal data (names, emails, phone numbers, cards, SSNs, IBANs, locations) in the outbound prompt and its history before they reach OpenRouter, and in the model's response before it reaches the caller. Masking never blocks a `chat` request, and the audit log keeps the raw text. A `code` profile for coding agents masks prose only, runs pattern recognizers only, leaves the response alone, and refuses a request too large to analyze. See [PII redaction](docs/features.md#pii-redaction). English-only in this release. |
 | **Action policy rules** | Built and tested, and **decides every `/v1` tool call when `V1_TOOLS_ENABLED=true`**. Classifies every tool call a model proposes (SQL, shell, filesystem, network, secrets), decides it per role through six `action:*` permissions, denies by default, and writes one audit row per call. The harness runs no tool code. Limits are stated plainly. See [Action policy rules](docs/features.md#action-policy-rules). |
-| **Full audit logging** | Every request — success or blocked — writes one row to the `audit_logs` table in Turso: user, device, hashed prompt/response with a 500-character preview, model, tokens (input and output), flags, and timestamp, plus the ingress it came through, its message count and a conversation key that groups an agent's turns. IP addresses and geolocation are never captured. |
-| **Persisted chat sessions** | The chat UI holds named, per-conversation transcripts in Turso — restored on reload, on a new browser session, and from any instance sharing the database. Each transcript is readable only by the account that wrote it; no admin surface exposes one. `CHAT_HISTORY_ENABLED=false` turns the whole feature off, from the same image. |
+| **Full audit logging** | Every request — success or blocked — writes one row to the `audit_logs` table in PostgreSQL: user, device, hashed prompt/response with a 500-character preview, model, tokens (input and output), flags, and timestamp, plus the ingress it came through, its message count and a conversation key that groups an agent's turns. IP addresses and geolocation are never captured. |
+| **Persisted chat sessions** | The chat UI holds named, per-conversation transcripts in PostgreSQL — restored on reload, on a new browser session, and from any instance sharing the database. Each transcript is readable only by the account that wrote it; no admin surface exposes one. `CHAT_HISTORY_ENABLED=false` turns the whole feature off, from the same image. |
 | **Multi-turn context** | The chat sends the conversation, not just the latest message: every answered exchange in the session that fits the configured limits goes upstream, redacted, on every send. The pipeline takes a list of messages; `POST /query` is the one-message case and is unchanged. See [Multi-turn context](docs/features.md#multi-turn-context). |
 | **Usage limits** | A daily token budget and a per-minute request rate for every user, set by role with per-user overrides, on by default, and held in the shared database so a second instance does not double them. A user over a limit gets a `BLOCKED` answer saying when to try again, never a `429`, and the refusal is audited. See [Usage limits](docs/features.md#usage-limits). |
 | **Admin endpoints** | `GET /audit` and `GET /stats` expose the last 100 audit entries and aggregate statistics, gated behind a bearer token. The admin console adds a Usage page: what each user has used today. |
@@ -261,11 +263,11 @@ What it does not cover:
 
 ## Requirements
 
-- Python 3.9+. The pinned `libsql==0.1.11` publishes wheels for CPython 3.9–3.13 on Windows, 3.10–3.13 on macOS, and 3.8–3.14 on Linux; on any other interpreter `pip install` falls back to building the Rust source distribution, which needs a working toolchain. The Docker image is `python:3.11`.
+- Python 3.11 or 3.12. The Docker image and CI run 3.11.
 - Docker & Docker Compose (optional, for containerized deployment)
 - An [OpenRouter](https://openrouter.ai) API key
-- A Turso database, or any libSQL endpoint — `DATABASE_URL` has no default and the application will not start without one (see [Persistence & Deployment](docs/deployment.md#persistence--deployment))
-- For running the test suite only: a local libSQL server for the storage tests (see [Running Tests](docs/testing.md#running-tests)); `pytest -m "not db"` needs none — no Turso account needed
+- A PostgreSQL server (17 is what is tested) — the compose stack brings its own. `DATABASE_URL` has no default and the application will not start without one (see [Persistence & Deployment](docs/deployment.md#persistence--deployment))
+- For running the test suite only: a throwaway PostgreSQL for the storage tests (see [Running Tests](docs/testing.md#running-tests)); `pytest -m "not db"` needs none
 - ~500 MB of disk for the English spaCy NLP model (`en_core_web_lg`) used by PII redaction
 - Network access at install/build time to download that model — or at first startup, if you skip the download step and let Presidio fetch it
 
@@ -277,8 +279,7 @@ What it does not cover:
 pip install -r requirements.txt
 python -m spacy download en_core_web_lg   # English NLP model used by PII redaction (~425 MB)
 cp .env.example .env
-# edit .env: set OPENROUTER_API_KEY, ADMIN_TOKEN, DATABASE_URL and
-# TURSO_AUTH_TOKEN to real values
+# edit .env: set OPENROUTER_API_KEY, ADMIN_TOKEN and DATABASE_URL to real values
 # optional: PROVIDERS_FILE=examples/providers.yaml adds local and other providers
 # (see docs/features.md#providers); empty keeps OpenRouter only
 python scripts/manage_users.py create-user --user-id admin --role admin
@@ -287,7 +288,16 @@ python scripts/manage_users.py create-user --user-id admin --role admin
 python app.py
 ```
 
-`DATABASE_URL` has no default: without it the process exits on a configuration error before it serves anything. A local libSQL server is enough for a first run — set `DATABASE_URL=http://127.0.0.1:8080` and leave `TURSO_AUTH_TOKEN` empty (see [Running Tests](docs/testing.md#running-tests) for the one-line `docker run`). A Turso database needs both values, and a `sqlite:` URL is a startup error rather than a file. See [Persistence & Deployment](docs/deployment.md#persistence--deployment).
+`DATABASE_URL` has no default: without it the process exits on a configuration error before it serves anything. For a first run, start a PostgreSQL on this machine and name it:
+
+```bash
+docker run -d --name harness-pg -p 127.0.0.1:5432:5432 -v harness-pg:/var/lib/postgresql/data \
+  -e POSTGRES_USER=harness -e POSTGRES_PASSWORD=change-me -e POSTGRES_DB=harness \
+  postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
+# .env: DATABASE_URL=postgresql://harness:change-me@127.0.0.1:5432/harness
+```
+
+A remote server must also require TLS (`?sslmode=verify-full&sslrootcert=system`), and a `sqlite:` or `libsql:` URL is a startup error. See [Persistence & Deployment](docs/deployment.md#persistence--deployment).
 
 The model is a separate download — `requirements.txt` installs Presidio and spaCy but not the model itself. If you skip this step, Presidio fetches the model automatically the first time the service starts: the first boot then stalls on a ~400 MB download and needs network access at runtime. To run without redaction entirely, set `PII_REDACTION_ENABLED=false` in `.env`.
 
@@ -302,8 +312,8 @@ curl http://localhost:8000/health
 
 ```bash
 cp .env.example .env
-# edit .env: set OPENROUTER_API_KEY, ADMIN_TOKEN, DATABASE_URL and
-# TURSO_AUTH_TOKEN to real values
+# edit .env: set OPENROUTER_API_KEY and ADMIN_TOKEN to real values, and one database
+# password (openssl rand -hex 32) in both POSTGRES_PASSWORD and DATABASE_URL
 # optional: PROVIDERS_FILE=examples/providers.yaml adds local and other providers
 # (see docs/features.md#providers); empty keeps OpenRouter only
 docker-compose up -d --build
@@ -321,13 +331,13 @@ Skipping the `create-user` step makes the service fail at startup with `RbacNotB
 
 **On a brand-new database the first `up` is expected to exit.** The bootstrap guard runs at startup, before you have had any chance to create a user, so the container stops with `RbacNotBootstrappedError`; `create-user` then runs in a throwaway container of its own, which is why it still works. The second `docker-compose up -d` starts the service now that a user exists. Against a database that already has one, the first `up` is enough.
 
-All four values reach the container through `env_file: .env`, the same way `OPENROUTER_API_KEY` and `ADMIN_TOKEN` always have — `docker-compose.yml` names no environment variables of its own.
+The values reach the container through `env_file: .env`. `POSTGRES_PASSWORD` is the exception: compose reads it for the `postgres` service, whose data lives on the `harness-postgres` volume. It takes effect once, when that volume is created; to change it later, change the role in the database too.
 
-If you point this stack at a libSQL dev server running on your own machine rather than at Turso, use `http://host.docker.internal:8080` — inside the container `127.0.0.1` is the container itself.
+To use a PostgreSQL server of your own instead, name it in `DATABASE_URL`; for one on the same machine use `host.docker.internal` as the host, because inside the container `127.0.0.1` is the container itself. The stack's `postgres` service still starts, and stays empty.
 
-`--build` is not optional after pulling changes. Compose reuses an existing image rather than rebuilding, and an image built before the Turso migration will now fail at boot rather than silently writing to a file.
+`--build` is not optional after pulling changes. Compose reuses an existing image rather than rebuilding.
 
-The audit trail lives in Turso, reached over the network, so the container holds no database. The one local state is the audit journal on the `harness-audit-buffer` volume: empty while the database is reachable, holding audit rows only during an outage until they drain. Restarting or rebuilding does not touch it; `docker compose down -v` removes the volume and any undrained rows, so check that `GET /storage/status` shows `journal.entries` at `0` first. The audit history in Turso is never touched. See [Persistence & Deployment](docs/deployment.md#persistence--deployment).
+**Everything the harness knows is on two volumes**: `harness-postgres`, the database, and `harness-audit-buffer`, the audit journal, which is empty while the database is reachable. Restarting or rebuilding touches neither; **`docker compose down -v` deletes both**. Back up first: see [Backup and restore](docs/deployment.md#backup-and-restore).
 
 The image bakes `en_core_web_lg` in at build time, so no model download happens at container start — without it, a fresh container would pull ~400 MB before serving its first request. This makes the image substantially larger: measured with `docker image inspect`, the pre-PII image was 131 MB and the current one is 628 MB (of which ~446 MB is the model layer), and the first build spends ~40 s downloading it. Accepted tradeoff — see PRD-003 Risk 5. (`docker images` reports larger figures for the same images on containerd-backed installs; the numbers above use `docker image inspect`.)
 
@@ -403,8 +413,9 @@ The deep reference lives in [`docs/`](docs/) — the README stays focused on wha
 | [Providers](docs/features.md#providers) | The provider registry file, plaintext and trust rules, capabilities, and recipes for local and hosted servers. |
 | [Configuration](docs/configuration.md) | Every environment variable, its default, and what it changes. |
 | [API reference](docs/api.md) | `POST /query`, `GET /audit`, `GET /audit/actions`, `GET /stats`, `POST /v1/chat/completions` and `GET /v1/models` — every request and response shape, and the `/v1` error codes. |
-| [Persistence & deployment](docs/deployment.md) | Where state lives, what is stored and who can read it, what a database outage does, running two instances behind a balancer (affinity, probes, timeouts, rolling restart), and migrating off SQLite. |
-| [Testing](docs/testing.md) | Running the suite, the libSQL diagnostics verdicts, and troubleshooting. |
+| [Persistence & deployment](docs/deployment.md) | Where state lives, what is stored and who can read it, what a database outage does, running two instances behind a balancer (affinity, probes, timeouts, rolling restart), backup and restore, and moving off libSQL / Turso. |
+| [Architecture decisions](docs/decisions.md) | Why the big technical choices were made, what they improved and what they cost, starting with the move to PostgreSQL. |
+| [Testing](docs/testing.md) | Running the suite, the storage diagnostics verdicts, and troubleshooting. |
 | [Roadmap](docs/roadmap.md) | Shipped, next up, and design notes for the planned work. |
 | [Changelog](CHANGELOG.md) | What changed in each release, from 0.1.0. |
 
@@ -412,7 +423,7 @@ The deep reference lives in [`docs/`](docs/) — the README stays focused on wha
 
 ## Roadmap
 
-**Shipped** — duplicate detection, prompt-injection blocking, full audit logging (Turso / libSQL), the chat UI, PII redaction on input and output, RBAC, persisted chat sessions, multi-turn context, a configurable per-deployment pattern policy, PII redaction for code, and per-user usage limits, the OpenAI-compatible endpoint (`/v1`), a provider registry (local models and any OpenAI-compatible provider through `PROVIDERS_FILE`), action policy rules, tool calling on `/v1` (OpenCode and Cline in agent mode, off by default), database resilience (retry, circuit breaker, an audit journal and `GET /storage/status`), provider fallback chains with a per-provider breaker and a native Anthropic adapter (opt-in; `GET /providers/status`), real-time streaming on `/v1` and in the chat UI (opt-in, per role), and an MCP gateway with skills (opt-in; `POST /mcp`), semantic duplicate detection (opt-in, shadow before enforce; see [Semantic matching](docs/features.md#semantic-matching)), and multi-instance deployment (a sticky, health-checked balancer, `GET /ready` and a rolling restart; see [Multiple instances](docs/deployment.md#multiple-instances)).
+**Shipped** — duplicate detection, prompt-injection blocking, full audit logging (PostgreSQL), the chat UI, PII redaction on input and output, RBAC, persisted chat sessions, multi-turn context, a configurable per-deployment pattern policy, PII redaction for code, and per-user usage limits, the OpenAI-compatible endpoint (`/v1`), a provider registry (local models and any OpenAI-compatible provider through `PROVIDERS_FILE`), action policy rules, tool calling on `/v1` (OpenCode and Cline in agent mode, off by default), database resilience (retry, circuit breaker, an audit journal and `GET /storage/status`), provider fallback chains with a per-provider breaker and a native Anthropic adapter (opt-in; `GET /providers/status`), real-time streaming on `/v1` and in the chat UI (opt-in, per role), and an MCP gateway with skills (opt-in; `POST /mcp`), semantic duplicate detection (opt-in, shadow before enforce; see [Semantic matching](docs/features.md#semantic-matching)), and multi-instance deployment (a sticky, health-checked balancer, `GET /ready` and a rolling restart; see [Multiple instances](docs/deployment.md#multiple-instances)).
 
 **Next up** — nothing is committed. Resilience has shipped on both sides: the database (retry, circuit breaker and an audit journal, PRD-018: see [What a database outage does](docs/deployment.md#what-a-database-outage-does)) and the providers (ordered fallback chains, a per-provider breaker and a native Anthropic adapter, PRD-022: see [Provider fallback and Anthropic](docs/features.md#provider-fallback-and-anthropic) and [Provider outages](docs/deployment.md#provider-outages)).
 

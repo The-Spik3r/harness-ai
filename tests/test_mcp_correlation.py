@@ -4,7 +4,7 @@ A `/v1` alias row is written the way step 8 writes it (`decision_rows` of an
 `evaluate_all(aliases=)` decision) with an injected timestamp; the gateway's
 pre-forward row is `record(mcp=McpRecord(link_candidates=...))`, which claims the
 newest linkable alias row in the same statement as its own insert. Every test
-uses `temp_db`; against libSQL they run in CI.
+uses `temp_db`; they run against a real PostgreSQL in CI too.
 """
 
 import dataclasses
@@ -93,9 +93,9 @@ def test_a_matching_alias_row_is_linked_with_its_audit_id(temp_db):
 def test_the_alias_rows_audit_id_is_copied(temp_db):
     with database.get_connection() as conn:
         audit_id = conn.execute(
-            "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, 'u', 'h')",
+            "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, 'u', 'h') RETURNING id",
             (_ts(10),),
-        ).lastrowid
+        ).fetchone()["id"]
     v1 = _insert_v1(audit_id=audit_id)
     gw = _gateway()
     row = _by_id()[gw]

@@ -35,8 +35,8 @@ Rulings recorded with the orchestrator (plan "Design decisions"):
 - D-4 One journal and one thread per process: `start()` / `stop()` are
   reference counted, so both lifespans running in one process share the first's
   journal and the last `stop()` closes it.
-- Stalled shutdown: the driver has no read timeout, so `stop()` joins the thread
-  for `_DRAIN_STOP_JOIN_SECONDS`, logs a WARNING if it is still alive, and then
+- Stalled shutdown: a drain call against a server that stopped answering lasts until
+  its statement timeout, which a deployment may raise, so `stop()` joins the thread for `_DRAIN_STOP_JOIN_SECONDS`, logs a WARNING if it is still alive, and then
   closes the journal anyway. An entry that committed but was not marked replays
   as a no-op at the next boot.
 
@@ -58,11 +58,11 @@ from app.services.circuit_breaker import BreakerOpen
 logger = logging.getLogger(__name__)
 
 # Between two drained entries: one entry per transaction and a short yield so
-# live traffic shares the one client (PRD-018 Risk 7).
+# recovery does not compete with live traffic for the disk (PRD-018 Risk 7).
 _DRAIN_YIELD_SECONDS = 0.01
 # Journal empty, breaker not ready, storage unavailable, or an entry held back.
 _DRAIN_IDLE_SECONDS = 1.0
-# How long stop() waits for a drain call in flight (the driver has no read timeout).
+# How long stop() waits for a drain call in flight (see "Stalled shutdown").
 _DRAIN_STOP_JOIN_SECONDS = 5.0
 
 _THREAD_NAME = "audit-journal-drainer"

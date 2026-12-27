@@ -27,15 +27,14 @@ subtracted per call; a tools-cache refresh is an upstream round trip):
     M3-M9   `mcp_gateway.call` alone, on the same event loop through the
             portal: the gateway's own work.
 
-**Database.** An embedded libSQL file in a temp directory, removed on exit; the
-script takes no database URL and can never touch a shared database.
-`Settings` refuses a file URL at import (`app/config.py`) but does not validate
-on assignment, so the script sets `DATABASE_URL` to a placeholder before the
-`app.` imports and assigns the file path afterwards. That override lives here
-and nowhere in `app/`. The placeholder is never connected to.
+**Database.** A PostgreSQL database created for the run on the server that
+`--database-url` names (default: $HARNESS_TEST_DATABASE_URL, or the test server of
+tests/conftest.py) and dropped on exit, so the script never touches the tables of a
+database that exists. It refuses a server that is not on this host. PRD-023 took its
+figures on a local libSQL file, with no network in between.
 
 **Round trips.** Every `database.get_connection()` is one unit of work
-(`_session`); the opens are counted per call, with the names of the units of
+(`_unit_of_work`); the opens are counted per call, with the names of the units of
 work and the statements each issues. The usage gate is real (`USAGE_LIMITS_ENABLED`,
 a bench identity with a rate override far above `--runs`), and the `/v1` alias
 prefixes are configured so the allowed arm takes the claim path
@@ -48,30 +47,35 @@ Usage:
 """
 
 import argparse
+import contextlib
 import math
 import os
 import platform
+import secrets
 import shutil
 import statistics
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# `app.config.settings` is built at import and refuses a file URL, so the
-# environment gets a placeholder (never connected to) *before* the first `app.`
-# import; `_run` assigns the real file afterwards. Same bootstrap order as
-# scripts/measure_usage_latency.py: do not "tidy" the imports above it.
-_PLACEHOLDER_ENDPOINT = "http://127.0.0.1:8080"
-os.environ["DATABASE_URL"] = _PLACEHOLDER_ENDPOINT
+# `app.config.settings` is built at import and DATABASE_URL has no default, so the
+# environment gets one *before* the first `app.` import; `_run` assigns the run's own
+# database afterwards. Same bootstrap order as scripts/measure_usage_latency.py: do not
+# "tidy" the imports above it.
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_DEFAULT_ENDPOINT = "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
+os.environ["DATABASE_URL"] = _DEFAULT_ENDPOINT
 os.environ.setdefault("OPENROUTER_API_KEY", "measurement-stub-key")
 os.environ.setdefault("ADMIN_TOKEN", "measurement-admin-token")
 
+import psycopg  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -113,7 +117,7 @@ _DEFAULT_TARGET_MS = 25.0
 class Recording:
     """A connection proxy that records the SQL issued through it.
 
-    `__enter__`/`__exit__` are not decoration: `database._session()` does
+    `__enter__`/`__exit__` are not decoration: `database._unit_of_work()` does
     `with conn:`, so a proxy without them turns every write into an
     AttributeError instead of a measurement.
     """
@@ -221,9 +225,27 @@ class UpstreamClock:
 # --------------------------------------------------------------------------
 
 
-def _configure(workdir: Path, stub_url: str) -> Identity:
-    """File database, config, policy and a bench identity; returns the identity."""
-    settings.DATABASE_URL = str(workdir / "mcp-latency.db")
+@contextlib.contextmanager
+def _own_database(server_url: str) -> Iterator[str]:
+    """The URL of a new, empty database on that server, dropped on the way out."""
+    parts = urlsplit(server_url)
+    if parts.hostname not in _LOCAL_HOSTS:
+        raise SystemExit(
+            f"Refusing to create a database on a non-local server: host {parts.hostname!r}\n"
+            "Point --database-url at the local PostgreSQL test server."
+        )
+    name = f"harness_mcp_latency_{secrets.token_hex(4)}"
+    with psycopg.connect(server_url, autocommit=True) as server:
+        server.execute(f"CREATE DATABASE {name}")
+        try:
+            yield parts._replace(path=f"/{name}").geturl()
+        finally:
+            server.execute(f"DROP DATABASE {name} WITH (FORCE)")
+
+
+def _configure(workdir: Path, stub_url: str, database_url: str) -> Identity:
+    """Database, config, policy and a bench identity; returns the identity."""
+    settings.DATABASE_URL = database_url
     database.init_db()
     settings.RBAC_ENABLED = True
     settings.USAGE_LIMITS_ENABLED = True
@@ -325,7 +347,7 @@ def _report(
     lines = [
         "",
         "--- PRD-023 STORY-019 MCP gateway latency ---",
-        "  database      : embedded libSQL file (temp directory, removed on exit)",
+        "  database      : PostgreSQL, a database of its own, dropped on exit",
         f"  upstream      : stub MCP server on 127.0.0.1:{stub_port}" if stub_port else "  upstream      : stub MCP server",
         f"  host          : {platform.node()} ({platform.system()} {platform.release()})",
         f"  python        : {platform.python_version()}",
@@ -368,14 +390,14 @@ def _report(
 # --------------------------------------------------------------------------
 
 
-def _run(runs: int, target_ms: float) -> int:
+def _run(runs: int, target_ms: float, database_url: str) -> int:
     from tests.mcp_stub import start_stub  # the suite's stub launcher (a subprocess on a free port)
 
     workdir = Path(tempfile.mkdtemp(prefix="mcp-latency-"))
     stub = None
     try:
         stub = start_stub(workdir)
-        identity = _configure(workdir, stub.url)
+        identity = _configure(workdir, stub.url, database_url)
         clock = UpstreamClock()
         clock.wrap(mcp_upstream, "call_tool")
         clock.wrap(mcp_upstream, "list_tools")
@@ -394,7 +416,7 @@ def _run(runs: int, target_ms: float) -> int:
     finally:
         if stub is not None:
             stub.stop()
-        database._invalidate_client()
+        database._renew_pool()
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -402,11 +424,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Measure the MCP gateway's overhead (M0-M9 and M3-M9, upstream excluded) and its "
-            "database round trips against the stub on a local libSQL file (PRD-023 STORY-019). "
+            "database round trips against the stub on a local PostgreSQL (PRD-023 STORY-019). "
             "Records numbers; asserts none."
         )
     )
     parser.add_argument("--runs", type=int, default=50, help="timed runs per arm and figure (default 50)")
+    parser.add_argument(
+        "--database-url",
+        default=os.environ.get("HARNESS_TEST_DATABASE_URL") or _DEFAULT_ENDPOINT,
+        help="a local PostgreSQL server, as a role that may create databases "
+        "(default: $HARNESS_TEST_DATABASE_URL or the test server)",
+    )
     parser.add_argument(
         "--target-ms", type=float, default=_DEFAULT_TARGET_MS,
         help=f"p95 target in ms, printed as MET or MISSED (default {_DEFAULT_TARGET_MS:g})",
@@ -419,7 +447,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.runs < 1:
         print("--runs must be at least 1", file=sys.stderr)
         return 1
-    return _run(args.runs, args.target_ms)
+    with _own_database(args.database_url) as database_url:
+        return _run(args.runs, args.target_ms, database_url)
 
 
 if __name__ == "__main__":

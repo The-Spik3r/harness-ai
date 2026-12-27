@@ -57,7 +57,8 @@ def _db_clock() -> tuple[str, str]:
     """Today and yesterday, by the database's clock."""
     with get_connection() as conn:
         today, yesterday = conn.execute(
-            "SELECT date('now'), date('now', '-1 day')"
+            "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'),"
+            " to_char(now() AT TIME ZONE 'UTC' - interval '1 day', 'YYYY-MM-DD')"
         ).fetchone()
     return today, yesterday
 
@@ -74,7 +75,7 @@ def _insert_day(
         conn.execute(
             "INSERT INTO usage_daily (user_id, day, requests, input_tokens, "
             "output_tokens, unsplit_tokens, window_start, window_requests) "
-            "VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
+            "VALUES (%s, %s, %s, %s, %s, %s, 0, 0)",
             (user_id, day, requests, input_tokens, output_tokens, unsplit_tokens),
         )
 

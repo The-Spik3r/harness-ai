@@ -117,7 +117,7 @@ def _requests_today(user_id: str) -> int:
     """The day's attempt count for `user_id`, 0 when it has no row at all."""
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT COALESCE(SUM(requests), 0) AS n FROM usage_daily WHERE user_id = ?",
+            "SELECT COALESCE(SUM(requests), 0) AS n FROM usage_daily WHERE user_id = %s",
             (user_id,),
         ).fetchone()
     return row["n"]
@@ -163,7 +163,7 @@ def _today(user_id: str):
         row = conn.execute(
             "SELECT COUNT(*) AS n, COALESCE(SUM(input_tokens), 0) AS i,"
             " COALESCE(SUM(output_tokens), 0) AS o, COALESCE(SUM(unsplit_tokens), 0) AS u"
-            " FROM usage_daily WHERE user_id = ?",
+            " FROM usage_daily WHERE user_id = %s",
             (user_id,),
         ).fetchone()
     return None if row["n"] == 0 else (row["i"], row["o"], row["u"])
@@ -175,7 +175,7 @@ def _seed_today(user_id: str, input_tokens: int) -> None:
         conn.execute(
             "INSERT INTO usage_daily "
             "(user_id, day, requests, window_start, window_requests, input_tokens) "
-            "VALUES (?, date('now'), 0, strftime('%s','now') / 60, 0, ?)",
+            "VALUES (%s, to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), 0, floor(extract(epoch FROM now()) / 60)::bigint, 0, %s)",
             (user_id, input_tokens),
         )
 
@@ -792,7 +792,7 @@ def test_a_charge_storage_failure_still_returns_success_with_its_row(
 
     with get_connection() as conn:
         day = conn.execute(
-            "SELECT day FROM usage_daily WHERE user_id = ?", (_JUAN.user_id,)
+            "SELECT day FROM usage_daily WHERE user_id = %s", (_JUAN.user_id,)
         ).fetchone()["day"]
     records = [r for r in caplog.records if r.name == "app.services.usage_limits"]
     assert len(records) == 1

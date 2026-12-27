@@ -37,7 +37,7 @@ precedent); it must not copy them.
 PRD-013 STORY-002 did the first of these: it added its eight names there and
 `test_no_arm_sets_these_prd013_fields`.
 
-Per the libSQL dev-server note: mass fixture errors here mean restart the
+Per the test-database note: mass fixture errors here mean restart the
 dev container, not bisect code.
 """
 
@@ -233,7 +233,7 @@ def _audit_rows_since(before_id: int) -> list:
         ids = [
             row["id"]
             for row in conn.execute(
-                "SELECT id FROM audit_logs WHERE id > ? ORDER BY id", (before_id,)
+                "SELECT id FROM audit_logs WHERE id > %s ORDER BY id", (before_id,)
             )
         ]
     return [get_audit_log(i) for i in ids]

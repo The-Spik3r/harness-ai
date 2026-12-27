@@ -122,7 +122,7 @@ def _set_updated_at(session_id: str, value: str) -> None:
     """
     with get_connection() as conn:
         conn.execute(
-            "UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?",
+            "UPDATE chat_sessions SET updated_at = %s WHERE session_id = %s",
             (value, session_id),
         )
 
@@ -142,7 +142,7 @@ def _add_message(session_id: str, content: str) -> None:
         conn.execute(
             """
             INSERT INTO chat_messages (session_id, kind, content, created_at)
-            VALUES (?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s)
             """,
             (session_id, "user", content, "2026-09-03T10:00:00Z"),
         )
@@ -151,7 +151,7 @@ def _add_message(session_id: str, content: str) -> None:
 def _count_messages(session_id: str) -> int:
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?",
+            "SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = %s",
             (session_id,),
         ).fetchone()
         return row["n"]
@@ -203,7 +203,7 @@ def test_every_statement_over_existing_rows_scopes_on_user_id():
     rows, and there is exactly one statement in this story that does not.
 
     The docstring is stripped through `ast` rather than by splitting on quotes:
-    several of these docstrings quote `WHERE user_id = ?` while explaining the
+    several of these docstrings quote `WHERE user_id = %s` while explaining the
     rule, so a test that read the prose would be no test at all -- and two of
     the functions hold triple-quoted SQL of their own, which is what a naive
     split gets wrong.
@@ -211,7 +211,7 @@ def test_every_statement_over_existing_rows_scopes_on_user_id():
     for name in THE_SIX:
         if name == "create_chat_session":
             continue
-        assert "user_id = ?" in _statements_of(name), name
+        assert "user_id = %s" in _statements_of(name), name
 
 
 def test_create_writes_the_owner_onto_the_row(temp_db):
@@ -224,7 +224,7 @@ def test_create_writes_the_owner_onto_the_row(temp_db):
 
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT user_id FROM chat_sessions WHERE session_id = ?",
+            "SELECT user_id FROM chat_sessions WHERE session_id = %s",
             (session_id,),
         ).fetchone()
     assert row["user_id"] == "ana"
@@ -610,7 +610,7 @@ def test_every_message_statement_scopes_on_user_id():
     owns and must prove the caller is that someone.
     """
     for name in THE_THREE:
-        assert "user_id = ?" in _statements_of(name), name
+        assert "user_id = %s" in _statements_of(name), name
 
 
 def test_list_chat_messages_orders_by_id_and_not_by_a_timestamp():
@@ -1491,7 +1491,7 @@ def test_count_ignores_the_limit_that_caps_the_list(monkeypatch, temp_db):
 
 def test_count_counts_only_the_callers_own_sessions(temp_db):
     """PRD Risk 2 over the one function whose answer is a number rather than a
-    row: a missing `WHERE user_id = ?` here would not leak a title, but it would
+    row: a missing `WHERE user_id = %s` here would not leak a title, but it would
     tell every user how many conversations everyone else is having."""
     _seed_users()
     create_chat_session("ana", "hers")

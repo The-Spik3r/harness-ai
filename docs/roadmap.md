@@ -10,7 +10,7 @@ What has shipped, what is next, and design notes for the planned work. The READM
 
 - [x] Duplicate detection (24h, exact match)
 - [x] Prompt-injection blocking (pattern list)
-- [x] Full audit logging (Turso / libSQL)
+- [x] Full audit logging (PostgreSQL)
 - [x] Chat UI
 - [x] Admin console — audit register, filters, summary, and later the Usage, Actions, Storage and Providers views
 - [x] PII redaction on input/output

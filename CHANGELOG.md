@@ -4,6 +4,21 @@ Notable changes per release. Each version links to its PRDs in [`.agents/PRDs/`]
 
 Versions 0.2.0 to 0.5.0 were tagged after the fact, on 2026-12-19, at the merge commit of the last PRD in each block. The date given is that merge's date.
 
+## [Unreleased]
+
+### Changed — action required
+- **Storage moved from libSQL / Turso to PostgreSQL.** `DATABASE_URL` now takes `postgresql://`; the old value stops startup. The compose stacks bring a `postgres` service and need `POSTGRES_PASSWORD`. Copy the data with `scripts/migrate_to_postgres.py`, and set up backups: see [Moving from libSQL / Turso](docs/deployment.md#moving-from-libsql--turso) and [Backup and restore](docs/deployment.md#backup-and-restore). Why, with the benefits and the costs: [Architecture decisions](docs/decisions.md#2-postgresql-replaces-libsql--turso).
+- `scripts/migrate_to_turso.py` is gone; the new script also reads its source, a SQLite file.
+
+### Added
+- `DB_POOL_MAX_SIZE`, `DB_CONNECT_TIMEOUT_SECONDS`, `DB_STATEMENT_TIMEOUT_SECONDS`.
+- Failure class `rolled_back` in `GET /storage/status` and the logs: a deadlock or timeout the server undid.
+- [Architecture decisions](docs/decisions.md): why each architecture change was made.
+
+### Fixed
+- One thread's rollback no longer discards another's audit row that was then reported as saved.
+- A slow or silent database no longer freezes the whole process, only the calls that wait for it, and those end after a timeout.
+
 ## [0.6.0] — 2026-12-26
 
 ### Added

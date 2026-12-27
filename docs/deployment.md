@@ -1,6 +1,6 @@
 # Persistence & deployment
 
-Where Harness AI keeps state, what is stored and who can read it, what a database outage does, what multi-instance deployment does and does not yet cover, and how to migrate off a legacy SQLite file.
+Where Harness AI keeps state, what is stored and who can read it, what a database outage does, what multi-instance deployment does and does not yet cover, how to back up and restore, and how to move off libSQL / Turso.
 
 ← Back to the [README](../README.md).
 
@@ -10,9 +10,33 @@ Where Harness AI keeps state, what is stored and who can read it, what a databas
 
 ### Where state lives
 
-All five tables the harness owns — `audit_logs`, `users`, `chat_sessions`, `chat_messages` and `usage_daily` (one usage counter row per user per UTC day) — live in a [Turso](https://turso.tech) (libSQL) database, reached over the network. There is no database file in the repository, in the image, or in the compose stack, and there is no local-file fallback: a `sqlite:` `DATABASE_URL` is a startup error rather than a file, deliberately, because a local database written to an ephemeral container layer is read by nobody and backed up by nobody. The one local state is the [audit journal](#what-a-database-outage-does): empty while the database is reachable, it holds audit rows only during an outage and lives on a named volume in the compose stack.
+Every table the harness owns — `audit_logs`, `users`, `chat_sessions`, `chat_messages`, `usage_daily` (one usage counter row per user per UTC day), `action_decisions` and `dedup_embeddings` — lives in one PostgreSQL database, named by `DATABASE_URL`. There is no local-file fallback: a `sqlite:` URL is a startup error rather than a file, deliberately, because a database written to an ephemeral container layer is read by nobody and backed up by nobody. The one other state is the [audit journal](#what-a-database-outage-does): empty while the database is reachable, it holds audit rows only during an outage and lives on a named volume in the compose stack.
 
-To provision one: create a database, take its `libsql://<database>-<org>.turso.io` URL and an auth token, and put both in `.env` as `DATABASE_URL` and `TURSO_AUTH_TOKEN`. Any libSQL endpoint works — the local dev server on `http://` is the same contract without the token.
+**In the compose stacks** the database is the `postgres` service: PostgreSQL 17 pinned by digest, data on the `harness-postgres` volume, no published port, default durability. Set one password in both `POSTGRES_PASSWORD` and `DATABASE_URL`. **You are now the one who backs it up** (below). The two stacks have separate compose projects, so each has a database of its own; to move from one to the other, dump and restore.
+
+**A server of your own** works the same: create a database and a role that owns it, and name both in `DATABASE_URL`, with TLS if it is remote. The application creates and migrates its tables at startup, so the role needs `CREATE` on the schema. Behind a transaction-mode pooler (PgBouncer) it is not tested: the session settings travel as startup `options`, which such poolers may refuse.
+
+**Connections.** Each process opens up to `DB_POOL_MAX_SIZE` connections, 36 at the default 32 pipeline workers. The API and the chat UI run in one process per instance, so two instances need 72 of the server's default 100.
+
+### Backup and restore
+
+The dump is a consistent snapshot and needs no downtime:
+
+```bash
+docker compose exec -T postgres pg_dump -U harness -d harness -Fc > harness-$(date +%F).dump
+```
+
+Copy it off the host, schedule it, and restore one somewhere before you rely on it. It contains prompts and token hashes: protect it as you protect the database.
+
+```bash
+docker compose stop harness-ai                       # -f docker-compose.lb.yml: stop harness-a harness-b
+docker compose exec -T postgres dropdb -U harness --force harness
+docker compose exec -T postgres createdb -U harness harness
+docker compose exec -T postgres pg_restore -U harness -d harness --exit-on-error < harness-2026-12-26.dump
+docker compose start harness-ai
+```
+
+A dump recovers to the moment it was taken. For less loss than that, use a managed PostgreSQL with point-in-time recovery, or set up WAL archiving; this repository does neither. A new major version of the image cannot read the volume of the old one: dump, recreate the volume, restore.
 
 ### What is stored, and who can read it
 
@@ -40,7 +64,7 @@ Two application instances can share one database behind a sticky, health-checked
 
 ```
 client --> lb (caddy 2.11.7, :$PORT) --+--> harness-a (in-container Caddy -> backend :8001) --+
-                                       |                                                      +--> shared Turso
+                                       |                                                      +--> shared PostgreSQL
                                        +--> harness-b (in-container Caddy -> backend :8001) --+
 ```
 
@@ -51,7 +75,7 @@ LB_COOKIE_SECRET=$(openssl rand -hex 32) docker compose -f docker-compose.lb.yml
 ```
 
 - The balancer config is `deploy/lb/Caddyfile`; the Caddy image is pinned by digest in `docker-compose.lb.yml`. The instances publish nothing; the `lb` service publishes `${PORT:-8000}`.
-- The file declares `name: harness-ai-lb`, so this stack has its own compose project and its own `harness-audit-buffer` volume. `docker compose down -v` of one stack therefore cannot destroy the other's audit journal. Before you run `down -v` on either, check that `GET /storage/status` shows `journal.entries == 0`: undrained entries are lost with the volume.
+- The file declares `name: harness-ai-lb`, so this stack has its own compose project and its own `harness-postgres` and `harness-audit-buffer` volumes. `docker compose down -v` of one stack therefore cannot destroy the other's database or audit journal; it does destroy its own. [Back up](#backup-and-restore) first, and check that `GET /storage/status` shows `journal.entries == 0`.
 - The two instances share that volume: each process locks its own journal file, and a journal left by a killed instance is adopted by its sibling or replacement (PRD-018).
 - `LB_COOKIE_SECRET` is required: compose refuses to start without it (Caddy itself would accept an empty value silently). Only the balancer reads it; nothing in `app/` does.
 - The Caddyfile names the services `harness-a` and `harness-b`, so `--scale` is not supported.
@@ -126,7 +150,7 @@ The image is built with `PORT`, and the in-image routing listens on it. Over pla
 - `--scale` of the instance services; IP-hash or round-robin affinity.
 - Not verified in isolation: websocket pass-through, and `stream_close_delay` across a config reload. The Docker E2E covers stickiness, a killed instance and a rolling restart end to end.
 
-**Security.** `docker compose config` prints the values from `.env`, including `TURSO_AUTH_TOKEN` and `ADMIN_TOKEN`: do not paste its output into a ticket or a chat.
+**Security.** `docker compose config` prints the values from `.env`, including `DATABASE_URL` with its password and `ADMIN_TOKEN`: do not paste its output into a ticket or a chat.
 
 ### Provider outages
 
@@ -162,18 +186,19 @@ python scripts/semantic_shadow_report.py --csv --out report.csv
 
 ### What a database outage does
 
-With the local file gone, every `POST /query` makes network round trips it never used to. With [usage limits](features.md#usage-limits) on, the default, there are five statements per request — the identity read, the usage gate, the duplicate check, the usage charge and the audit write — about 16 ms of it (p50, same-host dev server) for the two usage statements; with `USAGE_LIMITS_ENABLED=false` there are three. This section says what the harness does when one of them fails (PRD-018). The short version: a blip is ridden out with a retry, a sustained outage is refused fast with a `503` and a `Retry-After`, and the one write that can be postponed, the audit row, goes to a local journal and is drained when the database is back. **No gate ever answers from a cache, the journal or a guess.**
+Every `POST /query` makes network round trips to the database. With [usage limits](features.md#usage-limits) on, the default, there are five statements per request — the identity read, the usage gate, the duplicate check, the usage charge and the audit write; with `USAGE_LIMITS_ENABLED=false` there are three. This section says what the harness does when one of them fails (PRD-018). The short version: a blip is ridden out with a retry, a sustained outage is refused fast with a `503` and a `Retry-After`, and the one write that can be postponed, the audit row, goes to a local journal and is drained when the database is back. **No gate ever answers from a cache, the journal or a guess.**
 
-**What is retried.** Every storage call runs as one unit and is retried only when the failure says whether the statement ran. Failures are sorted into four classes in `app/db/database.py`, beside `_translated()`, which itself never retries:
+**What is retried.** Every storage call runs as one unit and is retried only when the failure says whether the statement ran. Failures are sorted into five classes in `app/db/database.py` (`_classify()`), from the SQLSTATE and from what was being done. Every unit runs in one transaction, so whatever fails before its `COMMIT` is sent has changed nothing:
 
-| Class | What it is | Did the statement run? | Retried? |
+| Class | What it is | Was anything applied? | Retried? |
 |---|---|---|---|
-| `NOT_SENT` | The connection was refused (`tcp connect error`), or a stream was found dead on `commit` | No | Yes, every call |
-| `DEAD_STREAM` | The stream was already closed when `execute` or a fetch ran | No | Yes, every call |
-| `OUTCOME_UNKNOWN` | A reset, a timeout, an unrecognised `Hrana:` error, a server restart window (`503` or `404`) | Unknown | Reads and idempotent writes only |
-| `STATEMENT` | A constraint, a syntax error, a missing table: the database answered | Yes, it was refused | Never, and it does not count toward the breaker |
+| `NOT_SENT` | No connection: refused, timed out, or none free within `DB_CONNECT_TIMEOUT_SECONDS` | No | Yes, every call |
+| `DEAD_STREAM` | The connection was lost, or the server stopped answering, before the `COMMIT` was sent | No | Yes, every call |
+| `ROLLED_BACK` | The server ended the transaction: a deadlock, a serialization failure, the statement timeout, no memory or disk | No | Yes, every call |
+| `OUTCOME_UNKNOWN` | The answer to the `COMMIT` was lost | Unknown | Reads and idempotent writes only |
+| `STATEMENT` | A constraint, a syntax error, a missing table: the database answered | No, it was refused | Never, and it does not count toward the breaker |
 
-The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_message`, `insert_user`) are retried only on `NOT_SENT` and on a `DEAD_STREAM` at `execute`, because repeating one that actually ran would count it twice. The audit writes are idempotent: each carries a `write_id` minted by the client and is inserted with `ON CONFLICT(write_id) DO NOTHING`, so a replay after an unknown outcome cannot write a second row. The budget is three attempts, full-jitter backoff of at most 50 ms and then 200 ms, and no new attempt starts once 2 s have passed. These are constants in the code, not settings. The deadline cannot shorten an attempt that is already running (see "What is still not covered").
+The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_message`, `insert_user`) are not retried on `OUTCOME_UNKNOWN`, because repeating one that actually landed would count it twice. The audit writes are idempotent: each carries a `write_id` minted by the client and is inserted with `ON CONFLICT(write_id) DO NOTHING`, so a replay after an unknown outcome cannot write a second row. The budget is three attempts, full-jitter backoff of at most 50 ms and then 200 ms, and no new attempt starts once 2 s have passed. These are constants in the code, not settings. The deadline cannot shorten an attempt that is already running (see "What is still not covered").
 
 **The circuit breaker.** Five consecutive operations that end in an infrastructure failure open a breaker, per process. While it is open, every storage call is refused at once, with no round trip, for 10 s; then one probe goes through, and its result closes or reopens it. **An open breaker refuses; it never admits.** Identity, the usage gate and the duplicate check fail closed, as they did before: a database that cannot be read does not turn into an unlimited, unchecked request. There is no cache of identity or of anything a gate reads. The break-glass `ADMIN_TOKEN` resolves without a database read, so it still works during an outage; a user's token cannot, because their identity read fails closed. The usage *charge*, written after the model has answered, fails open: the answer is returned, the failure is logged at `ERROR`, and the audit row keeps the token counts.
 
@@ -204,29 +229,40 @@ The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_m
 **What is still not covered.** Stated, not hidden:
 
 - **A resend that lands on another instance** before the first has drained is not held as a duplicate: the journal index is local to a process (residual threat T4). The window is the drain lag.
-- **Stalls are not fixed.** The driver has no read timeout. A call to a database that accepts the connection and then goes silent returns only when the driver gives up (7-21 s measured), and the shared client serialises callers behind it. Retry fixes what a stall leaves behind and the breaker stops it repeating, but the 2 s deadline cannot shorten an attempt in flight.
+- **A stall ends after a timeout, not at once.** A server that accepts the connection and then goes silent holds each call for `DB_STATEMENT_TIMEOUT_SECONDS` plus one second (6 s by default), and only the thread that made it: the rest of the process goes on. The breaker then stops it repeating. The 2 s retry deadline does not shorten an attempt in flight.
 - **On a Windows host a refused connect takes about 2 s**, so the deadline allows one attempt there. Linux refuses in milliseconds and gets the three.
 - **`delete_chat_session` is idempotent**, so if the first attempt's commit landed but its reply was lost, the retry finds nothing and returns "not found": the data is right, and the message may read wrongly for a delete that worked.
 - **Four chat UI calls** (reloading the session list, selecting, renaming and deleting a chat) still resolve identity outside the storage handling and fall back to the generic error.
-- **`docker compose down -v` destroys undrained journal entries.** Check that `journal.entries` is `0` in `GET /storage/status` before removing the volume.
+- **`docker compose down -v` destroys the database** and undrained journal entries. [Back up](#backup-and-restore) first.
 - **The journal is not encrypted or signed** (T6, T7), and there is **no provider failover**: an OpenRouter outage still fails requests (see the [roadmap](roadmap.md)).
 
-**What it costs when nothing is wrong.** The retry and breaker code adds about **0.04 ms** (p50, four storage calls per request) against a local file database, which is within noise. Over the Docker Desktop dev server the same comparison read +0.80 ms inside a 1.70 ms spread, because each write there costs about 180 ms of volume commit: the 0.5 ms budget **cannot be resolved** at that noise floor, and the result is reported as unresolvable, not as a pass. The fault suite behind the behaviour above is `tests/test_db_resilience_*.py`; the opt-in chaos test that restarts a real server is described in [Testing](testing.md).
+**What it costs when nothing is wrong.** The retry and breaker code adds about **0.04 ms** (p50, four storage calls per request), which is within noise. What the database itself costs, and how it was measured against the libSQL server it replaced, is in the [evaluation](../.agents/spikes/postgres-evaluation.md). The fault suite behind the behaviour above is `tests/test_db_resilience_*.py`; the opt-in chaos test that restarts a real server is described in [Testing](testing.md).
 
-### Migrating an existing SQLite deployment
+### Moving from libSQL / Turso
 
-If you are upgrading a deployment that still holds a legacy `harness_ai.db`, `scripts/migrate_to_turso.py` copies `audit_logs` and `users` out of that file and into the database `DATABASE_URL` names.
+Versions up to 0.6.0 stored in a libSQL or Turso database. This version does not read it: with the old `DATABASE_URL` it stops at startup and says so. `scripts/migrate_to_postgres.py` copies every table.
+
+1. **Stop the old version.** A row written during the copy is not in it. Before you do, check that `GET /storage/status` shows `journal.entries == 0`.
+2. In `.env`, point `DATABASE_URL` at the new database and set `POSTGRES_PASSWORD`. Leave `TURSO_AUTH_TOKEN` as it is: the script reads it.
+3. Rebuild, start the database alone, and copy:
 
 ```bash
-python scripts/migrate_to_turso.py --source harness_ai.db --dry-run   # reports counts, writes nothing
-python scripts/migrate_to_turso.py --source harness_ai.db             # copies, then verifies
+docker compose build
+docker compose up -d --wait postgres
+docker compose run --rm harness-ai python scripts/migrate_to_postgres.py --source libsql://<db>-<org>.turso.io --dry-run
+docker compose run --rm harness-ai python scripts/migrate_to_postgres.py --source libsql://<db>-<org>.turso.io
+docker compose up -d
 ```
 
-Four properties matter when you run it:
+`--source` also takes `http://host:8080` for a self-hosted libSQL server, or the path of a database file.
 
-- **The source file is opened read-only and is never modified.** It stays authoritative until verification passes, and the script never deletes it — that is your decision, afterwards.
-- **A non-empty destination is refused, and there is no `--force`.** One file, one run. If your rows are spread across several files, only one of them can be copied.
-- **Verification is not optional.** The script checks per-table counts, compares every row by column name, confirms `audit_logs.id` values are preserved rather than regenerated, and reads a sample back through the application's own accessors. Any mismatch exits non-zero.
-- **Delete the source only after a clean run.** If the live database is inside a Docker volume rather than in the repository, extract it from the volume first — the file in your working tree may not be the one your deployment has been writing to.
+- **The source is only read**, and never deleted. Keep it until you no longer want to go back.
+- **All or nothing.** The copy is one transaction, and before it commits every row is compared, column by column, with a second read of the source. Any difference or error leaves the destination empty; fix the cause and run it again.
+- **A destination with rows is refused**, and there is no `--force`: ids are preserved, and two histories would collide on them. New ids continue after the highest the source ever gave.
+- **One value can change.** PostgreSQL text cannot hold a NUL character; it becomes U+FFFD, and the script says how many it replaced.
+
+**Going back.** Check out the previous version, restore the old `DATABASE_URL`, rebuild and start: the old database is as you left it. Rows written to PostgreSQL meanwhile are not in it, and there is no script to carry them back, so decide early. A journal entry written by either version drains on the other.
+
+A deployment still on a pre-0.2 `harness_ai.db` file can be copied the same way, with the file as `--source`.
 
 ---

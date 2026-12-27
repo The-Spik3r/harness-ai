@@ -7,8 +7,8 @@ silently not matching, and an `except` that stops firing does not raise, it lets
 the exception through.
 
 Translation from the driver's exceptions to these lives at the `app/db/database.py`
-boundary (`_translated()`), never here: this module deliberately imports no driver,
-so STORY-006 replaces the client underneath it without touching a line of it.
+boundary (`_storage_error()`), never here: this module deliberately imports no driver,
+so the move to PostgreSQL replaced the driver without changing a type in it.
 """
 
 from typing import Optional
@@ -21,10 +21,8 @@ class StorageError(Exception):
     lookup into a `DuplicateCheckError` rather than letting a driver exception
     escape into the query pipeline.
 
-    It is the base of the other two on purpose. It stands in for `sqlite3.Error`,
-    the root of the driver hierarchy, which subsumes both the missing-relation and
-    the constraint-violation cases -- so a caller catching the general failure
-    keeps catching the specific ones, exactly as `except sqlite3.Error` did.
+    It is the base of the others on purpose: a caller catching the general failure
+    keeps catching the specific ones.
     """
 
 
@@ -54,7 +52,7 @@ class IntegrityError(StorageError):
     usable CLI error instead of a traceback.
 
     `constraint` names what failed (`"users.user_id"`, `"users.token_hash"`, or
-    `None` when the driver's message cannot be parsed), so a caller *can* tell the
+    the constraint's own name when it has no column here), so a caller *can* tell the
     two duplicates apart -- the capability `insert_user()`'s docstring has always
     claimed its caller needs. The CLI does not branch on it yet: it prints one
     message for both cases, and
@@ -63,7 +61,7 @@ class IntegrityError(StorageError):
     own story.
 
     The name matches the driver's *concept*, not its class. Nothing here inherits
-    from `sqlite3`.
+    from `psycopg`.
     """
 
     def __init__(self, constraint: Optional[str], message: str) -> None:
@@ -80,13 +78,12 @@ class DatabaseUnreachableError(StorageError):
     been raised or will not be. Liveness after a successful start is deliberately
     out of MVP scope (PRD Section 4, Section 13).
 
-    A `StorageError` like the rest, so `app/services/duplicate_checker.py` keeps
-    the breadth `except sqlite3.Error` gave it. That arm is not what catches this
-    one in practice -- nothing has started yet -- but the type should not lie
+    A `StorageError` like the rest, although no arm that catches one is running
+    when this is raised -- nothing has started yet: the type should not lie
     about what it is: a storage failure.
 
     `endpoint` is the sanitized `scheme://host[:port]`, never the configured URL:
-    a libSQL endpoint may carry `?authToken=...`, and PRD Section 9 requires the
+    that one carries the password, and PRD Section 9 requires the
     credential to be "never logged, never echoed in error messages". The raiser
     has already stripped it, so a caller may print this attribute freely.
     """
@@ -102,10 +99,10 @@ class DatabaseAuthError(StorageError):
     The distinction from `DatabaseUnreachableError` is the whole point of having
     two types: "cannot reach the endpoint" sends an operator to `DATABASE_URL`
     and the network, "the credential was refused" sends them to
-    `TURSO_AUTH_TOKEN`. One generic "database error" would send them nowhere.
+    its user and password. One generic "database error" would send them nowhere.
 
     `endpoint` carries the same sanitized value, for the same reason. What this
-    exception must never carry is the token itself -- naming the *setting* is the
+    exception must never carry is the password itself -- naming the *setting* is the
     entire message, and `app/db/database.py` redacts the driver's own text before
     embedding it.
     """

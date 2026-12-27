@@ -59,7 +59,7 @@ def _raiser(exc):
     return _raise
 
 
-def _outage(msg="Hrana: STREAM_EXPIRED"):
+def _outage(msg="PostgreSQL execute failed: connection lost"):
     return StorageUnavailableError(msg, retry_after_seconds=2)
 
 
@@ -69,7 +69,7 @@ def _caused(cls, cause):
         try:
             raise cause
         except Exception as inner:
-            raise cls("Hrana: stream expired") from inner
+            raise cls("PostgreSQL execute failed: connection lost") from inner
     except cls as exc:
         return exc
 
@@ -113,14 +113,14 @@ async def test_send_storage_unavailable_in_resolve_unlocks_the_composer(monkeypa
     assert bubble.kind == bubble.content == "internal_error"
     assert bubble.detail == STORAGE_UNAVAILABLE_NOT_SENT_NOTICE
     assert bubble.prompt == "hello"
-    assert "Hrana" not in bubble.detail
+    assert "PostgreSQL" not in bubble.detail
     assert state.input_text == "hello"
 
 
 @pytest.mark.asyncio
 async def test_send_plain_storage_error_in_resolve_uses_the_same_bubble(monkeypatch):
     monkeypatch.setattr(
-        chat_state_mod, "resolve", _raiser(StorageError("Hrana: SQL_PARSE_ERROR"))
+        chat_state_mod, "resolve", _raiser(StorageError("PostgreSQL execute failed: 42601 SyntaxError"))
     )
     state = _make_state()
     await _send(state, "hello")
@@ -159,7 +159,7 @@ async def test_send_resolves_off_the_event_loop(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "exc",
-    [_outage("Hrana: x"), StorageError("Hrana: SQL_PARSE_ERROR")],
+    [_outage("PostgreSQL commit failed"), StorageError("PostgreSQL execute failed: 42601 SyntaxError")],
     ids=["unavailable", "statement"],
 )
 async def test_login_storage_unavailable_shows_the_storage_notice(monkeypatch, exc):
@@ -197,20 +197,20 @@ _GATES = [DuplicateCheckError, UsageLimitError, ChatSessionError]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls", _GATES)
 async def test_gate_fault_caused_by_an_outage_shows_fixed_copy(monkeypatch, cls):
-    exc = _caused(cls, _outage("Hrana: stream expired"))
+    exc = _caused(cls, _outage("PostgreSQL execute failed: connection lost"))
     _stub_pipeline_raising(monkeypatch, exc)
     state = _make_state()
     await _send(state, "hello")
     bubble = state.messages[-1]
     assert bubble.kind == "internal_error"
     assert bubble.detail == STORAGE_UNAVAILABLE_NOT_SENT_NOTICE
-    assert "Hrana" not in bubble.detail
+    assert "PostgreSQL" not in bubble.detail
     assert state.pending is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls", _GATES)
-@pytest.mark.parametrize("cause", [StorageError("Hrana: SQL_PARSE_ERROR"), None])
+@pytest.mark.parametrize("cause", [StorageError("PostgreSQL execute failed: 42601 SyntaxError"), None])
 async def test_gate_fault_with_a_non_transient_cause_keeps_todays_detail(
     monkeypatch, cls, cause
 ):
@@ -282,7 +282,7 @@ def _rendered():
         "PYTHONPATH": os.pathsep.join([str(root / "chat_ui"), str(root)]),
         "PYTHONUTF8": "1",
     }
-    env.setdefault("DATABASE_URL", "http://127.0.0.1:8080")
+    env.setdefault("DATABASE_URL", "postgresql://postgres:harness@127.0.0.1:5433/harness_test")
     done = subprocess.run(
         [sys.executable, "-c", _RENDER_SCRIPT], cwd=root / "chat_ui", env=env,
         capture_output=True, text=True, timeout=120,

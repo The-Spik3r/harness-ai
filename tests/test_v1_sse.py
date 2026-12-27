@@ -803,7 +803,7 @@ async def _until_rows(n):
 def _charged():
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT input_tokens, output_tokens FROM usage_daily WHERE user_id = ?", (_AUTH_USER_ID,)
+            "SELECT input_tokens, output_tokens FROM usage_daily WHERE user_id = %s", (_AUTH_USER_ID,)
         ).fetchone()
     return (row["input_tokens"], row["output_tokens"])
 

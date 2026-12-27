@@ -143,8 +143,7 @@ def test_status_makes_no_database_or_network_call(clock, registry, monkeypatch):
 
     monkeypatch.setattr(database, "_unit_of_work", boom)
     monkeypatch.setattr(database, "get_connection", boom)
-    monkeypatch.setattr(database, "_session", boom)
-    monkeypatch.setattr(database, "_shared_client", boom)
+    monkeypatch.setattr(database, "_shared_pool", boom)
     monkeypatch.setattr(socket, "create_connection", boom)
 
     assert set(_get()["providers"]) == {"alpha", "anthropic-direct"}

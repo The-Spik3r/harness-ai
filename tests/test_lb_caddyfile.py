@@ -176,14 +176,14 @@ def test_compose_instances_match_the_upstreams_and_only_lb_publishes_ports():
     # PRD-019 F4 / D7: two named services, the same ones the Caddyfile proxies
     # to; only lb publishes the (build-time) $PORT.
     services = _compose(_COMPOSE_LB)["services"]
-    instances = {name for name in services if name != "lb"}
+    instances = {name for name, service in services.items() if "build" in service}
     assert instances == {"harness-a", "harness-b"}
 
     upstream_line = [ln for ln in _lines() if ln.startswith("reverse_proxy")][0]
     hosts = re.findall(r"(\S+?):\{\$PORT\}", upstream_line)
     assert len(hosts) == 2 and set(hosts) == instances
 
-    for name in instances:
+    for name in (*instances, "postgres"):
         assert "ports" not in services[name], f"{name} must publish no port"
     assert services["lb"]["ports"] == ["${PORT:-8000}:${PORT:-8000}"]
 

@@ -65,7 +65,7 @@ disclosure keeps users safe while the hole is open.
 - **Cross-tenant access** — reading, writing, or probing another account's chat
   transcripts, audit rows, or usage counters.
 - **Audit integrity** — causing a request to leave no audit row, or to write a false one.
-- **Secret exposure** — leaking `ADMIN_TOKEN`, `TURSO_AUTH_TOKEN`, `OPENROUTER_API_KEY`, or
+- **Secret exposure** — leaking `ADMIN_TOKEN`, the password in `DATABASE_URL`, `OPENROUTER_API_KEY`, or
   a user token through logs, errors, or responses.
 - **Denial of service** reachable by an authenticated caller, such as a pattern regex that
   backtracks catastrophically (see [`docs/features.md`](docs/features.md#pattern-policy)).
@@ -79,7 +79,7 @@ rather than secret:
 - A deployment that disables a control on purpose (`PII_REDACTION_ENABLED=false`,
   `RBAC_ENABLED=false`, `USAGE_LIMITS_ENABLED=false`, `CHAT_HISTORY_ENABLED=false`).
 - Misconfiguration of the operator's own environment — a leaked `.env`, a world-readable
-  Turso token, a database exposed to the public internet.
+  database password or backup, a database exposed to the public internet.
 - Vulnerabilities in third-party dependencies, unless this project uses them in a way that
   makes the issue exploitable here — report those upstream, and tell us if we need to pin
   or patch.

@@ -582,6 +582,135 @@ _DELIBERATELY_SUPERSEDED_TESTS = {
         "test_the_chat_modules_are_unchanged_since_prd_006_began",
         "test_the_pinned_suites_are_byte_unmodified",
     },
+    # The move to PostgreSQL. Each entry pinned something only libSQL or its driver did.
+    # The Turso URL and token rules; replaced by the PostgreSQL URL, TLS and password rules.
+    "tests/test_config.py": {
+        "test_a_token_carried_inside_the_url_is_not_echoed_either",
+        "test_a_valid_remote_pair_constructs",
+        "test_env_example_carries_no_sqlite_url",
+        "test_env_example_documents_both_turso_vars_with_a_comment",
+        "test_env_example_turso_vars_appear_in_settings_field_order",
+        "test_https_is_remote_even_though_it_starts_like_http",
+        "test_local_dev_server_without_a_token_is_accepted",
+        "test_no_failure_message_ever_echoes_the_token",
+        "test_remote_endpoint_without_a_token_is_a_startup_error",
+        "test_unsupported_scheme_names_the_accepted_ones",
+    },
+    # The Hrana stream expiry; replaced by a lost connection and a refused statement.
+    "tests/test_conftest_fixtures.py": {
+        "test_reset_recovers_from_a_stream_expired_between_probe_and_statement",
+        "test_reset_still_raises_a_failure_that_is_not_a_dead_stream",
+    },
+    # One shared client and its dead stream; replaced by the pool (reuse, idle probe, rebuild, terminated connection, exhaustion) and password redaction.
+    "tests/test_db.py": {
+        "test_a_busy_client_is_not_probed",
+        "test_a_constraint_violation_does_not_discard_the_client",
+        "test_a_dead_stream_is_discarded_and_the_call_is_served",
+        "test_a_dead_stream_mid_statement_invalidates_without_retrying",
+        "test_a_missing_table_does_not_discard_the_client",
+        "test_a_second_connection_failure_surfaces_rather_than_looping",
+        "test_classify_names_the_token_setting_for_an_auth_failure",
+        "test_many_threads_finding_the_stream_dead_together_build_one_client",
+        "test_no_guard_message_ever_echoes_the_token",
+        "test_redacted_removes_a_token_carried_in_driver_text",
+        "test_the_captured_dead_stream_messages_are_told_from_statement_failures",
+        "test_the_shared_client_is_rebuilt_when_the_database_url_changes",
+        "test_the_shared_client_is_reused_across_calls",
+    },
+    # Renamed for the server and the credential they now use.
+    "tests/test_db_check_ready.py": {
+        "test_happy_path_against_the_libsql_dev_server",
+        "test_the_warning_never_carries_the_token",
+    },
+    # The libsql patch points and error texts; replaced by the psycopg ones.
+    "tests/test_db_isolation_harness.py": {
+        "test_a_client_cached_by_an_earlier_test_is_not_lent",
+        "test_a_direct_libsql_connect_is_refused_and_names_the_test",
+        "test_a_failing_db_test_reports_libsql_diagnostics",
+        "test_a_test_that_is_not_db_has_both_patch_points_refused",
+        "test_the_infra_markers_are_labelled_as_spelled",
+        "test_the_section_carries_neither_the_token_nor_sql",
+        "test_the_verdict_on_os_error_10060",
+    },
+    # The cached client and its lock; replaced by the pooled connection the probe leaves behind.
+    "tests/test_db_resilience_breaker.py": {
+        "test_a_failed_probe_keeps_the_cache_and_a_foreign_error_propagates",
+        "test_the_probe_caches_the_new_client_on_success",
+        "test_the_probe_holds_the_client_lock_and_nobody_waits_on_the_breaker",
+        "test_the_real_probe_closes_the_breaker_and_its_client_is_kept",
+    },
+    # Renamed: a restart is now absorbed as lost pooled connections.
+    "tests/test_db_resilience_chaos.py": {
+        "test_a_server_restart_under_a_live_client_is_absorbed_as_a_dead_stream",
+    },
+    # Driver texts and phase labels; replaced by SQLSTATE x phase.
+    "tests/test_db_resilience_classify.py": {
+        "test_a_commit_phase_baton_is_a_storage_error_classified_not_sent",
+        "test_a_non_value_error_passes_through_unlabelled",
+        "test_an_unrecognised_hrana_text_is_never_not_sent",
+        "test_connection_execute_labels_and_reraises_the_same_object",
+        "test_cursor_execute_labels_and_reraises_the_same_object",
+        "test_cursor_fetches_label_and_reraise_the_same_object",
+        "test_every_other_commit_failure_stays_outcome_unknown",
+        "test_get_connection_labels_a_client_failure_connect",
+        "test_only_commit_turns_a_dead_stream_into_not_sent",
+        "test_phase_of_is_none_without_a_label",
+        "test_phase_of_reads_through_the_cause",
+        "test_statement_failures_are_statement_at_every_phase",
+        "test_the_commit_on_exit_is_labelled_commit",
+        "test_the_first_mark_wins",
+        "test_the_healthy_path_is_untouched",
+        "test_the_rollback_on_exit_is_labelled_rollback_and_keeps_the_body_as_context",
+        "test_translated_keeps_the_client_on_a_constraint_failure",
+        "test_translated_lets_a_non_hrana_value_error_through_untouched",
+        "test_translated_reraises_without_a_second_execute",
+    },
+    # LibSQL proved a dead stream on COMMIT was not sent. PostgreSQL cannot, so it is OUTCOME_UNKNOWN and a counter is not retried.
+    "tests/test_db_resilience_faults.py": {
+        "test_a_dead_stream_on_commit_is_not_sent_so_a_counter_is_retried",
+    },
+    # A rollback that raises, and the fresh client; `_Connection.rollback()` never raises.
+    "tests/test_db_resilience_retry.py": {
+        "test_a_non_driver_body_error_behind_a_dead_rollback_is_outcome_unknown",
+        "test_a_rollback_that_masks_the_body_is_judged_pessimistically",
+        "test_every_infrastructure_class_gets_a_fresh_client",
+        "test_failure_of_reads_the_nested_translated_shape",
+        "test_failure_of_takes_the_more_pessimistic_and_ties_go_to_the_body",
+        "test_failure_of_without_a_body_or_off_the_rollback_phase_is_plain",
+    },
+    # The embedded libSQL launcher, which is gone; the E2E takes a database URL.
+    "tests/test_e2e_mcp_clients_script.py": {
+        "test_start_harness_without_a_launcher_keeps_its_argv",
+        "test_the_launcher_parses_its_three_modes_and_demands_the_database_file",
+    },
+    # The script is gone; replaced by tests/test_migrate_to_postgres_cli.py.
+    "tests/test_migrate_to_turso_cli.py": {
+        "test_a_hot_journal_is_refused_rather_than_recovered",
+        "test_a_missing_source_file_is_refused",
+        "test_a_source_with_an_unknown_column_is_refused",
+        "test_a_source_with_no_users_table_is_migrated_not_refused",
+        "test_added_columns_role_and_denied_permission_read_back_through_get_audit_log",
+        "test_batch_size_controls_the_number_of_insert_statements",
+        "test_clean_copy_copies_every_row_and_column",
+        "test_content_mismatch_with_matching_counts_exits_nonzero_and_names_the_column",
+        "test_content_verification_holds_when_read_through_a_fresh_client",
+        "test_count_mismatch_exits_nonzero_and_names_the_table",
+        "test_dest_columns_match_the_ddl",
+        "test_dry_run_writes_nothing",
+        "test_empty_source_succeeds_and_says_nothing_to_migrate",
+        "test_ids_are_preserved_not_regenerated",
+        "test_next_natural_insert_does_not_collide_with_preserved_ids",
+        "test_non_empty_destination_is_refused_without_writing",
+        "test_older_schema_source_copies_and_applies_destination_defaults",
+        "test_source_is_unmodified_after_a_failed_run_and_nothing_is_committed",
+        "test_source_is_unmodified_after_a_successful_run",
+        "test_the_source_connection_cannot_write",
+        "test_token_hashes_transfer_intact_and_the_unique_index_still_holds",
+    },
+    # The client lock is gone; replaced by an exhausted pool.
+    "tests/test_storage_status.py": {
+        "test_storage_status_answers_while_the_client_lock_is_held",
+    },
 }
 
 

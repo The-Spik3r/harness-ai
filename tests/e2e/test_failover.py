@@ -27,15 +27,15 @@ fails with a clear message when the machine is too slow. The audit rows are
 read at the end (a child per read, 1-2 s each), after the window.
 
 **Storage only in children** (the `test_openai_sdk.py` rule): user bootstrap and
-the final row dump run as subprocesses against `HARNESS_E2E_LIBSQL_URL`; the
+the final row dump run as subprocesses against `HARNESS_E2E_DATABASE_URL`; the
 rows read in the window come over `GET /audit`. Every prompt carries a run nonce
 and a counter, so the duplicate checker never rejects one.
 
 Run (skipped without `--run-e2e`; needs `pip install -r requirements-e2e.txt`):
 
-    docker run -d --name harness-libsql-e2e022 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 python -m pytest tests/e2e/test_failover.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e022
+    docker run -d --name harness-pg-e2e022 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres python -m pytest tests/e2e/test_failover.py -m e2e --run-e2e -v
+    docker rm -f harness-pg-e2e022
 """
 
 import ast
@@ -62,9 +62,9 @@ _OR_MODEL = "anthropic/claude-sonnet-4.6"
 _ANT_MODEL = "anthropic-direct/claude-sonnet-4-6"
 _ANT_UPSTREAM = "claude-sonnet-4-6"
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e022 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e022 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 
 NONCE = secrets.token_hex(4)

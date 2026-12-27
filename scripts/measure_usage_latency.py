@@ -18,7 +18,7 @@ costs with them is test_round_trip_cost_is_measured_and_reported's job; what
 this script answers is how much of that cost is the counter.
 
 **Which variant is measured.** STORY-009 verified that `RETURNING` works on
-`libsql==0.1.11` and shipped Path A: `admit_usage` is one `INSERT ... ON
+the libSQL driver of the time and shipped Path A, which PostgreSQL takes as is: `admit_usage` is one `INSERT ... ON
 CONFLICT ... DO UPDATE ... RETURNING`, one round trip. The upsert-plus-`SELECT`
 fallback (PRD-013 Risk 2) was never built. The script does not take that on
 trust: before timing, it records the SQL each call issues and refuses to run
@@ -43,14 +43,14 @@ Usage:
 
     python scripts/measure_usage_latency.py
     python scripts/measure_usage_latency.py --runs 100
-    python scripts/measure_usage_latency.py --database-url http://127.0.0.1:8080
-    TURSO_AUTH_TOKEN=... python scripts/measure_usage_latency.py \
-      --database-url libsql://<db>.turso.io --allow-remote-database
+    python scripts/measure_usage_latency.py --database-url postgresql://postgres:harness@127.0.0.1:5433/harness_test
+    python scripts/measure_usage_latency.py --allow-remote-database \
+      --database-url 'postgresql://<user>:<password>@<host>/<db>?sslmode=verify-full'
 
 The dev server is the one the suite uses (tests/conftest.py):
 
-    docker run -d --name harness-libsql-dev -p 8080:8080 -e SQLD_NODE=primary \
-      ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
+    docker run -d --name harness-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=harness \
+      -e POSTGRES_DB=harness_test postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f -c fsync=off
 """
 
 import argparse
@@ -75,18 +75,18 @@ if str(REPO_ROOT) not in sys.path:
 # *before* the first `app.` import, not after argparse has run. Same bootstrap
 # as scripts/measure_history_latency.py:74-98, and the same warning: do not
 # "tidy" the imports back above it.
-_DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
+_DEFAULT_ENDPOINT = "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
 
 
 def _database_url(argv: Optional[Sequence[str]]) -> str:
-    """--database-url, else HARNESS_TEST_LIBSQL_URL, else the dev server."""
+    """--database-url, else HARNESS_TEST_DATABASE_URL, else the dev server."""
     args = list(sys.argv[1:] if argv is None else argv)
     for index, item in enumerate(args):
         if item == "--database-url" and index + 1 < len(args):
             return args[index + 1]
         if item.startswith("--database-url="):
             return item.split("=", 1)[1]
-    return os.environ.get("HARNESS_TEST_LIBSQL_URL") or _DEFAULT_ENDPOINT
+    return os.environ.get("HARNESS_TEST_DATABASE_URL") or _DEFAULT_ENDPOINT
 
 
 def _bootstrap_environment(argv: Optional[Sequence[str]] = None) -> str:
@@ -109,9 +109,9 @@ def _guard_local(endpoint: str, allow_remote: bool) -> None:
     if host in _LOCAL_HOSTS:
         return
     raise SystemExit(
-        f"Refusing to write to a non-local database: {endpoint}\n"
+        f"Refusing to write to a non-local database: host {host!r}\n"
         "This script writes (and then deletes) one usage_daily row. Point "
-        "--database-url at the local libSQL dev server, or pass "
+        "--database-url at the local PostgreSQL test server, or pass "
         "--allow-remote-database if you are certain."
     )
 
@@ -120,8 +120,8 @@ _ENDPOINT = _bootstrap_environment()
 
 # As a program, the guard runs *here*, before the first `app.` import, and not
 # only in _measure_command. Settings() validates at import and refuses a remote
-# URL without TURSO_AUTH_TOKEN with a traceback that would hide this message,
-# and a remote URL that has a token should still be refused for the guard's
+# URL without `sslmode` with a traceback that would hide this message,
+# and a remote URL that is well formed should still be refused for the guard's
 # reason. When the tests import the module there is no command line to read,
 # so it does nothing.
 if __name__ == "__main__":
@@ -152,7 +152,7 @@ _VARIANT = (
 class Recording:
     """A connection proxy that records the SQL issued through it.
 
-    `__enter__`/`__exit__` are not decoration: `database._session()` does
+    `__enter__`/`__exit__` are not decoration: `database._unit_of_work()` does
     `with conn:`, so a proxy without them turns every write into an
     AttributeError instead of a measurement.
     """
@@ -288,7 +288,7 @@ def _cleanup(user_id: str) -> int:
     """
     with database.get_connection() as conn:
         return conn.execute(
-            "DELETE FROM usage_daily WHERE user_id = ?", (user_id,)
+            "DELETE FROM usage_daily WHERE user_id = %s", (user_id,)
         ).rowcount
 
 
@@ -306,7 +306,7 @@ def _report(
     lines = [
         "",
         "--- PRD-013 STORY-017 usage-limit latency ---",
-        f"  endpoint     : {endpoint}",
+        f"  endpoint     : {database._safe_endpoint(endpoint)}",
         f"  host         : {platform.node()} ({platform.system()} {platform.release()})",
         f"  python       : {platform.python_version()}",
         f"  runs         : {runs} timed per call, after 1 discarded warm-up pair",
@@ -390,8 +390,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--database-url",
         default=_ENDPOINT,
         help=(
-            "libSQL endpoint to measure against; read before argparse runs "
-            "(default: $HARNESS_TEST_LIBSQL_URL or " + _DEFAULT_ENDPOINT + ")"
+            "PostgreSQL URL to measure against; read before argparse runs "
+            "(default: $HARNESS_TEST_DATABASE_URL or " + _DEFAULT_ENDPOINT + ")"
         ),
     )
     parser.add_argument(

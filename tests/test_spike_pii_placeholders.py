@@ -78,7 +78,7 @@ def test_importing_the_spike_builds_no_analyzer_and_opens_no_connection():
         "from app.db import database\n"
         "assert pii_redactor._analyzer is None, pii_redactor._analyzer\n"
         "assert pii_redactor._pattern_analyzer is None, pii_redactor._pattern_analyzer\n"
-        "assert database._client is None, database._client\n"
+        "assert database._pool is None, database._pool\n"
     )
     env = {**os.environ, "OPENROUTER_API_KEY": "test-key", "ADMIN_TOKEN": "test-token"}
     completed = subprocess.run(
@@ -88,17 +88,17 @@ def test_importing_the_spike_builds_no_analyzer_and_opens_no_connection():
 
 
 def test_the_database_url_is_never_taken_from_dotenv(monkeypatch):
-    monkeypatch.delenv("HARNESS_TEST_LIBSQL_URL", raising=False)
-    assert spike._database_url([]) == "http://127.0.0.1:8080"
+    monkeypatch.delenv("HARNESS_TEST_DATABASE_URL", raising=False)
+    assert spike._database_url([]) == "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
     assert spike._database_url(["--database-url", "http://localhost:9"]) == "http://localhost:9"
     assert spike._database_url(["--database-url=http://localhost:9"]) == "http://localhost:9"
 
 
 def test_guards_refuse_a_remote_database_and_transcripts_in_the_repo(tmp_path):
     with pytest.raises(SystemExit):
-        spike._guard_local("libsql://example.turso.io", allow_remote=False)
-    spike._guard_local("libsql://example.turso.io", allow_remote=True)
-    spike._guard_local("http://127.0.0.1:8080", allow_remote=False)
+        spike._guard_local("postgresql://u:s3cret@db.example.com/prod", allow_remote=False)
+    spike._guard_local("postgresql://u:s3cret@db.example.com/prod", allow_remote=True)
+    spike._guard_local("postgresql://postgres:harness@127.0.0.1:5433/harness_test", allow_remote=False)
     with pytest.raises(SystemExit):
         spike._guard_outside_repo(_REPO_ROOT / "transcripts")
     spike._guard_outside_repo(tmp_path)

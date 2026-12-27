@@ -30,7 +30,7 @@ app answers `/v1/chat/completions` with the OpenAI error shape, so the pins
 above are proven against an app whose handlers are installed.
 
 Only the no-bearer tests reach no storage, so they are the ones that run
-under `-m "not db"`. Per the libSQL dev-server note: mass fixture errors here
+under `-m "not db"`. Per the test-database note: mass fixture errors here
 mean restart the dev container, not bisect code.
 """
 

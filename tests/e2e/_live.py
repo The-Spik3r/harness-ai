@@ -3,11 +3,11 @@
 Nothing here is a test or a fixture. Each module keeps its own thin
 module-scoped fixtures, with its own stub script, allowlist and settings, and
 builds them from these helpers: the stub upstream and `uvicorn app.main:app` as
-subprocesses on ephemeral ports, a child env pinned to the E2E libSQL, and the
+subprocesses on ephemeral ports, a child env pinned to the E2E database, and the
 user bootstrap and audit reads as children.
 
 Nothing here reaches storage in-process. Every storage access is a child with
-`DATABASE_URL` pinned to `HARNESS_E2E_LIBSQL_URL`, which must be loopback, so an
+`DATABASE_URL` pinned to `HARNESS_E2E_DATABASE_URL`, which must be loopback, so an
 E2E run never touches the unit suite's database or a real one.
 """
 
@@ -153,12 +153,12 @@ def run_tree(command: list, cwd: Path, env: dict, timeout: int):
 
 
 def resolve_e2e_db_url(recipe: str) -> str:
-    """`HARNESS_E2E_LIBSQL_URL`, or fail with `recipe`. Never another database."""
-    url = os.environ.get("HARNESS_E2E_LIBSQL_URL", "").strip()
+    """`HARNESS_E2E_DATABASE_URL`, or fail with `recipe`. Never another database."""
+    url = os.environ.get("HARNESS_E2E_DATABASE_URL", "").strip()
     if not url:
-        pytest.fail(f"HARNESS_E2E_LIBSQL_URL is not set. Start a throwaway libSQL: {recipe}")
+        pytest.fail(f"HARNESS_E2E_DATABASE_URL is not set. Start a throwaway PostgreSQL: {recipe}")
     if urlsplit(url).hostname not in LOOPBACK:
-        pytest.fail(f"HARNESS_E2E_LIBSQL_URL must be a loopback endpoint, got host {urlsplit(url).hostname!r}")
+        pytest.fail(f"HARNESS_E2E_DATABASE_URL must be a loopback endpoint, got host {urlsplit(url).hostname!r}")
     return url
 
 
@@ -166,7 +166,6 @@ def child_env(db_url: str, **extra) -> dict:
     return {
         **os.environ,
         **child_db_env(db_url),
-        "TURSO_AUTH_TOKEN": "",
         "PYTHONPATH": str(REPO_ROOT),
         **extra,
     }
@@ -203,7 +202,7 @@ def dump_rows(run, user_id: str) -> list:
 def dump_action_decisions(run, user_id: str) -> list:
     """That user's `action_decisions` rows, oldest first (PRD-017 STORY-016).
 
-    A child, like `dump_rows`: storage is only reached against `HARNESS_E2E_LIBSQL_URL`.
+    A child, like `dump_rows`: storage is only reached against `HARNESS_E2E_DATABASE_URL`.
     """
     proc = run("-c", DUMP_ACTIONS, user_id)
     assert proc.returncode == 0, f"action-decisions dump exited {proc.returncode}: {proc.stderr}"
@@ -262,22 +261,17 @@ class Harness:
 
 
 @contextlib.contextmanager
-def start_harness(cwd: Path, env: dict, launcher: Optional[Path] = None):
+def start_harness(cwd: Path, env: dict):
     """`uvicorn app.main:app` on a free port, with `env` plus a fresh ADMIN_TOKEN.
 
     Start it after the users exist: startup refuses an empty users table.
-
-    `launcher` (PRD-023 STORY-020) is a script that stands in for `python -m`'s entry
-    (`tests/e2e/_embedded_db.py`): argv becomes `[python, launcher, "-m", "uvicorn", ...]`.
-    None keeps the argv every existing caller gets.
     """
     port = free_port()
     admin_token = secrets.token_urlsafe(16)
     log_path = cwd / "uvicorn.log"
     with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
-            [sys.executable, *([str(launcher)] if launcher is not None else []),
-             "-m", "uvicorn", "app.main:app", "--app-dir", str(REPO_ROOT),
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--app-dir", str(REPO_ROOT),
              "--host", "127.0.0.1", "--port", str(port)],
             cwd=str(cwd),
             env={**env, "ADMIN_TOKEN": admin_token},

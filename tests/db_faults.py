@@ -1,84 +1,99 @@
 """A scripted fault injector for the storage layer (PRD-018 STORY-003, D18).
 
-`FaultScript` wraps `libsql.connect` so every client `database._shared_client()`
-builds is a `_FaultyClient`: a proxy over the real client that raises a scripted
-`ValueError` from `execute`, `commit` or `rollback`, and otherwise forwards. It is
-the harness STORY-004, 005 and 013 reuse; request it through the `faulty_db`
-fixture in `tests/conftest.py`.
+`FaultScript` wraps `database._open_connection` so every connection the pool opens is a
+`_FaultyConnection`: a proxy over the real one that raises a scripted psycopg exception
+from `connect`, `execute`, `commit` or `rollback`, and otherwise forwards. Request it
+through the `faulty_db` fixture in `tests/conftest.py`.
 
-**A new `ValueError` is raised on every fire, never a wrapper.** The proxy stands
-*under* `_Connection`, which labels the phase on whatever `ValueError` it sees, and
-under `_translated()`, which classifies by `Hrana:` text. The application cannot tell
-a fired fault from the driver (the `_RecordedClient` rule, `tests/conftest.py`).
+**A new exception is raised on every fire, of psycopg's own type.** The proxy stands
+*under* `_Connection`, which classifies by type and SQLSTATE, so the application cannot
+tell a fired fault from the driver (the `_RecordedConnection` rule, `tests/conftest.py`).
 
-**What each fault models.** Driver facts are from the STORY-001 spike
-(`.agents/spikes/PRD-018-driver-failure-surface.md`); none is re-measured here.
+**What each fault models.**
 
 | op / when | what the proxy does | models |
 |---|---|---|
-| `execute` / `before` | raises, does not forward | `NOT_SENT` (connect text) or `DEAD_STREAM` (baton / expired): the request did not run |
-| `execute` / `after` | forwards, then raises | a response lost **inside an open transaction**. `__exit__`'s forwarded rollback undoes the statement (spike Q1: DML is not durable before `commit()`), so nothing lands |
-| `commit` / `before` | `real.rollback()`, then raises | a server that dropped the stream and its transaction (spike V1: every dead-stream `commit` landed nothing). The real rollback also releases the write lock, so the retry does not wait ~2.1 s behind it (spike Q3) |
+| `connect` | raises, opens nothing | `NOT_SENT`: the server refused, or is not there |
+| `execute` / `before` | raises, does not forward | a connection lost before the statement ran, or a statement the server gave up on |
+| `execute` / `after` | forwards, then raises | a response lost **inside an open transaction**: the server rolls back when the client is gone, so nothing lands |
+| `commit` / `before` | `real.rollback()`, then raises | a connection lost before the server saw the COMMIT |
 | `commit` / `after` | `real.commit()`, then raises | **the effect landed and the response was lost**: the only honest landed `OUTCOME_UNKNOWN` |
-| `rollback` / either | `real.rollback()`, then raises | a dead-stream rollback masking the body's error (spike F4a) |
+| `rollback` / either | `real.rollback()`, then raises | a connection that died under the body's own error |
 
 **Matching.** `execute` faults match by the whitespace-normalised, upper-cased
-prefix `sql`; `commit` and `rollback` faults match by occurrence only, except that a
-`commit` fault with `follows` set matches only when the last `execute` on that client
+prefix `sql`; the others match by occurrence only, except that a
+`commit` fault with `follows` set matches only when the last `execute` on that connection
 started with it (STORY-013: "the commit of `admit_usage`" without counting commits;
 every unit commits, so the n-th commit moves whenever a read is added). `nth` is
-1-based among the calls a fault matches, counted across every client the script
-built, and `times` consecutive matches fail from there. The idle probe's
+1-based among the calls a fault matches, counted across every connection the script
+opened, and `times` consecutive matches fail from there. The idle probe's
 `SELECT 1` goes through the proxy too, so give an `execute` fault a specific `sql`
 prefix rather than the empty one.
 
-**Cursor-level `execute` is forwarded unscripted.** No `database.py` function uses
-`conn.cursor()`; add the fault there if one ever does.
-
-**Layering.** `install()` wraps whatever `libsql.connect` is at that moment, which
-in a `db` test is PRD-014's recorder, so every forwarded call is still recorded and
-a failing test still gets its `libsql diagnostics` section.
+**Layering.** `install()` wraps whatever `database._open_connection` is at that moment,
+which in a `db` test is PRD-014's recorder, so every forwarded call is still recorded and
+a failing test still gets its `storage diagnostics` section.
 """
 
 import threading
 from dataclasses import dataclass
-from typing import Literal
+from types import SimpleNamespace
+from typing import Callable, Literal
 
-import libsql
+import psycopg
+from psycopg import errors
 
 from app.db import database
 
-# --- captured texts (spike rows; the class each classifies as is in brackets) ---
+# --- What can go wrong. Each makes a new exception; its class is in brackets. ---
 
-#: spike row 1 (F1): the request never left. [NOT_SENT]
-CONNECT_REFUSED = (
-    "Hrana: `http error: `error trying to connect: tcp connect error: "
-    "Connection refused (os error 111)``"
-)
-#: spike rows 5 / 6 (F3a, F5): idle expiry. [DEAD_STREAM; NOT_SENT on `commit`]
-STREAM_EXPIRED = (
-    'Hrana: `api error: `status=400 Bad Request, body={"message":"The stream has '
-    'expired due to inactivity","code":"STREAM_EXPIRED"}``'
-)
-#: spike rows 7-9 (F4a): the server restarted under an open stream. [DEAD_STREAM]
-INVALID_BATON = "Hrana: `api error: `status=400 Bad Request, body=Received an invalid baton``"
-#: spike row 10 (F3c): restart window. [OUTCOME_UNKNOWN]
-NAMESPACE_SHUTDOWN_503 = (
-    'Hrana: `api error: `status=503 Service Unavailable, '
-    'body={"error":"Namespace store has shutdown"}``'
-)
-#: spike row 11 (F3c, F3d): restart window. [OUTCOME_UNKNOWN]
-NAMESPACE_MISSING_404 = (
-    'Hrana: `api error: `status=404 Not Found, '
-    'body={"error":"Namespace `default` doesn\'t exist"}``'
-)
-#: spike row 15 (synthetic): text the classifier has never seen. [OUTCOME_UNKNOWN]
-UNRECOGNISED = "Hrana: `something the classifier has never seen`"
-#: the primary-key violation `create_chat_session` can meet on a replay. [STATEMENT]
-UNIQUE_SESSION_ID = (
-    'Hrana: `stream error: `Error { message: "SQLite error: UNIQUE constraint failed: '
-    'chat_sessions.session_id", code: "SQLITE_CONSTRAINT" }``'
-)
+
+def CONNECT_REFUSED() -> psycopg.Error:  # noqa: N802 -- used as a constant, like the rest
+    """Nobody is listening. For `op="connect"`. [NOT_SENT]"""
+    return psycopg.OperationalError(
+        'connection failed: connection to server at "127.0.0.1", port 5432 failed: Connection refused'
+    )
+
+
+def CONNECTION_LOST() -> psycopg.Error:  # noqa: N802
+    """The socket closed. libpq has no SQLSTATE for it. [DEAD_STREAM; OUTCOME_UNKNOWN on `commit`]"""
+    return psycopg.OperationalError(
+        "consuming input failed: server closed the connection unexpectedly"
+    )
+
+
+def ADMIN_SHUTDOWN() -> psycopg.Error:  # noqa: N802
+    """57P01, a server being restarted. [DEAD_STREAM; OUTCOME_UNKNOWN on `commit`]"""
+    return errors.AdminShutdown("terminating connection due to administrator command")
+
+
+def NO_ANSWER() -> psycopg.Error:  # noqa: N802
+    """The client's own deadline. [DEAD_STREAM; OUTCOME_UNKNOWN on `commit`]"""
+    return errors._WaitTimeout("wait timeout expired")
+
+
+def DEADLOCK() -> psycopg.Error:  # noqa: N802
+    """40P01. [ROLLED_BACK]"""
+    return errors.DeadlockDetected("deadlock detected")
+
+
+def STATEMENT_TIMEOUT() -> psycopg.Error:  # noqa: N802
+    """57014. [ROLLED_BACK; OUTCOME_UNKNOWN on `commit`]"""
+    return errors.QueryCanceled("canceling statement due to statement timeout")
+
+
+class _UniqueSessionId(errors.UniqueViolation):
+    diag = SimpleNamespace(
+        column_name=None,
+        table_name="chat_sessions",
+        constraint_name="chat_sessions_pkey",
+        message_primary='duplicate key value violates unique constraint "chat_sessions_pkey"',
+    )
+
+
+def UNIQUE_SESSION_ID() -> psycopg.Error:  # noqa: N802
+    """The primary-key violation `create_chat_session` can meet on a replay. [STATEMENT]"""
+    return _UniqueSessionId("duplicate key value violates unique constraint")
 
 
 def _normalised(sql: str) -> str:
@@ -89,13 +104,13 @@ def _normalised(sql: str) -> str:
 class Fault:
     """One scripted failure. See the module docstring for the semantics table."""
 
-    text: str  # raised as a NEW ValueError(text) each time
-    op: Literal["execute", "commit", "rollback"] = "execute"
+    error: Callable[[], psycopg.Error]  # called for a new exception each time
+    op: Literal["connect", "execute", "commit", "rollback"] = "execute"
     sql: str = ""  # execute only: prefix of the normalised SQL
     nth: int = 1  # 1-based, among the calls this fault matches
     times: int = 1  # consecutive matching calls that fail, from `nth`
     when: Literal["before", "after"] = "before"
-    follows: str = ""  # commit only: prefix of the last execute on the same client
+    follows: str = ""  # commit only: prefix of the last execute on the same connection
 
     def matches(self, op: str, sql: str, last_sql: str = "") -> bool:
         if op != self.op:
@@ -115,7 +130,7 @@ class FaultScript:
         self.calls: list[tuple[str, str]] = []  # (op, first 60 chars of normalised SQL)
         self.fired: list[Fault] = []
         self.connects = 0
-        self._forwarded: list[str] = []  # normalised SQL of executes the real client saw
+        self._forwarded: list[str] = []  # normalised SQL of executes the real connection saw
         self._active = False
 
     def add(self, *faults: Fault) -> None:
@@ -130,7 +145,7 @@ class FaultScript:
             self._seen.clear()
 
     def forwarded(self, sql_prefix: str) -> int:
-        """How many executes starting with `sql_prefix` reached the real client."""
+        """How many executes starting with `sql_prefix` reached the real connection."""
         prefix = sql_prefix.upper()
         with self._lock:
             return sum(1 for sql in self._forwarded if sql.startswith(prefix))
@@ -154,44 +169,56 @@ class FaultScript:
             self._forwarded.append(_normalised(sql))
 
     def install(self, monkeypatch) -> None:
-        """Wrap the current `libsql.connect` and drop the cached client."""
-        previous = libsql.connect
+        """Wrap the current `database._open_connection` and drop the pooled connections."""
+        previous = database._open_connection
         self._active = True
 
-        def connect(*args, **kwargs):
-            real = previous(*args, **kwargs)
+        def connect():
+            if self._active:
+                fault = self._decide("connect")
+                if fault is not None:
+                    raise fault.error()
+            real = previous()
             if not self._active:
                 return real
             with self._lock:
                 self.connects += 1
-            return _FaultyClient(real, self)
+            return _FaultyConnection(real, self)
 
-        monkeypatch.setattr(libsql, "connect", connect)
-        database._invalidate_client()
+        monkeypatch.setattr(database, "_open_connection", connect)
+        database._renew_pool()
 
     def uninstall(self) -> None:
-        """Stop proxying and drop the cached client, so the next test starts clean."""
+        """Stop proxying and drop the pooled connections, so the next test starts clean."""
         self._active = False
-        database._invalidate_client()
+        database._renew_pool()
 
 
-class _FaultyClient:
-    """Forwards to the real client, raising the script's faults (module docstring)."""
+class _FaultyConnection:
+    """Forwards to the real connection, raising the script's faults (module docstring)."""
+
+    _OWN = ("_real", "_script", "_last_sql")
 
     def __init__(self, real, script: FaultScript) -> None:
         self._real = real
         self._script = script
-        self._last_sql = ""  # the last execute on this client, for `Fault.follows`
+        self._last_sql = ""  # the last execute on this connection, for `Fault.follows`
+
+    def __setattr__(self, name, value) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._real, name, value)
 
     def execute(self, sql, *parameters):
         self._last_sql = sql
         fault = self._script._decide("execute", sql)
         if fault is not None and fault.when == "before":
-            raise ValueError(fault.text)
+            raise fault.error()
         self._script._note_forwarded(sql)
         cursor = self._real.execute(sql, *parameters)
         if fault is not None:
-            raise ValueError(fault.text)
+            raise fault.error()
         return cursor
 
     def commit(self):
@@ -201,15 +228,15 @@ class _FaultyClient:
         if fault.when == "after":
             self._real.commit()  # the effect landed; the response is what was lost
         else:
-            self._real.rollback()  # the dropped stream took its transaction with it
-        raise ValueError(fault.text)
+            self._real.rollback()  # the lost connection took its transaction with it
+        raise fault.error()
 
     def rollback(self):
         fault = self._script._decide("rollback")
         if fault is None:
             return self._real.rollback()
         self._real.rollback()
-        raise ValueError(fault.text)
+        raise fault.error()
 
     def __getattr__(self, name):
         return getattr(self._real, name)
