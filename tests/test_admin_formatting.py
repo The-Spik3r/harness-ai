@@ -28,6 +28,7 @@ from chat_ui.chat_ui.admin_formatting import (
     VERDICT_DENIED,
     VERDICT_FAULT,
     VERDICT_HELD,
+    VERDICT_OPEN,
     VERDICTS,
     derive_verdict,
     format_count,
@@ -169,6 +170,33 @@ def test_to_audit_row_carries_pattern_role_and_action():
     # No inferred "block": the column holds no such claim. The verdict says it.
     assert (legacy.pattern_role, legacy.pattern_action) == (VALUE_ABSENT, VALUE_ABSENT)
     assert legacy.verdict == VERDICT_DENIED
+
+
+# --- PRD-025 STORY-012 (F8): the stream state ----------------------------
+
+
+def test_an_open_row_is_open_not_a_fault():
+    assert derive_verdict(make_log(stream_state="open", success=False)) == VERDICT_OPEN
+    # Not an outcome, so no chip or sort rank is made from it.
+    assert VERDICT_OPEN not in VERDICTS
+    flagged = make_log(
+        stream_state="open", success=False,
+        suspicious_pattern="override", pattern_action="flag",
+    )
+    assert derive_verdict(flagged) == VERDICT_OPEN
+
+
+def test_incomplete_stays_fault_closed_and_legacy_unchanged():
+    assert derive_verdict(make_log(stream_state="incomplete", success=False)) == VERDICT_FAULT
+    assert derive_verdict(make_log(stream_state="closed")) == VERDICT_CLEARED
+    assert derive_verdict(make_log(stream_state="closed", success=False)) == VERDICT_FAULT
+    assert derive_verdict(make_log(success=False)) == VERDICT_FAULT
+
+
+def test_to_audit_row_carries_the_stream_state():
+    for state in ("open", "closed", "incomplete"):
+        assert to_audit_row(make_log(stream_state=state), NOW).stream_state == state
+    assert to_audit_row(make_log(), NOW).stream_state == ""
 
 
 def test_to_audit_row_carries_the_profile():

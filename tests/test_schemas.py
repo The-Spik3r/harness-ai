@@ -227,6 +227,12 @@ def test_audit_response_shape():
                 "skipped_providers": None,
                 "cache_read_tokens": None,
                 "cache_write_tokens": None,
+                # PRD-025 STORY-012 (F8): four additive fields. `stream_owner`
+                # was not passed, so its key is absent.
+                "stream_state": None,
+                "released_at": None,
+                "reasoning_hash": None,
+                "reasoning_chars": None,
             }
         ],
     }

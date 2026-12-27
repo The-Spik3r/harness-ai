@@ -2,7 +2,13 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Union
 
-from pydantic import BaseModel, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_serializer,
+)
 
 if TYPE_CHECKING:
     from app.services.tool_release import ToolOutcome
@@ -354,6 +360,30 @@ class AuditQueryEntry(BaseModel):
     skipped_providers: Optional[str] = None
     cache_read_tokens: Optional[int] = None
     cache_write_tokens: Optional[int] = None
+    # PRD-025 F8: the real-time stream's state (`open`, `closed`, `incomplete`),
+    # when it was first released and the hash and length of the delivered
+    # reasoning. Never the reasoning itself (D9). NULL on every other row (OD6).
+    stream_state: Optional[str] = None
+    released_at: Optional[str] = None
+    reasoning_hash: Optional[str] = None
+    reasoning_chars: Optional[int] = None
+    stream_owner: Optional[str] = Field(
+        None,
+        description=(
+            "Process holding the stream. Present only for a caller with "
+            "audit:read:all; the key is absent otherwise."
+        ),
+    )
+
+    # PRD-025 F8: the one field whose key can be absent. A field that was not
+    # passed is dropped; every other field serialises as before. No return
+    # annotation: `-> dict` would replace this model's OpenAPI schema.
+    @model_serializer(mode="wrap")
+    def _drop_unset_stream_owner(self, handler):
+        data = handler(self)
+        if "stream_owner" not in self.model_fields_set:
+            data.pop("stream_owner", None)
+        return data
 
 
 class AuditResponse(BaseModel):

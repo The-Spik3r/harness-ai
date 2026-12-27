@@ -2036,6 +2036,7 @@ def _audit_filter(
     user_id: Optional[str],
     completion_id: Optional[str],
     request_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
 ) -> tuple[str, list[Any]]:
     """The WHERE clause and bound values of the audit readers.
 
@@ -2046,6 +2047,8 @@ def _audit_filter(
 
     PRD-022 F8 / D10: `request_id` is the same kind of filter, an exact bound
     match ANDed with the others.
+
+    PRD-025 F8: and so is `stream_state`; NULL rows match no value.
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -2058,6 +2061,9 @@ def _audit_filter(
     if request_id is not None:
         clauses.append("request_id = %s")
         params.append(request_id)
+    if stream_state is not None:
+        clauses.append("stream_state = %s")
+        params.append(stream_state)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return where, params
 
@@ -2066,8 +2072,9 @@ def count_audit_logs(
     user_id: Optional[str] = None,
     completion_id: Optional[str] = None,
     request_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
 ) -> int:
-    where, params = _audit_filter(user_id, completion_id, request_id)
+    where, params = _audit_filter(user_id, completion_id, request_id, stream_state)
 
     def _op(conn: _Connection) -> int:
         row = conn.execute(
@@ -2088,8 +2095,9 @@ def list_audit_logs(
     user_id: Optional[str] = None,
     completion_id: Optional[str] = None,
     request_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
 ) -> list[AuditLog]:
-    where, params = _audit_filter(user_id, completion_id, request_id)
+    where, params = _audit_filter(user_id, completion_id, request_id, stream_state)
 
     def _op(conn: _Connection) -> list[AuditLog]:
         rows = conn.execute(

@@ -50,6 +50,8 @@ class AuditRow(pydantic.BaseModel):
     # Named `live`, not `streamed_realtime`, so no `row.streamed` substring
     # appears beside the disclosure's SSE `streamed` field.
     live: bool = False
+    # PRD-025 F8: `open` / `closed` / `incomplete`, "" on rows without a state.
+    stream_state: str = ""
     device_short: str = ""
     # Disclosure-only fields below.
     device_full: str = ""
