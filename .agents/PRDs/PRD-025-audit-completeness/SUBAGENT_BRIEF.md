@@ -56,3 +56,10 @@ Match surrounding code: comment density, docstrings citing PRD sections/decision
 ## What to return (final message, at most ~30 lines)
 - PLAN: plan path, 3-5 line summary, files to CREATE/UPDATE, one line per AC on how it is covered, open risks, and confirmation that the story frontmatter (`plan`, `status: in-progress`) and index were updated.
 - IMPLEMENT: the commit SHA(s), files changed, exact targeted test counts, each AC with pass/fail and its proving test, deviations, anything left undone. If something failed, say so. Do not report success you did not verify.
+
+## Checkpoint
+- **PAUSED on 2026-12-26 by the user's decision**: a move from libSQL to Postgres is being built and measured on branch `feat/postgres-storage` (from `main`). The user decides whether to merge it. Do not schedule STORY-004 onwards until then: their SQL and STORY-009's design depend on the answer.
+- Merged and green in CI (run 52019776942 on c66a031): STORY-001, STORY-002.
+- STORY-003 is implemented on `wt/PRD-025/STORY-003` (a39c579, 14b6f55) and reported, **not yet verified or merged** by the orchestrator.
+- Findings, reproduced by the orchestrator: a stalled libSQL call freezes the whole process, so STORY-009 cannot work as written; threads share one transaction, so one request's rollback can discard another's audit row already reported as saved (present in 0.6.0). See `.agents/spikes/PRD-025-driver-and-runtime.md`.
+- Also open: the Anthropic adapter catches `httpx` errors but anthropic 2.11.0 raises `httpx2`, so a mid-stream fault escapes unmapped (spike, needs an owner). `tests/test_two_instance_smoke.py` is flaky locally (SQLITE_BUSY), also on the base commit.
