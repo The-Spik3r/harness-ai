@@ -54,6 +54,7 @@ from app.services.duplicate_checker import (
     dedup_context_hash,
     dedup_key,
     dedup_parts,
+    hash_prompt,
 )
 from app.services.identity import Identity
 from app.services import provider_registry
@@ -710,6 +711,22 @@ def _close_stream(events: Iterator[UpstreamEvent]) -> None:
         close()
     except Exception as exc:
         logger.warning("upstream stream close failed: error=%s", type(exc).__name__)
+
+
+def _reasoning_evidence(delivered: str) -> dict[str, Any]:
+    """The row's proof of the reasoning a request delivered (PRD-025 F5, D9).
+
+    `delivered` is what the pipeline handed to the sink, concatenated, or the
+    redacted reasoning a buffered response returns: never the raw text, and only
+    its hash and length leave here. Both are None when nothing was delivered.
+    """
+    if delivered == "":
+        return {"reasoning_hash": None, "reasoning_chars": None}
+    # Identity for well-formed text. A surrogate pair split across two deltas
+    # becomes its character and a lone surrogate U+FFFD, where `hash_prompt`
+    # would raise and lose the row.
+    text = delivered.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return {"reasoning_hash": hash_prompt(text), "reasoning_chars": len(text)}
 
 
 # PRD-018 D10/T5 (R1): a refusal is a release, and every refusal arm below
@@ -1452,6 +1469,9 @@ def run_conversation(
     gate_result: Optional[GateResult] = None
     reasoning_text: Optional[str] = None
     stream_redaction_divergence = False
+    # PRD-025 F5, D9: each reasoning text the answering attempt handed to the sink,
+    # in order, kept only to hash it onto the row.
+    reasoning_delivered: list[str] = []
     if safe is not None and not streamed_step:
         completion_id = "chatcmpl-harness-rt-" + uuid.uuid4().hex
         safe.committed(completion_id)
@@ -1493,6 +1513,7 @@ def run_conversation(
             # PRD-021 F7, D14, D17: what was true at this point of the request.
             streamed_realtime=realtime_request,
             reasoning_shown=reasoning_sent,
+            **_reasoning_evidence("".join(reasoning_delivered)),
             stream_redaction_divergence=stream_redaction_divergence,
             completion_id=completion_id if realtime_request else None,
             pii_input_relaxed=relaxed,
@@ -1654,6 +1675,7 @@ def run_conversation(
         gate_result = None
         reasoning_text = None
         stream_redaction_divergence = False
+        reasoning_delivered.clear()  # PRD-025 F5: the releasing attempt's only
         received_text: list[str] = []
         received_calls: dict[int, dict[str, Any]] = {}
         events: list[UpstreamEvent] = []
@@ -1748,6 +1770,7 @@ def run_conversation(
                                     candidate_route, sent, stream_attempt_no, reasoning=True
                                 )
                                 safe.reasoning(out)
+                                reasoning_delivered.append(out)
                                 released = True
                                 reasoning_sent = True
                         elif visibility.reasoning:
@@ -1769,6 +1792,7 @@ def run_conversation(
                 if reasoning_done.remainder:
                     _write_ahead(candidate_route, sent, stream_attempt_no, reasoning=True)
                     safe.reasoning(reasoning_done.remainder)
+                    reasoning_delivered.append(reasoning_done.remainder)
                     released = True
                     reasoning_sent = True
                 if reasoning_done.diverged:
@@ -2081,6 +2105,9 @@ def run_conversation(
                 # PRD-021 F7, D14, D17: what was true at this point of the request.
                 streamed_realtime=realtime_request,
                 reasoning_shown=reasoning_sent,
+                # PRD-025 F5: a buffered response is never returned on this arm, so
+                # its collected reasoning was not delivered.
+                **_reasoning_evidence("".join(reasoning_delivered)),
                 stream_redaction_divergence=stream_redaction_divergence,
                 completion_id=completion_id if realtime_request else None,
                 pii_input_relaxed=relaxed,
@@ -2146,6 +2173,10 @@ def run_conversation(
             # PRD-021 F7, D14, D17: what was true at this point of the request.
             streamed_realtime=realtime_request,
             reasoning_shown=reasoning_sent or bool(reasoning_text),
+            # PRD-025 F5, D9: what the response returns, else what the sink received.
+            **_reasoning_evidence(
+                reasoning_text if reasoning_text is not None else "".join(reasoning_delivered)
+            ),
             stream_redaction_divergence=stream_redaction_divergence,
             completion_id=completion_id if realtime_request else None,
             pii_input_relaxed=relaxed,
