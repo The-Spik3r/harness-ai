@@ -15,6 +15,13 @@ D2): only the two lifespans (`app/main.py`, `chat_ui/chat_ui/chat_ui.py`) call
 outcome vocabulary (`DrainOutcome`); `_run` is the loop around it. Tests drive
 both with a fake `stop` object, so no test sleeps for real.
 
+The same thread runs the stale-stream sweep (PRD-025 F7, D5): with
+`AUDIT_STREAM_WRITE_AHEAD` on, at most one `database.sweep_stale_stream_rows`
+every `_SWEEP_INTERVAL_SECONDS`, the first on the first tick. It does not depend
+on the journal's content, so an empty journal then costs one statement a minute.
+While the breaker is not closed there is no sweep, and the sweep never probes it.
+With the switch off the loop reads no clock and issues nothing (D13).
+
 Rulings recorded with the orchestrator (plan "Design decisions"):
 - D-2 Breaker gate. Nothing is drained while the storage breaker is not closed,
   and the drainer never touches a client while the open window is running. But
@@ -48,8 +55,10 @@ or driver text.
 import enum
 import logging
 import threading
+import time
 from typing import Optional
 
+from app.config import settings
 from app.db import audit_journal, database
 from app.db.audit_journal import AuditJournal
 from app.db.errors import StorageUnavailableError
@@ -64,6 +73,8 @@ _DRAIN_YIELD_SECONDS = 0.01
 _DRAIN_IDLE_SECONDS = 1.0
 # How long stop() waits for a drain call in flight (see "Stalled shutdown").
 _DRAIN_STOP_JOIN_SECONDS = 5.0
+# Between two stale-stream sweeps of this process (PRD-025 D5).
+_SWEEP_INTERVAL_SECONDS = 60.0
 
 _THREAD_NAME = "audit-journal-drainer"
 
@@ -143,10 +154,36 @@ def _tick(journal: AuditJournal) -> DrainOutcome:
         return DrainOutcome.UNAVAILABLE
 
 
-def _run(journal: AuditJournal, stop) -> None:
+def _sweep_if_due(last: Optional[float], clock) -> Optional[float]:
+    """Sweep stale stream rows when due; return the time of the last sweep tried.
+
+    PRD-025 D5, Section 6.7. Never raises. `status()` only reads the breaker:
+    unlike `_storage_ready()`, a sweep never runs its probe. A failed sweep waits
+    out the interval like a successful one.
+    """
+    if not settings.AUDIT_STREAM_WRITE_AHEAD:
+        return last
+    if database._storage_breaker.status().state != "closed":
+        return last
+    now = clock()
+    if last is not None and now - last < _SWEEP_INTERVAL_SECONDS:
+        return last
+    try:
+        database.sweep_stale_stream_rows(
+            database._stale_stream_cutoff(), database.STALE_STREAM_ERROR
+        )
+    except Exception as exc:  # noqa: BLE001 - the thread never dies
+        logger.error("stale stream sweep failed error=%s", type(exc).__name__)
+    return now
+
+
+def _run(journal: AuditJournal, stop, clock=time.monotonic) -> None:
     """The loop: one entry per tick; `stop` needs `is_set()` and `wait(timeout)`."""
+    last_sweep: Optional[float] = None
     while not stop.is_set():
         outcome = _tick(journal)
+        if not stop.is_set():  # no new statement once stop() was called
+            last_sweep = _sweep_if_due(last_sweep, clock)
         stop.wait(
             _DRAIN_YIELD_SECONDS if outcome is DrainOutcome.DRAINED else _DRAIN_IDLE_SECONDS
         )
