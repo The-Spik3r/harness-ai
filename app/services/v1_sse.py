@@ -99,7 +99,8 @@ def completion_events(completion: ChatCompletion, include_usage: bool) -> List[s
 def error_event(body: ErrorResponse) -> str:
     """A post-commit failure: the Section 7.5 error object as one `data:` event.
 
-    No `[DONE]` follows it. The OpenAI SDKs raise `APIError` on a `data`
+    No `[DONE]` follows it, except after a refused write-ahead on a real-time
+    stream, where the router appends it (PRD-025 D3, `v1._realtime_tail`). The OpenAI SDKs raise `APIError` on a `data`
     object with an `error` key (Section 7.6).
     """
     return data_event(body)
@@ -189,7 +190,8 @@ async def realtime_events(
     or the end of the stream flushes first. When the pipeline is done the queue
     is drained, then `tail(pipeline)`: a `Tail` is rendered as the released tool
     calls, the denial notes as content, the finish chunk, the usage chunk on
-    request and `[DONE]`; a list (an error) is sent as is, without `[DONE]` (D16).
+    request and `[DONE]`; a list (an error) is sent as is: it carries no `[DONE]`
+    (D16) unless the router put one there (PRD-025 D3, a refused write-ahead).
 
     Tool calls come only from the `Tail`, never from events (T1). The pipeline is
     never cancelled: `asyncio.wait` does not cancel what it waits on, and a

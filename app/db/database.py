@@ -3,7 +3,6 @@ import logging
 import os
 import random
 import re
-import socket
 import threading
 import time
 import uuid
@@ -1217,7 +1216,7 @@ def storage_status() -> StorageStatus:
             held_back_files=snap.held_back_files,
         )
     return StorageStatus(
-        instance=f"{socket.gethostname()}:{os.getpid()}",
+        instance=storage_counters.instance_id(),
         breaker=breaker,
         journal=view,
         counters=storage_counters.snapshot(),

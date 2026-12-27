@@ -523,8 +523,9 @@ def test_every_log_query_after_step_4b_passes_the_semantic_fields():
     # Eleven sites live inside run_conversation (the other two of the PRD-009 census are
     # `_deny`'s and the router's); STORY-008 threaded seven after step 4b, and STORY-009
     # adds the semantic hold row, written right after it with `**semantic.row_fields`.
-    assert len(sites) == 11
-    assert sum(1 for c in sites if c.lineno > boundary) == 8
+    # PRD-025 D3 adds the write-ahead `open` row after step 4b (STORY-006): 12 and 9.
+    assert len(sites) == 12
+    assert sum(1 for c in sites if c.lineno > boundary) == 9
     for call in sites:
         fields = [
             ast.unparse(k.value) for k in call.keywords if k.arg is None

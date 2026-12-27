@@ -43,7 +43,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import settings
-from app.db.errors import AuditHeadroomError, AuditUnavailableError
+from app.db.errors import AuditHeadroomError, AuditUnavailableError, WriteAheadError
 from app.middleware.auth import require_permission
 from app.models.schemas import QuerySuccessResponse
 from app.models.v1_schemas import (
@@ -439,6 +439,11 @@ def _realtime_tail(
     warning are the buffered stream's. The notes come from step 7c's release (T1)."""
     outcome = _sse_outcome(pipeline, upstream, identity)
     if not isinstance(outcome, ChatCompletion):
+        # PRD-025 D3, F1: a refused write-ahead releases nothing, so the stream
+        # it leaves holds the role chunk and the error alone and is ended with
+        # `[DONE]`. Every other error stream ends without it (PRD-021 D16).
+        if isinstance(pipeline.exception(), WriteAheadError):
+            return [*outcome, v1_sse.DONE]
         return outcome
     tool_outcome = pipeline.result().tool_outcome
     notes = tuple(tool_outcome.release.notes) if tool_outcome is not None else ()

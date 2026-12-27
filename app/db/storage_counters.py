@@ -23,6 +23,8 @@ Orchestrator rulings (PRD-018 STORY-012):
 
 from __future__ import annotations
 
+import os
+import socket
 import threading
 from dataclasses import dataclass, field
 
@@ -54,6 +56,12 @@ class CounterSnapshot:
     stream_rows_closed: int = 0
     stream_rows_swept: int = 0
     audit_writes_stalled: int = 0
+
+
+def instance_id() -> str:
+    """This process as `host:pid`: what `GET /storage/status` reports and a stream
+    row's `stream_owner` stores (PRD-025 D2)."""
+    return f"{socket.gethostname()}:{os.getpid()}"
 
 
 def retry(op: str, cls: str) -> None:

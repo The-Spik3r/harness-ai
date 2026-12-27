@@ -249,7 +249,8 @@ def test_every_log_query_call_site_in_the_pipeline_passes_dedup_key():
     # Eleven since PRD-013 STORY-011 added the usage-limit arm (step 2c, D6),
     # which carries both keys too. Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce),
     # which carries both keys too. Raise it again with the thirteenth.
-    assert len(calls) == 12, f"expected twelve log_query call sites, found {len(calls)}"
+    # Thirteen since PRD-025 D3 added the write-ahead `open` row (STORY-006).
+    assert len(calls) == 13, f"expected thirteen log_query call sites, found {len(calls)}"
 
     missing = [call for call in calls if "dedup_key=" not in call]
     assert missing == [], f"log_query call sites not passing dedup_key: {missing}"
