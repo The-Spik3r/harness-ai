@@ -8,6 +8,7 @@ from app.db import audit_journal, storage_counters
 from app.db.database import insert_audit_log
 from app.db.errors import StorageUnavailableError
 from app.db.models import ActionDecisionRow, AuditLog
+from app.services.audit_deadline import write_with_deadline
 from app.services.duplicate_checker import hash_prompt
 
 logger = logging.getLogger(__name__)
@@ -250,8 +251,12 @@ def log_query(
     # AuditUnavailableError propagates: nothing is released without a record
     # (D10, T5). The unit of work has already logged the driver text through
     # database._redacted(), so nothing driver-shaped is logged here.
+    # PRD-025 D7: past AUDIT_WRITE_DEADLINE_SECONDS the insert is left running
+    # and the row is journaled here, by the same arm.
     try:
-        audit_id = insert_audit_log(entry)
+        audit_id = write_with_deadline(
+            lambda: insert_audit_log(entry), write_id=entry.write_id, user_id=user_id
+        )
     except StorageUnavailableError:
         decisions = (
             tuple(journal_decisions(entry.write_id))
