@@ -441,6 +441,30 @@ class ActionsResponse(BaseModel):
     entries: List[ActionDecisionEntry]
 
 
+class DiscoveryEntry(BaseModel):
+    # PRD-025 F8 / Section 10: one `mcp_discovery` row, without `write_id`.
+    # `skills` and `servers` are the stored comma-joined text. A read model with
+    # no validators: `method` is a plain str and nullable columns are Optional.
+    id: int
+    timestamp: str
+    user_id: str
+    role: Optional[str] = None
+    method: str
+    skills: Optional[str] = None
+    servers: Optional[str] = None
+    tool_count: Optional[int] = None
+    withheld_count: Optional[int] = None
+    catalogue_digest: Optional[str] = None
+    prompt_name: Optional[str] = None
+    mcp_config_digest: str
+
+
+class DiscoveryResponse(BaseModel):
+    # PRD-025 Section 10: `total` counts every matching row, not only `entries`.
+    total: int
+    entries: List[DiscoveryEntry]
+
+
 class StorageBreakerResponse(BaseModel):
     """`BreakerStatus` as is (PRD-018 Section 10)."""
 

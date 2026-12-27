@@ -3810,6 +3810,72 @@ def insert_mcp_discovery(row: McpDiscoveryRow) -> int:
     return _unit_of_work("insert_mcp_discovery", StatementKind.IDEMPOTENT, _op)
 
 
+def _row_to_mcp_discovery(row: Mapping[str, Any]) -> McpDiscoveryRow:
+    """Map one mcp_discovery row onto `McpDiscoveryRow`, by column name."""
+    return McpDiscoveryRow(
+        id=row["id"],
+        timestamp=row["timestamp"],
+        user_id=row["user_id"],
+        role=row["role"],
+        method=row["method"],
+        skills=row["skills"],
+        servers=row["servers"],
+        tool_count=row["tool_count"],
+        withheld_count=row["withheld_count"],
+        catalogue_digest=row["catalogue_digest"],
+        prompt_name=row["prompt_name"],
+        mcp_config_digest=row["mcp_config_digest"],
+        write_id=row["write_id"],
+    )
+
+
+def list_mcp_discovery(
+    limit: int = 100,
+    scope_user_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    method: Optional[str] = None,
+    since: Optional[str] = None,
+) -> tuple[int, list[McpDiscoveryRow]]:
+    """The newest discovery rows and how many match in all (PRD-025 F8, D11).
+
+    `scope_user_id` is the caller's read scope and `user_id` the requested
+    filter: two clauses, ANDed, so the filter can never replace the scope.
+    `since` is inclusive and compared as TEXT, so it must already be in the
+    stored `...Z` form. `None` means no filter, tested with `is`.
+
+    The total is `COUNT(*) OVER()` in the rows' own statement: same filters,
+    same snapshot, not capped by `limit`. `limit` must be at least 1, or no
+    row carries it. `ORDER BY id DESC`, as `list_action_decisions`.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if scope_user_id is not None:
+        clauses.append("user_id = %s")
+        params.append(scope_user_id)
+    if user_id is not None:
+        clauses.append("user_id = %s")
+        params.append(user_id)
+    if method is not None:
+        clauses.append("method = %s")
+        params.append(method)
+    if since is not None:
+        clauses.append("timestamp >= %s")
+        params.append(since)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    params.append(limit)
+
+    def _op(conn: _Connection) -> tuple[int, list[McpDiscoveryRow]]:
+        rows = conn.execute(
+            f"SELECT *, COUNT(*) OVER() AS total FROM mcp_discovery {where}"
+            "ORDER BY id DESC LIMIT %s",
+            tuple(params),
+        ).fetchall()
+        total = rows[0]["total"] if rows else 0
+        return total, [_row_to_mcp_discovery(row) for row in rows]
+
+    return _unit_of_work("list_mcp_discovery", StatementKind.READ, _op)
+
+
 def insert_mcp_decision_linked(
     row: ActionDecisionRow,
     candidate_names: Sequence[str],

@@ -24,7 +24,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 | STORY-008 | Reasoning hash and length on the row | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-008-reasoning-evidence.plan.md) | `bcb8fb7` |
 | STORY-009 | A stalled audit write is journaled after a deadline | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-009-audit-write-deadline.plan.md) | `c67e539` |
 | STORY-010 | Discovery rows for tools/list and prompts/get | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-010-mcp-discovery-rows.plan.md) | `2413115` |
-| STORY-011 | GET /audit/discovery | feature | ⬜ todo | small | — | — |
+| STORY-011 | GET /audit/discovery | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-011-audit-discovery-endpoint.plan.md) | `c62e9cf` |
 | STORY-012 | Stream state in GET /audit and the Register | feature | ⬜ todo | medium | — | — |
 | STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ⬜ todo | medium | — | — |
 | STORY-014 | Measure the first-token cost of write-ahead | technical | ⬜ todo | small | — | — |

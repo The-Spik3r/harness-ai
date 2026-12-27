@@ -415,6 +415,7 @@ _EXPECTED_KINDS = {
     "insert_dedup_embedding": K.NON_IDEMPOTENT,  # PRD-024 STORY-005 (D5, F5)
     "list_semantic_shadow_rows": K.READ,  # PRD-024 STORY-013 (F7)
     "insert_mcp_discovery": K.IDEMPOTENT,  # PRD-025 STORY-010 (D11): keyed by write_id
+    "list_mcp_discovery": K.READ,  # PRD-025 STORY-011 (F8)
     "mark_audit_log_failed": K.IDEMPOTENT,  # row 10
     "sweep_stale_stream_rows": K.IDEMPOTENT,  # PRD-025 STORY-005 (D5)
     "get_audit_log": K.READ,  # admin read
@@ -516,7 +517,8 @@ def test_the_table_covers_the_modules_public_functions():
     # PRD-024 STORY-013: 47 -> 48 with list_semantic_shadow_rows.
     # PRD-025 STORY-005 (D5): 48 -> 49 with sweep_stale_stream_rows.
     # PRD-025 STORY-010 (D11): 49 -> 50 with insert_mcp_discovery.
-    assert len(_EXPECTED_KINDS) == 50
+    # PRD-025 STORY-011 (F8): 50 -> 51 with list_mcp_discovery.
+    assert len(_EXPECTED_KINDS) == 51
     assert public == set(_EXPECTED_KINDS) | _EXEMPT
 
 
