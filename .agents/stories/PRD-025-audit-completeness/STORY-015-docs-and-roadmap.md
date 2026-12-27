@@ -7,17 +7,17 @@ type: technical
 priority: medium
 complexity: small
 phase: "6 - Visible, proven, documented"
-status: todo
+status: done
 labels: [docs]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-015-docs-and-roadmap.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-015-docs-and-roadmap.report.md
+commit: 0bf2d1b
 depends_on: [STORY-012, STORY-013, STORY-014]
 blocks: []
 skills: []
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-015: Docs, deployment notes and roadmap

@@ -3,7 +3,7 @@ story: STORY-015
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-015-docs-and-roadmap.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: 0bf2d1b
 status: COMPLETE
 completed: 2026-12-27
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-27
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-015-docs-and-roadmap.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness`
-**Commit**: `pending`
+**Commit**: `0bf2d1b`
 
 ## Summary
 
