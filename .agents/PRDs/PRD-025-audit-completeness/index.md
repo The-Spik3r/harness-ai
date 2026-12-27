@@ -6,7 +6,7 @@
 
 ## Progress
 
-9/15 stories done — 60%
+10/15 stories done — 67%
 
 ## Stories
 
