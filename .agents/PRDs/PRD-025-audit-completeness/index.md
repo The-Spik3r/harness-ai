@@ -6,7 +6,7 @@
 
 ## Progress
 
-3/15 stories done — 20%
+4/15 stories done — 27%
 
 ## Stories
 
@@ -18,7 +18,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 | STORY-002 | Four audit settings and the four stream/stall counters | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-002-settings-and-storage-counters.plan.md) | `93459ac` |
 | STORY-003 | Five audit columns, the stream-state index, and the failed-attempts rule | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-003-audit-columns-and-summary.plan.md) | `a39c579` |
 | STORY-004 | One row per write_id: the closing upsert, journal supersede and drain precedence | feature | ⬜ todo | large | — | — |
-| STORY-005 | The stale-stream sweep, at boot and on the drainer thread | feature | ⬜ todo | small | — | — |
+| STORY-005 | The stale-stream sweep, at boot and on the drainer thread | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-005-stale-stream-sweep.plan.md) | `ff8cb6a` |
 | STORY-006 | Write-ahead row before the first real-time release, and every arm closes it | feature | ⬜ todo | large | — | — |
 | STORY-007 | Every exit after the upstream call writes a row | feature | ⬜ todo | medium | — | — |
 | STORY-008 | Reasoning hash and length on the row | feature | ⬜ todo | small | — | — |

@@ -3,7 +3,7 @@ story: STORY-005
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-005-stale-stream-sweep.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: ff8cb6a
 status: COMPLETE
 completed: 2026-12-27
 ---
