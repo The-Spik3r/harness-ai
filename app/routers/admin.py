@@ -44,6 +44,10 @@ from app.services.upstream import health
 
 router = APIRouter()
 
+# PRD-025 F8: `?stream_state=`, the three states a row can be in (NULL rows have
+# none); tests/test_audit_visibility.py pins that any other value is 422.
+StreamStateFilter = Literal["open", "closed", "incomplete"]
+
 
 @router.get("/audit", response_model=AuditResponse)
 def get_audit(
@@ -55,6 +59,8 @@ def get_audit(
     # PRD-022 F8 / D10: the same filter on the request id; one request's rows
     # (every attempt) share it. Exact match, ANDed with the scoping.
     request_id: Optional[str] = Query(None, min_length=1, max_length=128),
+    # PRD-025 F8: exact match on the row's stream state, ANDed with the rest.
+    stream_state: Optional[StreamStateFilter] = Query(None),
 ) -> AuditResponse:
     try:
         authorize(identity, PERMISSION_AUDIT_READ_ALL)
@@ -69,7 +75,10 @@ def get_audit(
         scope_user_id = identity.user_id
 
     total = count_audit_logs(
-        user_id=scope_user_id, completion_id=completion_id, request_id=request_id
+        user_id=scope_user_id,
+        completion_id=completion_id,
+        request_id=request_id,
+        stream_state=stream_state,
     )
     queries = [
         AuditQueryEntry(
@@ -126,6 +135,15 @@ def get_audit(
             skipped_providers=log.skipped_providers,
             cache_read_tokens=log.cache_read_tokens,
             cache_write_tokens=log.cache_write_tokens,
+            # Verbatim passthrough (PRD-025 F8); NULL before PRD-025 and with
+            # the switches off (OD6).
+            stream_state=log.stream_state,
+            released_at=log.released_at,
+            reasoning_hash=log.reasoning_hash,
+            reasoning_chars=log.reasoning_chars,
+            # PRD-025 F8: passed only to `audit:read:all`; not passing it is
+            # what removes the key from the entry.
+            **({"stream_owner": log.stream_owner} if scope_user_id is None else {}),
             device=log.device,
             pii_detected_input=log.pii_detected_input,
             pii_detected_output=log.pii_detected_output,
@@ -136,6 +154,7 @@ def get_audit(
             user_id=scope_user_id,
             completion_id=completion_id,
             request_id=request_id,
+            stream_state=stream_state,
         )
     ]
     return AuditResponse(total=total, queries=queries)

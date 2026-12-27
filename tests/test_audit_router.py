@@ -124,6 +124,13 @@ def test_valid_token_returns_expected_shape(temp_db):
             "skipped_providers",
             "cache_read_tokens",
             "cache_write_tokens",
+            # PRD-025 STORY-012 (F8): five additive fields; `stream_owner` is
+            # here because this caller has audit:read:all.
+            "stream_state",
+            "released_at",
+            "reasoning_hash",
+            "reasoning_chars",
+            "stream_owner",
         }
 
     newest, oldest = body["queries"]

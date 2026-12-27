@@ -239,13 +239,22 @@ def test_audit_endpoint_contract_has_no_preview_fields(temp_db, monkeypatch):
         # trust label, not prompt text: the leak surface is no wider.
         "provider",
         "provider_trust",
+        # PRD-025 STORY-012 (F8): a hash, a count, a time, a state and a process
+        # name (read:all only), never the reasoning or the prompt.
+        "reasoning_chars",
+        "reasoning_hash",
         "reasoning_shown",
+        "released_at",
         "request_id",
         "role",
         "route_model",
         "session_id",
         "skipped_providers",
+        # PRD-025 STORY-012 (F8).
+        "stream_owner",
         "stream_redaction_divergence",
+        # PRD-025 STORY-012 (F8).
+        "stream_state",
         "streamed",
         "streamed_realtime",
         "suspicious_pattern_detected",

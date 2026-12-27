@@ -109,6 +109,12 @@ COLUMN_ATTEMPT_TITLE = "Which upstream attempt of the request this row records"
 # hover/assistive text so it is not only a caps word.
 LIVE_LABEL = "LIVE"
 LIVE_TITLE = "Delivered in real time"
+# PRD-025 F8: the marks beside LIVE on a real-time row that has not finished,
+# or never did.
+STREAM_OPEN_LABEL = "OPEN"
+STREAM_OPEN_TITLE = "Released to the client, not finished yet"
+STREAM_INCOMPLETE_LABEL = "INCOMPLETE"
+STREAM_INCOMPLETE_TITLE = "Released to the client, never finished"
 COLUMN_TOKENS = "Tokens"
 # PRD-013 (STORY-015): the head keeps its one word, and this states the order
 # of the "2,140 / 312" cell once, on hover, rather than on every row. A head

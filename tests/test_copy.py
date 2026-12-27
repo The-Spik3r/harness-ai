@@ -507,6 +507,11 @@ def test_admin_copy_constants_exist_and_not_empty():
         # PRD-021 F7 (STORY-013): the Register's LIVE tag.
         "LIVE_LABEL",
         "LIVE_TITLE",
+        # PRD-025 STORY-012 (F8): the Register's stream marks and titles.
+        "STREAM_OPEN_LABEL",
+        "STREAM_OPEN_TITLE",
+        "STREAM_INCOMPLETE_LABEL",
+        "STREAM_INCOMPLETE_TITLE",
         # PRD-013 (STORY-015)
         "COLUMN_TOKENS_TITLE",
         "COLUMN_PII",

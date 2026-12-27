@@ -1979,15 +1979,18 @@ def test_summary_snapshot_leaves_the_ten_standalone_signatures_unchanged(temp_db
         # STORY-006 positional/keyword calls and return types are unchanged.
         # PRD-022 STORY-003 (F8, D10): a second trailing, defaulted
         # `request_id` filter, the same kind; earlier calls are unchanged.
+        # PRD-025 STORY-012 (F8): a third, `stream_state`, the same kind.
         "list_audit_logs": (
             "(limit: int = 100, user_id: Optional[str] = None,"
             " completion_id: Optional[str] = None,"
-            " request_id: Optional[str] = None)"
+            " request_id: Optional[str] = None,"
+            " stream_state: Optional[str] = None)"
             " -> list[app.db.models.AuditLog]"
         ),
         "count_audit_logs": (
             "(user_id: Optional[str] = None, completion_id: Optional[str] = None,"
-            " request_id: Optional[str] = None) -> int"
+            " request_id: Optional[str] = None,"
+            " stream_state: Optional[str] = None) -> int"
         ),
         "count_blocked_duplicates": "() -> int",
         "count_blocked_suspicious": "() -> int",
