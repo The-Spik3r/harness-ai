@@ -65,9 +65,6 @@ Match surrounding code: comment density, docstrings citing PRD sections/decision
 - IMPLEMENT: the commit SHA(s), files changed, exact targeted test counts, each AC with pass/fail and its proving test, deviations, anything left undone. If something failed, say so. Do not report success you did not verify.
 
 ## Checkpoint
-- 2026-12-27, on PostgreSQL. Merged (8/15): STORY-001 to 006, 009, 010. In flight: 007, 008, 011, 014. Then 012 (needs 006, 008, 011), 013 (needs 006 to 010), 015.
-- Verified by the orchestrator: a process killed after a release leaves no row with the switch off, and an `open` row (then `incomplete`) with it on; eight writes against a paused server return at the deadline and leave one row per key.
-- `AUDIT_WRITE_DEADLINE_SECONDS` recommended value is 2, not 5 (PRD amended). STORY-013 documents it.
-- For STORY-013 and the PR body: after a deadline expiry whose journal append also fails, the request is refused but the abandoned insert can still land as a success; a refused write-ahead spends upstream tokens that are not charged; the catalogue digest does not cover `inputSchema`; `[DONE]` follows the write-ahead error only.
-- STORY-014's final measurement is run by the orchestrator, alone on the machine.
-- Open, needs an owner: the Anthropic adapter catches `httpx` errors but anthropic 2.11.0 raises `httpx2`, so a mid-stream fault escapes unmapped (spike report).
+- 2026-12-27, on PostgreSQL. Merged (14/15): all but STORY-015 (docs), in flight. Last green CI: 13517 passed, 110 skipped, on c5fccf4 (STORY-007 to 012).
+- STORY-015's story file holds the figures and the limits to document. Then: final CI, PR body, `gh pr ready 38`, never merge.
+- For the PR body, needing an owner: the Anthropic adapter catches `httpx` errors but anthropic 2.11.0 raises `httpx2`, so a mid-stream fault escapes unmapped (it now leaves a last-resort row); the admin masthead overflows sideways at 360 px (not touched by this PRD).
