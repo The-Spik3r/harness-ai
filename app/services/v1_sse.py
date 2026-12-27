@@ -100,8 +100,8 @@ def error_event(body: ErrorResponse) -> str:
     """A post-commit failure: the Section 7.5 error object as one `data:` event.
 
     No `[DONE]` follows it, except after a refused write-ahead on a real-time
-    stream, where the router appends it (PRD-025 D3, `v1._realtime_tail`). The OpenAI SDKs raise `APIError` on a `data`
-    object with an `error` key (Section 7.6).
+    stream, where the router appends it (PRD-025 D3, `v1._realtime_tail`). The
+    OpenAI SDKs raise `APIError` on a `data` object with an `error` key (Section 7.6).
     """
     return data_event(body)
 

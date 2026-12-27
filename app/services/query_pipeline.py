@@ -696,11 +696,6 @@ class _SafeSink:
         self._call("committed", completion_id)
 
 
-# PRD-018 D10/T5 (R1): a refusal is a release, and every refusal arm below
-# writes its row through `log_query`. When that row can be neither committed nor
-# journaled, `AuditUnavailableError` propagates and the request is refused with
-# 503 instead of returning the refusal (and, at the upstream-error and
-# output-redaction arms, instead of 502/500).
 def _close_stream(events: Iterator[UpstreamEvent]) -> None:
     """Close the upstream iterator of one streamed attempt (PRD-025 D3).
 
@@ -717,6 +712,11 @@ def _close_stream(events: Iterator[UpstreamEvent]) -> None:
         logger.warning("upstream stream close failed: error=%s", type(exc).__name__)
 
 
+# PRD-018 D10/T5 (R1): a refusal is a release, and every refusal arm below
+# writes its row through `log_query`. When that row can be neither committed nor
+# journaled, `AuditUnavailableError` propagates and the request is refused with
+# 503 instead of returning the refusal (and, at the upstream-error and
+# output-redaction arms, instead of 502/500).
 def _deny(
     identity: Identity,
     prompt: str,
