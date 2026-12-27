@@ -2,11 +2,11 @@
 id: PRD-025
 slug: audit-completeness
 title: Audit Completeness — A Row for Every Release, Written Before the Text Leaves, and No Silent Holes
-status: active
+status: done
 base_branch: main
 epic_branch: epic/PRD-025-audit-completeness
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 > **Target release: 0.7.** The product's founding claim (PRD-001, restated in `docs/roadmap.md:108`) is that *"the audit trail has to show what was attempted, not only what succeeded"*. This PRD takes the known holes in that trail, closes the ones that are holes in the record, and writes down why each remaining one is accepted. It adds no new control and changes no verdict.
@@ -133,7 +133,7 @@ Every known way for an attempt or a release to be missing from the record, on `m
 | H1 | The process dies after real-time text was released and before step 8: no row | PRD-021 T9, O3; [query_pipeline.py:1614-1622](../../../app/services/query_pipeline.py) | **Closed** (F1): an `open` row, later `incomplete` |
 | H2 | At the end of a real-time stream the row is neither committed nor journaled: `AuditUnavailableError` is re-raised after the text left | [query_pipeline.py:2081-2083](../../../app/services/query_pipeline.py) | **Closed** (F1): the check moves before the first release |
 | H3 | An unexpected exception after the upstream call (outside the handled `OpenRouterError` / `PiiRedactorError` / `AuditUnavailableError` arms) leaves no row, although the model was called and may have been charged | [query_pipeline.py:1704, 1856](../../../app/services/query_pipeline.py); `/v1` turns it into `internal_error` ([v1.py:390-410](../../../app/routers/v1.py)) | **Closed** (F4): a last-resort failure row |
-| H4 | A stalled audit write never fails, so it is never journaled. The answer waits on the driver, and a process killed during the stall leaves no row (a real-time stream is H1; a buffered request loses the record of a paid call) | PRD-018 Risk 2; `docs/deployment.md:207` | **Closed for the record** (F3); the stall itself is unchanged |
+| H4 | A stalled audit write is journaled only once the call fails: on PostgreSQL, at the statement timeout plus 1 s, about 6 s (libSQL never failed). The answer waits on the driver, and a process killed during the stall leaves no row (a real-time stream is H1; a buffered request loses the record of a paid call) | PRD-018 Risk 2; `docs/deployment.md:207` | **Closed for the record** (F3); the stall itself is unchanged |
 | H5 | Released reasoning leaves only `reasoning_shown` | PRD-021 D8, O2 | **Narrowed** (F5): hash and length. Content store deferred (D10) |
 | H6 | `tools/list` / `prompts/get` release a catalogue and instructions with only an `INFO` line | PRD-023 O4; [mcp.py:186-202](../../../app/routers/mcp.py), [mcp_gateway.py:20](../../../app/services/mcp_gateway.py) | **Closed when enabled** (F6) |
 | H7 | A resend on another instance before this one drains is answered instead of held | PRD-018 T4 | **Accepted** (D12): both requests have rows, so the record is complete. The duplicate gap is measured |
