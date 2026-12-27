@@ -7,17 +7,17 @@ type: feature
 priority: medium
 complexity: small
 phase: "3 - The pipeline"
-status: todo
+status: done
 labels: [backend, pipeline, audit]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-008-reasoning-evidence.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-008-reasoning-evidence.report.md
+commit: bcb8fb7
 depends_on: [STORY-006]
 blocks: [STORY-012, STORY-013]
 skills: []
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-008: Reasoning hash and length on the row
@@ -28,11 +28,11 @@ As an auditor, I want a hash and a length of the reasoning that was delivered, s
 
 ## Acceptance Criteria
 
-- [ ] Given a real-time stream with reasoning delivered, when the row is written, then `reasoning_hash` is the SHA-256 hex of the concatenated text the sink received and `reasoning_chars` its length
-- [ ] Given a buffered `reasoning:view` response, when the row is written, then both describe the redacted reasoning that is returned
-- [ ] Given no reasoning delivered (absent, or no `reasoning:view`), when the row is written, then both are NULL
-- [ ] Given a fault after some reasoning was delivered, when the failure row is written, then it carries the evidence of what was delivered so far, for the releasing attempt only
-- [ ] Given any reasoning, when rows, journal lines and logs are inspected, then the text appears in none of them
+- [x] Given a real-time stream with reasoning delivered, when the row is written, then `reasoning_hash` is the SHA-256 hex of the concatenated text the sink received and `reasoning_chars` its length
+- [x] Given a buffered `reasoning:view` response, when the row is written, then both describe the redacted reasoning that is returned
+- [x] Given no reasoning delivered (absent, or no `reasoning:view`), when the row is written, then both are NULL
+- [x] Given a fault after some reasoning was delivered, when the failure row is written, then it carries the evidence of what was delivered so far, for the releasing attempt only
+- [x] Given any reasoning, when rows, journal lines and logs are inspected, then the text appears in none of them
 
 ## Technical Notes
 

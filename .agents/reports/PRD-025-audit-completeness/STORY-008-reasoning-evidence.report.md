@@ -3,7 +3,7 @@ story: STORY-008
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-008-reasoning-evidence.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: bcb8fb7
 status: COMPLETE
 completed: 2026-12-27
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-27
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-008-reasoning-evidence.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness` (committed on `wt/PRD-025/STORY-008`)
-**Commit**: `pending`
+**Commit**: `bcb8fb7`
 
 ## Summary
 
