@@ -7,17 +7,17 @@ type: feature
 priority: high
 complexity: medium
 phase: "4 - Stalls"
-status: todo
+status: done
 labels: [backend, storage, resilience]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-009-audit-write-deadline.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-009-audit-write-deadline.report.md
+commit: c67e539
 depends_on: [STORY-002, STORY-004]
 blocks: [STORY-013]
 skills: []
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-009: A stalled audit write is journaled after a deadline
@@ -28,11 +28,11 @@ As a platform operator, I want an audit write that stalls to be journaled after 
 
 ## Acceptance Criteria
 
-- [ ] Given a deadline and a blocked insert, when `log_query` or `action_audit.record(..., audit_ref=...)` passes it, then the entry (decisions included) is journaled, a WARNING names user and `write_id`, `audit_writes_stalled` grows by 1, and the call returns as on `StorageUnavailableError`
-- [ ] Given the stalled insert lands later, before or after the drain, when both finish, then one row exists per `write_id`, and a late `open` never reverts a `closed`
-- [ ] Given the MCP pre-forward write with the deadline on, when it stalls, then the call is not forwarded until it returns and nothing is journaled
-- [ ] Given the deadline off, when writes run, then no executor thread is created and the write runs on the caller's thread; given it on and a healthy database, then nothing is journaled
-- [ ] Given `--run-chaos` and `docker pause` during step 8 with a 2 s deadline, when the buffered request finishes, then it is released within 2.5 s of step 8 and, after unpause, `COUNT(*) WHERE write_id=?` is 1, 5 of 5 runs
+- [x] Given a deadline and a blocked insert, when `log_query` or `action_audit.record(..., audit_ref=...)` passes it, then the entry (decisions included) is journaled, a WARNING names user and `write_id`, `audit_writes_stalled` grows by 1, and the call returns as on `StorageUnavailableError`
+- [x] Given the stalled insert lands later, before or after the drain, when both finish, then one row exists per `write_id`, and a late `open` never reverts a `closed`
+- [x] Given the MCP pre-forward write with the deadline on, when it stalls, then the call is not forwarded until it returns and nothing is journaled
+- [x] Given the deadline off, when writes run, then no executor thread is created and the write runs on the caller's thread; given it on and a healthy database, then nothing is journaled
+- [x] Given `--run-chaos` and `docker pause` during step 8 with a 2 s deadline, when the buffered request finishes, then it is released within 2.5 s of step 8 and, after unpause, `COUNT(*) WHERE write_id=?` is 1, 5 of 5 runs
 
 ## Technical Notes
 

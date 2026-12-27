@@ -598,7 +598,8 @@ class Settings(BaseSettings):
     AUDIT_STREAM_STALE_SECONDS: int = 3600
 
     # Deadline in seconds of one audit write before it goes to the journal (D7).
-    # 0 is off; otherwise 1 to 60. Consumed by STORY-009.
+    # 0 is off; otherwise 1 to 60. 2 is recommended: a call on a silent server
+    # fails by itself after about 6 s. Consumed by STORY-009.
     AUDIT_WRITE_DEADLINE_SECONDS: float = 0
 
     # Readiness (PRD-019 Section 9.3, D3, D5). `DRAIN_FILE`: while this file
@@ -972,8 +973,8 @@ class Settings(BaseSettings):
         if not (value == 0 or 1 <= value <= 60):
             raise ValueError(
                 f"AUDIT_WRITE_DEADLINE_SECONDS must be 0 or between 1 and 60, got {value}. "
-                "It is the deadline in seconds of one audit write; 0 turns it off, and 5 is "
-                "the recommended value. Example: AUDIT_WRITE_DEADLINE_SECONDS=5."
+                "It is the deadline in seconds of one audit write; 0 turns it off, and 2 is "
+                "the recommended value. Example: AUDIT_WRITE_DEADLINE_SECONDS=2."
             )
         return value
 
