@@ -425,4 +425,9 @@ def test_hash_prompt_call_sites_are_exactly_the_three_audited_ones():
         # receives raw text only: the canonical JSON of the upstream result as it
         # came back, before any screening; the row keeps the hash, never the text.
         "app/services/mcp_gateway.py": 1,
+        # PRD-025 F5, D9 (STORY-008): `_reasoning_evidence`. The one site that hashes
+        # redacted text, on purpose: it proves which reasoning was delivered. It goes
+        # to `reasoning_hash` only, which no duplicate lookup reads, so the raw-text
+        # rule above still holds for every hash a prior query is matched on.
+        "app/services/query_pipeline.py": 1,
     }
