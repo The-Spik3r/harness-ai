@@ -1,15 +1,11 @@
-"""PRD-018 STORY-002 (D2, Section 6.2 as amended 2026-11-17): the failure classifier.
+"""PRD-018 STORY-002 (D2, Section 6.2): the failure classifier, for PostgreSQL.
 
-Covers `database._classify(exc, phase)`, the closed `FailureClass` / phase
-vocabularies and the per-call phase recording in `_Connection` / `_Cursor` /
-`get_connection()`. Fixtures come from the STORY-001 spike
-(`.agents/spikes/PRD-018-driver-failure-surface.md`, "Fixture table for
-STORY-002") with Verdict V1 applied, plus the strings quoted in `database.py`'s
-comments and in `tests/`.
+Covers `database._classify(exc, phase)`, the closed `FailureClass` / `Phase`
+vocabularies, and what `_Connection` does with a failure: the type and text callers see,
+what never reaches them, and what happens to the connection and the transaction.
 
-Every test here is non-`db`: fake driver clients stand under the real
-`_Connection` / `_Cursor` / `_translated()`, and no storage fixture is requested,
-so nothing reaches a database and the module runs with Docker stopped.
+Every test here is non-`db`: `tests/db_fakes.py` stands in for the server. The same
+failures from a real one are in `tests/test_db.py`.
 """
 
 import os
@@ -17,456 +13,281 @@ import os
 os.environ.setdefault("OPENROUTER_API_KEY", "test-key")
 os.environ.setdefault("ADMIN_TOKEN", "test-token")
 
+import traceback
 import typing
 
+import psycopg
 import pytest
+from psycopg import errors
 
+from app.config import settings
 from app.db import database
-from app.db.database import (
-    FailureClass,
-    Phase,
-    _PHASES,
-    _Connection,
-    _classify,
-    _mark_phase,
-    _phase_of,
-)
+from app.db.database import FailureClass, Phase, _classify, _Connection, _failure_of
 from app.db.errors import IntegrityError, MissingRelationError, StorageError
-
-# --- verbatim fixtures -------------------------------------------------------
-
-# PRD-018 STORY-001 spike: verbatim, via _redacted()
-_BATON = "Hrana: `api error: `status=400 Bad Request, body=Received an invalid baton``"
-_EXPIRED = (
-    'Hrana: `api error: `status=400 Bad Request, body={"message":"The stream has expired '
-    'due to inactivity","code":"STREAM_EXPIRED"}``'
+from tests.db_fakes import NO_TABLE, NOT_NULL_ROLE, UNIQUE_TOKEN_HASH, World
+from tests.db_faults import (
+    ADMIN_SHUTDOWN,
+    CONNECT_REFUSED,
+    CONNECTION_LOST,
+    DEADLOCK,
+    NO_ANSWER,
+    STATEMENT_TIMEOUT,
 )
-# spike rows 1-3 (F1 / F2); the host texts are localized, U+FFFD as the driver returned it
-_REFUSED = (
-    "Hrana: `http error: `error trying to connect: tcp connect error: "
-    "Connection refused (os error 111)``"
-)
-_REFUSED_HOST = (
-    "Hrana: `http error: `error trying to connect: tcp connect error: No se puede "
-    "establecer una conexi�n ya que el equipo de destino deneg� expresamente "
-    "dicha conexi�n. (os error 10061)``"
-)
-_TIMEOUT_HOST = (
-    "Hrana: `http error: `error trying to connect: tcp connect error: Se produjo un "
-    "error durante el intento de conexi�n ya que la parte conectada no respondi� "
-    "adecuadamente tras un periodo de tiempo, o bien se produjo un error en la "
-    "conexi�n establecida ya que el host conectado no ha podido responder. "
-    "(os error 10060)``"
-)
-# spike rows 10 / 11 (F3c, F3d): the restart-window texts stay OUTCOME_UNKNOWN
-_NAMESPACE_503 = (
-    'Hrana: `api error: `status=503 Service Unavailable, '
-    'body={"error":"Namespace store has shutdown"}``'
-)
-_NAMESPACE_404 = (
-    'Hrana: `api error: `status=404 Not Found, '
-    'body={"error":"Namespace `default` doesn\'t exist"}``'
-)
-# database.py:372-379 and spike rows 12-14
-_UNIQUE = (
-    'Hrana: `stream error: `Error { message: "SQLite error: UNIQUE constraint failed: '
-    'users.token_hash", code: "SQLITE_CONSTRAINT" }``'
-)
-_NO_TABLE = (
-    'Hrana: `stream error: `Error { message: "SQLite error: no such table: users", '
-    'code: "SQLITE_UNKNOWN" }``'
-)
-_DUPLICATE_COLUMN_TEXT = (
-    'Hrana: `stream error: `Error { message: "SQLite error: duplicate column name: '
-    'pii_detected_input", code: "SQLITE_UNKNOWN" }``'
-)
-# tests/test_db.py:4959-4963 (older spelling; carries both markers)
-_OLD_UNREACHABLE = (
-    "Hrana: `http error: error sending request for url "
-    "(http://127.0.0.1:1/v2/pipeline): client error (Connect): "
-    "tcp connect error: Connection refused (os error 111)`"
-)
-# tests/test_db_isolation_harness.py:474-478 (old spelling, os error 10060)
-_OLD_TIMEOUT = (
-    "Hrana: `http error: `error sending request for url "
-    "(http://127.0.0.1:9/v2/pipeline?authToken=s3cret): client error (Connect): "
-    "tcp connect error: A connection attempt failed (os error 10060)``"
-)
-# database.py comment quote: the elided form carries neither marker
-_ELIDED_UNREACHABLE = (
-    "Hrana: `http error: error sending request for url "
-    "(http://127.0.0.1:1/v2/pipeline): ... Connection refused`"
-)
-# tests/test_db.py:4119-4122: SQLITE_BUSY is transient, never STATEMENT
-_LOCKED = (
-    "Hrana: `stream error: `Error { message: \"SQLite error: database "
-    'is locked", code: "SQLITE_BUSY" }``'
-)
-_UNSEEN = "Hrana: `something the classifier has never seen`"  # spike row 15 (synthetic)
-_BARE_BATON = "Received an invalid baton"  # tests/test_db.py:4351
-_API_ERROR_BOOM = "Hrana: `api error`: boom"  # tests/test_db.py:2602
 
 F = FailureClass
+_PHASES = typing.get_args(Phase)
 
-# (message, phase, expected). PRD 6.2 amended 2026-11-17 (orchestrator, spike V1):
-# a dead stream on `commit` is NOT_SENT.
+
+def _state(code):
+    """An exception of the class psycopg uses for a SQLSTATE."""
+    return errors.lookup(code)("boom")
+
+
+# (exception, class on execute, class on commit)
 _FIXTURES = [
-    (_REFUSED, "execute", F.NOT_SENT),  # spike row 1
-    (_REFUSED_HOST, "execute", F.NOT_SENT),  # row 2
-    (_TIMEOUT_HOST, "execute", F.NOT_SENT),  # row 3: a timeout is indistinguishable
-    (_REFUSED, "commit", F.NOT_SENT),  # row 4: connect text wins at any phase
-    (_REFUSED, "rollback", F.NOT_SENT),  # row 4
-    (_EXPIRED, "execute", F.DEAD_STREAM),  # row 5
-    (_EXPIRED, "commit", F.NOT_SENT),  # row 6, V1 applied
-    (_BATON, "execute", F.DEAD_STREAM),  # row 7
-    (_BATON, "commit", F.NOT_SENT),  # row 8, V1 applied
-    (_BATON, "rollback", F.DEAD_STREAM),  # row 9: nothing to replay
-    (_EXPIRED, "rollback", F.DEAD_STREAM),
-    (_EXPIRED, "fetchone", F.DEAD_STREAM),
-    (_EXPIRED, "fetchall", F.DEAD_STREAM),
-    (_EXPIRED, "fetchmany", F.DEAD_STREAM),
-    (_EXPIRED, "connect", F.DEAD_STREAM),
-    (_EXPIRED, None, F.DEAD_STREAM),
-    (_BATON, "fetchone", F.DEAD_STREAM),
-    (_BATON, "fetchall", F.DEAD_STREAM),
-    (_BATON, "fetchmany", F.DEAD_STREAM),
-    (_BATON, "connect", F.DEAD_STREAM),
-    (_BATON, None, F.DEAD_STREAM),
-    (_BARE_BATON, "execute", F.DEAD_STREAM),
-    (_NAMESPACE_503, "execute", F.OUTCOME_UNKNOWN),  # row 10
-    (_NAMESPACE_503, "commit", F.OUTCOME_UNKNOWN),
-    (_NAMESPACE_404, "execute", F.OUTCOME_UNKNOWN),  # row 11
-    (_NAMESPACE_404, "commit", F.OUTCOME_UNKNOWN),
-    (_UNIQUE, "execute", F.STATEMENT),  # row 12
-    (_NO_TABLE, "execute", F.STATEMENT),  # row 13
-    (_DUPLICATE_COLUMN_TEXT, "execute", F.STATEMENT),  # row 14
-    (_UNSEEN, "execute", F.OUTCOME_UNKNOWN),  # row 15
-    (_OLD_UNREACHABLE, "execute", F.NOT_SENT),  # row 16: `client error (Connect)`
-    (_OLD_TIMEOUT, "execute", F.NOT_SENT),
-    # Orchestrator-accepted deviation: `error sending request` alone is reqwest's
-    # generic prefix (it also covers a reset after the request was written), so
-    # without `tcp connect error` / `client error (Connect)` it is not NOT_SENT.
-    (_ELIDED_UNREACHABLE, "execute", F.OUTCOME_UNKNOWN),
-    # Orchestrator-accepted: generic `SQLite error:` / SQLITE_BUSY stays OUTCOME_UNKNOWN.
-    (_LOCKED, "execute", F.OUTCOME_UNKNOWN),
-    (_API_ERROR_BOOM, "execute", F.OUTCOME_UNKNOWN),
+    # found by the client: no SQLSTATE
+    (CONNECTION_LOST(), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),
+    (NO_ANSWER(), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),
+    (psycopg.InterfaceError("the connection is closed"), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),
+    (psycopg.ProgrammingError("cannot adapt type"), F.STATEMENT, F.OUTCOME_UNKNOWN),
+    (psycopg.DataError("cannot dump lists of mixed types"), F.STATEMENT, F.OUTCOME_UNKNOWN),
+    # the connection is over
+    (_state("08006"), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),  # connection failure
+    (ADMIN_SHUTDOWN(), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),  # 57P01
+    (_state("57P02"), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),  # crash of another backend
+    (_state("57P03"), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),  # starting up
+    (_state("25P03"), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),  # idle in transaction
+    (_state("0A000"), F.DEAD_STREAM, F.OUTCOME_UNKNOWN),  # stale plan
+    # the server gave the transaction up
+    (DEADLOCK(), F.ROLLED_BACK, F.ROLLED_BACK),  # 40P01
+    (_state("40001"), F.ROLLED_BACK, F.ROLLED_BACK),  # serialization failure
+    (STATEMENT_TIMEOUT(), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # 57014
+    (_state("55P03"), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # lock timeout
+    (_state("53100"), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # disk full
+    (_state("53200"), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # out of memory
+    (_state("58030"), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # I/O error
+    (_state("XX000"), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # internal error
+    (_state("25006"), F.ROLLED_BACK, F.OUTCOME_UNKNOWN),  # read-only: a standby
+    # the server refused the statement
+    (_state("23505"), F.STATEMENT, F.STATEMENT),  # unique
+    (_state("23502"), F.STATEMENT, F.STATEMENT),  # not null
+    (_state("42P01"), F.STATEMENT, F.OUTCOME_UNKNOWN),  # missing table
+    (_state("42601"), F.STATEMENT, F.OUTCOME_UNKNOWN),  # syntax
+    (_state("22021"), F.STATEMENT, F.OUTCOME_UNKNOWN),  # bad byte sequence
+    (_state("25P02"), F.STATEMENT, F.OUTCOME_UNKNOWN),  # in a failed transaction
 ]
+_IDS = [f"{type(exc).__name__}-{exc.sqlstate}" for exc, *_ in _FIXTURES]
 
 
-@pytest.mark.parametrize("message, phase, expected", _FIXTURES)
-@pytest.mark.parametrize("shape", [ValueError, StorageError])
-def test_classify_fixture_table(shape, message, phase, expected):
-    """AC 1: every verbatim string classifies as expected, as a raw or translated exception."""
-    assert _classify(shape(message), phase) is expected
+@pytest.mark.parametrize("exc, on_execute, on_commit", _FIXTURES, ids=_IDS)
+def test_classify_fixture_table(exc, on_execute, on_commit):
+    """AC 1: every failure classifies as expected, in each phase."""
+    assert _classify(exc, "execute") is on_execute
+    assert _classify(exc, "commit") is on_commit
 
 
-@pytest.mark.parametrize("phase", list(_PHASES) + [None])
-def test_an_unrecognised_hrana_text_is_never_not_sent(phase):
-    """AC 2: unrecognised `Hrana:` text is OUTCOME_UNKNOWN at every phase, never NOT_SENT."""
-    result = _classify(ValueError(_UNSEEN), phase)
-    assert result is F.OUTCOME_UNKNOWN
-    assert result != F.NOT_SENT
+@pytest.mark.parametrize("exc", [row[0] for row in _FIXTURES], ids=_IDS)
+def test_a_failure_to_connect_is_not_sent_whatever_it_is(exc):
+    assert _classify(exc, "connect") is F.NOT_SENT
 
 
-@pytest.mark.parametrize("phase", list(_PHASES) + [None])
-def test_only_commit_turns_a_dead_stream_into_not_sent(phase):
-    """AC 2 / PRD 6.2 amended 2026-11-17 (spike V1): dead stream on `commit` is NOT_SENT only there."""
-    for text in (_EXPIRED, _BATON):
-        expected = F.NOT_SENT if phase == "commit" else F.DEAD_STREAM
-        assert _classify(ValueError(text), phase) is expected
-
-
-@pytest.mark.parametrize("text", [_NAMESPACE_503, _NAMESPACE_404, _UNSEEN, _LOCKED])
-def test_every_other_commit_failure_stays_outcome_unknown(text):
-    """AC 2: a commit failure that is not a dead stream or a connect failure is OUTCOME_UNKNOWN."""
-    assert _classify(ValueError(text), "commit") is F.OUTCOME_UNKNOWN
-
-
-@pytest.mark.parametrize("phase", list(_PHASES) + [None])
-def test_statement_failures_are_statement_at_every_phase(phase):
-    """AC 3: IntegrityError, MissingRelationError and a duplicate column are STATEMENT, `commit` included."""
-    assert _classify(IntegrityError("users.token_hash", _UNIQUE), phase) is F.STATEMENT
-    assert _classify(MissingRelationError("users", _NO_TABLE), phase) is F.STATEMENT
-    assert _classify(StorageError(_DUPLICATE_COLUMN_TEXT), phase) is F.STATEMENT
-    # the type wins even when the text does not parse
-    assert _classify(IntegrityError(None, "Hrana: `x`"), phase) is F.STATEMENT
+@pytest.mark.parametrize("exc", [row[0] for row in _FIXTURES], ids=_IDS)
+def test_a_commit_failure_is_only_harmless_when_the_server_says_so(exc):
+    """AC 2: a COMMIT whose answer was lost may have been applied. Only a transaction
+    rollback (class 40) and a deferred constraint (23) say it was not."""
+    known = exc.sqlstate is not None and exc.sqlstate[:2] in ("40", "23")
+    assert (_classify(exc, "commit") is F.OUTCOME_UNKNOWN) is not known
 
 
 def test_the_vocabularies_are_closed():
-    """D2: four failure classes with lower-case string values, seven phases."""
     assert {c.value for c in FailureClass} == {
         "not_sent",
         "dead_stream",
         "outcome_unknown",
+        "rolled_back",
         "statement",
     }
     assert FailureClass.NOT_SENT == "not_sent"  # the str mixin
-    assert set(_PHASES) == set(typing.get_args(Phase))
-    assert set(_PHASES) == {
-        "connect",
-        "execute",
-        "fetchone",
-        "fetchall",
-        "fetchmany",
-        "commit",
-        "rollback",
-    }
+    assert _PHASES == ("connect", "execute", "commit")
 
 
 def test_classify_is_pure(monkeypatch):
-    """D2: no settings, no client, no I/O. Any settings read would raise on None."""
+    """D2: no settings, no connection, no I/O. Any settings read would raise on None."""
     monkeypatch.setattr(database, "settings", None)
-    for message, phase, expected in _FIXTURES:
-        assert _classify(ValueError(message), phase) is expected
+    for exc, on_execute, _ in _FIXTURES:
+        assert _classify(exc, "execute") is on_execute
 
 
-# --- phase recording through the real wrappers -------------------------------
+# --- what callers see ---------------------------------------------------------
 
 
-class _FakeCursor:
-    def __init__(self, original=None):
-        self._original = original
-
-    description = (("n",),)
-
-    def execute(self, sql, *parameters):
-        if self._original is not None:
-            raise self._original
-
-    def fetchone(self):
-        if self._original is not None:
-            raise self._original
-        return (1,)
-
-    def fetchall(self):
-        if self._original is not None:
-            raise self._original
-        return [(1,)]
-
-    def fetchmany(self, *args):
-        if self._original is not None:
-            raise self._original
-        return [(1,)]
-
-
-class _FakeClient:
-    """A driver client that raises one pre-built exception from the chosen calls."""
-
-    def __init__(self, original=None, fail=()):
-        self.original = original
-        self.fail = set(fail)
-        self.executes = []
-        self.commits = 0
-        self.rollbacks = 0
-
-    def _maybe(self, name):
-        if name in self.fail:
-            raise self.original
-
-    def execute(self, sql, *parameters):
-        self.executes.append(sql)
-        self._maybe("execute")
-        return _FakeCursor(self.original if "fetch" in self.fail else None)
-
-    def cursor(self):
-        return _FakeCursor(self.original if "cursor_execute" in self.fail else None)
-
-    def commit(self):
-        self.commits += 1
-        self._maybe("commit")
-
-    def rollback(self):
-        self.rollbacks += 1
-        self._maybe("rollback")
-
-
-def _assert_same_object(excinfo, original, phase):
-    """AC 4: the very object the driver raised, labelled, otherwise untouched."""
-    assert excinfo.value is original
-    assert _phase_of(original) == phase
-    assert str(original) == _EXPIRED
-    assert original.args == (_EXPIRED,)
-
-
-def test_connection_execute_labels_and_reraises_the_same_object():
-    """AC 4: `_Connection.execute` -> phase `execute`."""
-    original = ValueError(_EXPIRED)
-    conn = _Connection(_FakeClient(original, fail={"execute"}))
-    with pytest.raises(ValueError) as excinfo:
-        conn.execute("SELECT 1")
-    _assert_same_object(excinfo, original, "execute")
-
-
-def test_cursor_execute_labels_and_reraises_the_same_object():
-    """AC 4: `_Connection.cursor().execute` -> phase `execute`."""
-    original = ValueError(_EXPIRED)
-    cursor = _Connection(_FakeClient(original, fail={"cursor_execute"})).cursor()
-    with pytest.raises(ValueError) as excinfo:
-        cursor.execute("SELECT 1")
-    _assert_same_object(excinfo, original, "execute")
+def _raised_by(world, act=lambda conn: conn.execute("SELECT 1")):
+    with pytest.raises(StorageError) as raised:
+        with _Connection(world.pool) as conn:
+            act(conn)
+    return raised.value
 
 
 @pytest.mark.parametrize(
-    "call, phase",
+    "make, phase, expected",
     [
-        (lambda c: c.fetchone(), "fetchone"),
-        (lambda c: c.fetchall(), "fetchall"),
-        (lambda c: c.fetchmany(2), "fetchmany"),
-        (lambda c: list(c), "fetchall"),  # iteration goes through fetchall
+        (CONNECT_REFUSED, "connect", F.NOT_SENT),
+        (CONNECTION_LOST, "execute", F.DEAD_STREAM),
+        (CONNECTION_LOST, "commit", F.OUTCOME_UNKNOWN),
+        (DEADLOCK, "execute", F.ROLLED_BACK),
+        (UNIQUE_TOKEN_HASH, "execute", F.STATEMENT),
     ],
 )
-def test_cursor_fetches_label_and_reraise_the_same_object(call, phase):
-    """AC 4: every fetch is a recorded driver call."""
-    original = ValueError(_EXPIRED)
-    cursor = _Connection(_FakeClient(original, fail={"fetch"})).execute("SELECT 1")
-    with pytest.raises(ValueError) as excinfo:
-        call(cursor)
-    _assert_same_object(excinfo, original, phase)
+def test_the_wrapper_raises_our_type_with_its_class(monkeypatch, make, phase, expected):
+    exc = _raised_by(World(monkeypatch, {phase: make}))
+    assert _failure_of(exc) is expected
+    assert str(exc).startswith(f"PostgreSQL {phase} failed: ")
 
 
-def test_the_commit_on_exit_is_labelled_commit():
-    """AC 4: `__exit__` commits through `commit()`, so the failure is phase `commit`."""
-    original = ValueError(_EXPIRED)
-    client = _FakeClient(original, fail={"commit"})
-    with pytest.raises(ValueError) as excinfo:
-        with _Connection(client):
-            pass
-    _assert_same_object(excinfo, original, "commit")
-    assert client.rollbacks == 0
+def test_a_constraint_is_named_by_its_column(monkeypatch):
+    exc = _raised_by(World(monkeypatch, {"execute": UNIQUE_TOKEN_HASH}))
+    assert type(exc) is IntegrityError and exc.constraint == "users.token_hash"
+    exc = _raised_by(World(monkeypatch, {"execute": NOT_NULL_ROLE}))
+    assert type(exc) is IntegrityError and exc.constraint == "users.role"
 
 
-def test_the_rollback_on_exit_is_labelled_rollback_and_keeps_the_body_as_context():
-    """AC 4: a failing rollback is phase `rollback`, with the body's exception on `__context__`.
-
-    STORY-003 relies on `__context__` to classify the body's failure too.
-    """
-    original = ValueError(_EXPIRED)
-    client = _FakeClient(original, fail={"rollback"})
-    with pytest.raises(ValueError) as excinfo:
-        with _Connection(client):
-            raise KeyError("body")
-    _assert_same_object(excinfo, original, "rollback")
-    assert isinstance(excinfo.value.__context__, KeyError)
-    assert client.commits == 0
+def test_a_missing_table_is_its_own_type(monkeypatch):
+    exc = _raised_by(World(monkeypatch, {"execute": NO_TABLE}))
+    assert type(exc) is MissingRelationError and exc.relation == "users"
 
 
-def test_get_connection_labels_a_client_failure_connect(monkeypatch):
-    """AC 4: a failure to obtain the client is phase `connect`."""
-    original = ValueError(_EXPIRED)
+@pytest.mark.parametrize("phase", ["connect", "execute", "commit"])
+def test_the_driver_exception_never_travels_with_ours(monkeypatch, phase):
+    """Its text quotes row values; a traceback prints `__cause__` and `__context__`."""
+    exc = _raised_by(World(monkeypatch, {phase: UNIQUE_TOKEN_HASH}))
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert "s3cret-row-value" not in "".join(traceback.format_exception(exc))
 
-    def _raiser():
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        errors.SyntaxError('syntax error at or near "s3cret"'),
+        errors.InvalidTextRepresentation('invalid input syntax for type bigint: "s3cret"'),
+        psycopg.ProgrammingError("cannot adapt 's3cret'"),
+        psycopg.ProgrammingError('missing "=" after "s3cret" in connection info string'),
+    ],
+)
+def test_a_text_that_can_quote_a_value_is_not_repeated(exc):
+    assert "s3cret" not in database._describe(exc, "execute")
+    assert type(exc).__name__ in database._describe(exc, "execute")
+
+
+def test_the_password_is_redacted_from_a_connection_failure(monkeypatch):
+    monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://u:p%40ss-w0rd@db:5432/x")
+    for spelling in ("p%40ss-w0rd", "p@ss-w0rd"):
+        text = database._describe(psycopg.OperationalError(f"failed: {spelling}"), "connect")
+        assert spelling not in text and "***" in text
+
+
+def test_a_non_driver_exception_passes_through_as_the_same_object(monkeypatch):
+    world = World(monkeypatch)
+    original = KeyError("our own bug")
+
+    def act(conn):
+        conn.execute("SELECT 1")
         raise original
 
-    monkeypatch.setattr(database, "_shared_client", _raiser)
-    with pytest.raises(ValueError) as excinfo:
-        database.get_connection()
-    _assert_same_object(excinfo, original, "connect")
+    with pytest.raises(KeyError) as raised:
+        with _Connection(world.pool) as conn:
+            act(conn)
+    assert raised.value is original
+    assert world.lent[0].rollbacks == 1 and world.lent[0].commits == 0
 
 
-def test_a_non_value_error_passes_through_unlabelled():
-    """Only the driver's `ValueError` is labelled; anything else is untouched."""
-    original = RuntimeError("not the driver")
-    conn = _Connection(_FakeClient(original, fail={"execute"}))
-    with pytest.raises(RuntimeError) as excinfo:
-        conn.execute("SELECT 1")
-    assert excinfo.value is original
-    assert not hasattr(original, "_db_phase")
+# --- what happens to the transaction and the connection ------------------------
 
 
-def test_the_healthy_path_is_untouched():
-    """The happy path returns rows through `_Row` unchanged."""
-    conn = _Connection(_FakeClient())
-    assert conn.execute("SELECT 1").fetchone()[0] == 1
-    with conn:
-        pass
+def test_a_handle_borrows_on_the_first_statement_and_returns_on_exit(monkeypatch):
+    world = World(monkeypatch)
+    with _Connection(world.pool) as conn:
+        assert world.lent == []
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+        assert world.pool._idle == []
+    assert [c for c, _ in world.pool._idle] == world.lent
+    assert world.lent[0].commits == 1
+    with _Connection(world.pool):
+        pass  # nothing was run, so nothing is borrowed or committed
+    assert len(world.lent) == 1
 
 
-# --- _translated() keeps its contract ----------------------------------------
+@pytest.mark.parametrize(
+    "make, kept",
+    [
+        (UNIQUE_TOKEN_HASH, True),
+        (DEADLOCK, True),
+        (STATEMENT_TIMEOUT, True),
+        (CONNECTION_LOST, False),
+        (ADMIN_SHUTDOWN, False),
+        (NO_ANSWER, False),
+    ],
+)
+def test_only_a_lost_connection_is_thrown_away(monkeypatch, make, kept):
+    world = World(monkeypatch, {"execute": make})
+    _raised_by(world)
+    (connection,) = world.opened
+    assert connection.closed is not kept
+    assert [c for c, _ in world.pool._idle] == ([connection] if kept else [])
 
 
-@pytest.fixture
-def _client_sentinel(monkeypatch):
-    """Stand-in for the cached client so `_invalidate_client()` is observable and restored."""
-    sentinel = object()
-    monkeypatch.setattr(database, "_client", sentinel)
-    monkeypatch.setattr(database, "_client_key", "sentinel-key")
-    return sentinel
+def test_a_connection_whose_commit_went_unanswered_is_thrown_away(monkeypatch):
+    world = World(monkeypatch, {"commit": NO_ANSWER})
+    _raised_by(world)
+    assert world.opened[0].closed
 
 
-def test_translated_reraises_without_a_second_execute(_client_sentinel):
-    """AC 4 / PRD 11: one `execute`, the same driver exception as `__cause__`, client invalidated."""
-    original = ValueError(_EXPIRED)
-    client = _FakeClient(original, fail={"execute"})
-    with pytest.raises(StorageError) as excinfo:
-        with database._translated():
-            with _Connection(client) as conn:
-                conn.execute("SELECT 1")
-    assert client.executes == ["SELECT 1"]
-    assert type(excinfo.value) is StorageError
-    assert str(excinfo.value) == _EXPIRED
-    assert excinfo.value.__cause__ is original
-    assert database._client is None  # STORY-024 AC 6
-    assert (
-        _classify(excinfo.value, _phase_of(excinfo.value)) is FailureClass.DEAD_STREAM
-    )
+@pytest.mark.parametrize("make", [UNIQUE_TOKEN_HASH, CONNECTION_LOST])
+def test_a_failed_transaction_cannot_go_on(monkeypatch, make):
+    """A caller that swallows a failure must not commit the half that worked, and after a
+    lost connection the rest must not land alone in a new transaction."""
+    world = World(monkeypatch, {"execute": make})
+    conn = _Connection(world.pool)
+    with pytest.raises(StorageError) as first:
+        conn.execute("INSERT 1")
+    with pytest.raises(StorageError) as second:
+        conn.execute("INSERT 2")
+    assert second.value is first.value
+    with pytest.raises(StorageError) as commit:
+        conn.commit()
+    assert commit.value is first.value
+    assert len(world.lent) == 1 and world.lent[0].commits == 0
+    assert [sql for sql, _ in world.lent[0].executes] == ["INSERT 1"]
+    conn.execute("INSERT 3")  # the rollback inside commit() ended it: a new transaction
+    conn.rollback()
+    assert len(world.lent) == 2
 
 
-def test_translated_keeps_the_client_on_a_constraint_failure(_client_sentinel):
-    """AC 4 / STORY-024 AC 3 at this layer: IntegrityError, client kept, STATEMENT."""
-    original = ValueError(_UNIQUE)
-    client = _FakeClient(original, fail={"execute"})
-    with pytest.raises(IntegrityError) as excinfo:
-        with database._translated():
-            with _Connection(client) as conn:
-                conn.execute("INSERT")
-    assert client.executes == ["INSERT"]
-    assert database._client is _client_sentinel
-    assert _classify(excinfo.value, _phase_of(excinfo.value)) is FailureClass.STATEMENT
+def test_a_rollback_that_fails_never_replaces_the_error_that_led_to_it(monkeypatch):
+    """The old driver raised from the rollback and hid the body's error behind it."""
+    world = World(monkeypatch, {"execute": UNIQUE_TOKEN_HASH, "rollback": CONNECTION_LOST})
+    assert type(_raised_by(world)) is IntegrityError
+    assert world.opened[0].closed
+
+    world = World(monkeypatch, {"rollback": CONNECTION_LOST})
+    with pytest.raises(KeyError):
+        with _Connection(world.pool) as conn:
+            conn.execute("SELECT 1")
+            raise KeyError("body")
+    assert world.opened[0].closed
 
 
-def test_translated_lets_a_non_hrana_value_error_through_untouched(_client_sentinel):
-    """PRD 11: a non-`Hrana:` ValueError propagates as the very object."""
-    original = ValueError("decode exploded")
-    with pytest.raises(ValueError) as excinfo:
-        with database._translated():
-            raise original
-    assert excinfo.value is original
+def test_a_handle_dropped_without_with_gives_its_connection_back(monkeypatch):
+    world = World(monkeypatch)
+    conn = _Connection(world.pool)
+    conn.execute("SELECT 1")
+    del conn
+    assert [c for c, _ in world.pool._idle] == world.lent
+    assert world.lent[0].rollbacks == 1
 
 
-def test_a_commit_phase_baton_is_a_storage_error_classified_not_sent(_client_sentinel):
-    """AC 2 / PRD 6.2 amended: dead stream on `commit` -> StorageError, NOT_SENT."""
-    original = ValueError(_BATON)
-    client = _FakeClient(original, fail={"commit"})
-    with pytest.raises(StorageError) as excinfo:
-        with database._translated():
-            with _Connection(client):
-                pass
-    assert type(excinfo.value) is StorageError
-    assert _phase_of(excinfo.value) == "commit"
-    assert _classify(excinfo.value, _phase_of(excinfo.value)) is FailureClass.NOT_SENT
-
-
-# --- the phase helpers --------------------------------------------------------
-
-
-def test_phase_of_is_none_without_a_label():
-    """`None` means "not raised through the wrapper"."""
-    assert _phase_of(ValueError("x")) is None
-    assert _phase_of(StorageError("x")) is None
-
-
-def test_phase_of_reads_through_the_cause():
-    """`_translated()` raises `from exc`, so the label is reachable from the StorageError."""
-    cause = ValueError(_EXPIRED)
-    _mark_phase(cause, "fetchall")
-    translated = StorageError(_EXPIRED)
-    translated.__cause__ = cause
-    assert _phase_of(translated) == "fetchall"
-
-
-def test_the_first_mark_wins():
-    """The innermost (true) call is kept if the same object crosses two sites."""
-    exc = ValueError("x")
-    _mark_phase(exc, "execute")
-    _mark_phase(exc, "commit")
-    assert _phase_of(exc) == "execute"
+def test_a_nul_character_is_stored_as_the_replacement_character(monkeypatch):
+    """PostgreSQL text cannot hold U+0000, and a prompt can."""
+    world = World(monkeypatch)
+    with _Connection(world.pool) as conn:
+        conn.execute("INSERT", ("a\x00b", b"\x00", 3, None))
+    assert world.lent[0].executes[0][1] == ("a�b", b"\x00", 3, None)

@@ -257,7 +257,7 @@ def test_same_prompt_hash_with_a_different_key_is_not_a_prior_query(temp_db):
 
 def test_pre_prd009_row_with_null_dedup_key_is_not_a_prior_query_risk_3(temp_db):
     """D6 / T8 / Risk 3: a row written before PRD-009 has a NULL dedup_key, and
-    NULL = ? is never true, so it cannot count -- even for the same user and
+    NULL = %s is never true, so it cannot count -- even for the same user and
     prompt, answered, inside the window. Accepted as a one-off gap of at most
     24h after deploy. Risk 3's prompt_hash fallback would be a follow-up story,
     not a change to this lookup."""

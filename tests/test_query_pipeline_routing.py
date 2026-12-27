@@ -9,7 +9,7 @@
 
 The legacy byte-for-byte replay is `tests/test_prd020_legacy_fixtures.py`. The
 arm drivers are `tests/test_audit_characterization.py`'s (imported, not copied).
-Per the libSQL dev-server note: mass fixture errors here mean restart the dev
+Per the test-database note: mass fixture errors here mean restart the dev
 container, not bisect code.
 """
 

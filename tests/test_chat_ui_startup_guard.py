@@ -180,9 +180,6 @@ def _run_probe(env):
 @pytest.fixture
 def _empty_rbac_env(database_url_factory):
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(_PYTHONPATH)}
-    # One variable: STORY-005 rejects `sqlite:///` in a child's own Settings(),
-    # which briefly split the validating URL from the throwaway one. STORY-006
-    # made the fixture hand out a real libSQL endpoint, so they are the same.
     env.update(child_db_env(database_url_factory("chat_ui_guard")))
     env["RBAC_ENABLED"] = "true"
     # PRD-011 STORY-007: the "no patterns file" case, stated rather than
@@ -384,12 +381,10 @@ def test_mcp_config_load_is_a_noop_when_mcp_is_disabled(_empty_rbac_env):
 # --------------------------------------------------------------------------
 
 #: A closed port on loopback: refused immediately, no DNS, no route to wait on.
-#: It also passes STORY-005's validator -- `http://` is the local dev server's
-#: scheme -- which is what makes this a test of *this* story's guard rather than
+#: It also passes STORY-005's validator -- loopback needs no TLS -- which is what makes this a test of *this* story's guard rather than
 #: of the configuration check. The asserted exception name is the proof.
-_UNREACHABLE_URL = "http://127.0.0.1:1"
-
-_TOKEN_SENTINEL = "s3cret-turso-token-value"
+_TOKEN_SENTINEL = "s3cret-database-password"
+_UNREACHABLE_URL = f"postgresql://harness:{_TOKEN_SENTINEL}@127.0.0.1:1/harness"
 
 # No try/except, deliberately: this probe exists to fail. The script above
 # swallows an import error into JSON and exits 0, which is right for a guard
@@ -427,7 +422,6 @@ def _unreachable_db_env():
     """The chat UI's environment, pointed at a database that cannot answer."""
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(_PYTHONPATH)}
     env.update(child_db_env(_UNREACHABLE_URL))
-    env["TURSO_AUTH_TOKEN"] = _TOKEN_SENTINEL
     return env
 
 

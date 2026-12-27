@@ -79,7 +79,7 @@ def _conversation(messages, call=_ok):
 def _timestamp(audit_id):
     with get_connection() as conn:
         return conn.execute(
-            "SELECT timestamp FROM audit_logs WHERE id = ?", (audit_id,)
+            "SELECT timestamp FROM audit_logs WHERE id = %s", (audit_id,)
         ).fetchone()["timestamp"]
 
 
@@ -175,7 +175,7 @@ def test_a_prior_row_that_the_exact_tier_ignores_is_no_candidate(enforce, assign
     seed_id = _rows()[0]["id"]
     assert seed_id in _embedding_ids()
     with get_connection() as conn:
-        conn.execute(f"UPDATE audit_logs SET {assignment} WHERE id = ?", (seed_id,))
+        conn.execute(f"UPDATE audit_logs SET {assignment} WHERE id = %s", (seed_id,))
 
     result = _send(_PARAPHRASE)
 

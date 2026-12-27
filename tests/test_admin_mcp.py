@@ -2,7 +2,7 @@
 
 Covers PRD-023 Section 4 (API and admin console), D21 and Section 10. The
 validation and `/skills` tests need no database; the ones that read seeded rows
-request `temp_db` and so run as `db` tests against the libSQL dev server (CI).
+request `temp_db` and so run as `db` tests against the PostgreSQL test server (CI).
 """
 
 import os

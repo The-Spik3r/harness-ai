@@ -38,10 +38,10 @@ Run (skipped without `--run-e2e`):
 
     cp tests/e2e/continue/package*.json C:/Users/<you>/.venvs/continue-e2e/
     npm ci --prefix C:/Users/<you>/.venvs/continue-e2e
-    docker run -d --name harness-libsql-e2e017 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 HARNESS_E2E_CONTINUE=C:/Users/<you>/.venvs/continue-e2e \\
+    docker run -d --name harness-pg-e2e017 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres HARNESS_E2E_CONTINUE=C:/Users/<you>/.venvs/continue-e2e \\
         python -m pytest tests/e2e/test_continue.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e017
+    docker rm -f harness-pg-e2e017
 """
 
 import json
@@ -69,9 +69,9 @@ _HARNESS_MODEL = "openai/gpt-4o"
 _KEEPALIVE_SECONDS = "2"
 _SLOW_DELAY = 20  # tests/e2e/scripts/continue.json, the E2E-CONTINUE-SLOW rule
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e017 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e017 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 _CONTINUE_RECIPE = (
     "cp tests/e2e/continue/package*.json C:/Users/<you>/.venvs/continue-e2e/, then "

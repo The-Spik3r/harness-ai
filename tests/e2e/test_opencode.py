@@ -37,16 +37,16 @@ and `TMP` point into a temporary directory, and OpenCode's config is passed only
 as `OPENCODE_CONFIG_CONTENT`: nothing is written to the user's home, the
 repository holds no token, and no `OPENAI_*`, `OPENROUTER_*`, `ANTHROPIC_*`,
 `OPENCODE_*` or `AIDER_*` variable is inherited. Storage is reached only by
-children, against `HARNESS_E2E_LIBSQL_URL`. The token is never printed. Every
+children, against `HARNESS_E2E_DATABASE_URL`. The token is never printed. Every
 process the module starts is stopped as a tree, in a `finally`.
 
 Run (skipped without `--run-e2e`):
 
-    docker run -d --name harness-libsql-e2e017-016 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 \\
+    docker run -d --name harness-pg-e2e017-016 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres \\
     HARNESS_E2E_OPENCODE=C:/Users/<you>/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe \\
         PYTHONUTF8=1 python -m pytest tests/e2e/test_opencode.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e017-016
+    docker rm -f harness-pg-e2e017-016
 """
 
 import json
@@ -84,9 +84,9 @@ pytestmark = pytest.mark.e2e
 
 NONCE = secrets.token_hex(4)
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e017-016 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e017-016 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 _OPENCODE_RECIPE = (
     "npm's global @opencode/cli, 2.0.10, then "

@@ -7,8 +7,8 @@ a `ChatState` send), what PRD Section 6.3 promises:
 1. **Statements 1-14 under a blip** (`test_each_statement_...`). One case per statement
    of the Section 6.3 table, plus the two representatives of the refusal-row statement
    (6a the duplicate refusal, 6b the foreign-session refusal). Each case runs the path
-   fault-free, then once per class: `DEAD_STREAM` (`INVALID_BATON`) and `NOT_SENT`
-   (`CONNECT_REFUSED`), with the fault aimed at that one statement. The response, and the
+   fault-free, then once per class: `DEAD_STREAM` (`CONNECTION_LOST`) and `ROLLED_BACK`
+   (`DEADLOCK`), with the fault aimed at that one statement. The response, and the
    rows the run leaves for its user, must equal the fault-free run's. A case asserts that
    the fault fired exactly where intended (a wrong prefix would otherwise pass for free),
    and that the retry ran on a fresh client.
@@ -59,9 +59,8 @@ import chat_ui.chat_ui.state as chat_state_mod
 from chat_ui.chat_ui.state import ChatState
 
 from tests.db_faults import (
-    CONNECT_REFUSED,
-    INVALID_BATON,
-    NAMESPACE_SHUTDOWN_503,
+    CONNECTION_LOST,
+    DEADLOCK,
     UNIQUE_SESSION_ID,
     Fault,
     FaultScript,
@@ -79,7 +78,7 @@ _READ = ToolCallSpec("call_r", "read", '{"path": "src/a.py"}')
 _SHELL = ToolCallSpec("call_s", "shell", '{"command": "rm -rf /"}')
 _TOOL_PARAMS = ToolParams(tools=({"type": "function", "function": {"name": "read"}},), tool_choice=None)
 
-_CLASSES = (("DEAD_STREAM", INVALID_BATON), ("NOT_SENT", CONNECT_REFUSED))
+_CLASSES = (("DEAD_STREAM", CONNECTION_LOST), ("ROLLED_BACK", DEADLOCK))
 
 
 # --- the scripted upstream ------------------------------------------------------
@@ -112,6 +111,9 @@ def upstream(monkeypatch):
     monkeypatch.setattr(chat_state_mod, "call_openrouter", stub)
     return stub
 
+
+#: How the append starts: a CTE that locks the session, then the INSERT.
+_APPEND = "WITH OWNED AS"
 
 @dataclass(frozen=True)
 class _User:
@@ -146,29 +148,29 @@ def _footprint(user_id: str) -> dict:
                 (r["success"], r["was_duplicate_blocked"], r["denied_permission"])
                 for r in rows(
                     "SELECT success, was_duplicate_blocked, denied_permission"
-                    " FROM audit_logs WHERE user_id = ? ORDER BY id"
+                    " FROM audit_logs WHERE user_id = %s ORDER BY id"
                 )
             ],
             "usage_daily": [
                 (r["requests"], r["input_tokens"], r["output_tokens"], r["unsplit_tokens"])
                 for r in rows(
                     "SELECT requests, input_tokens, output_tokens, unsplit_tokens"
-                    " FROM usage_daily WHERE user_id = ? ORDER BY day"
+                    " FROM usage_daily WHERE user_id = %s ORDER BY day"
                 )
             ],
-            "chat_sessions": len(rows("SELECT session_id FROM chat_sessions WHERE user_id = ?")),
+            "chat_sessions": len(rows("SELECT session_id FROM chat_sessions WHERE user_id = %s")),
             "chat_messages": [
                 r["kind"]
                 for r in rows(
                     "SELECT m.kind FROM chat_messages m JOIN chat_sessions s"
-                    " ON s.session_id = m.session_id WHERE s.user_id = ? ORDER BY m.id"
+                    " ON s.session_id = m.session_id WHERE s.user_id = %s ORDER BY m.id"
                 )
             ],
             "action_decisions": [
                 (r["tool_call_id"], r["decision"])
                 for r in rows(
                     "SELECT tool_call_id, decision FROM action_decisions"
-                    " WHERE user_id = ? ORDER BY id"
+                    " WHERE user_id = %s ORDER BY id"
                 )
             ],
         }
@@ -329,7 +331,7 @@ _CASES = [
         setup=(Fault(UNIQUE_SESSION_ID, sql="INSERT INTO ACTION_DECISIONS"),),
     ),
     Case("s11_create_session", "INSERT INTO CHAT_SESSIONS", 1, _chat_first, _chat_healthy),
-    Case("s12_append_message", "INSERT INTO CHAT_MESSAGES", 1, _chat_second, _chat_healthy),
+    Case("s12_append_message", _APPEND, 1, _chat_second, _chat_healthy),
     Case("s13_touch", "UPDATE CHAT_SESSIONS SET UPDATED_AT", 1, _chat_second, _chat_healthy),
     Case("s14_session_reread", "SELECT * FROM CHAT_SESSIONS WHERE SESSION_ID", 1, _chat_second, _chat_healthy),
 ]
@@ -361,7 +363,8 @@ async def test_each_statement_is_absorbed_when_it_provably_did_not_run(case, fau
 
         fired = faulty_db.fired[fired_before:]
         assert fired == [*case.setup, fault], f"{case.id}/{klass}: the fault did not fire where aimed"
-        assert faulty_db.connects > connects_before, f"{case.id}/{klass}: no fresh client was built"
+        if klass == "DEAD_STREAM":
+            assert faulty_db.connects > connects_before, f"{case.id}/{klass}: no new connection"
         assert observed.outcome == baseline.outcome, f"{case.id}/{klass}: response differs"
         assert observed.footprint == baseline.footprint, f"{case.id}/{klass}: rows differ"
 
@@ -370,22 +373,22 @@ async def test_each_statement_is_absorbed_when_it_provably_did_not_run(case, fau
 
 
 def test_a_commit_fault_with_follows_matches_only_after_that_statement():
-    fault = Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after", follows="insert into usage_daily")
+    fault = Fault(CONNECTION_LOST, op="commit", when="after", follows="insert into usage_daily")
 
-    assert fault.matches("commit", "", "\n  INSERT INTO usage_daily (user_id)\n VALUES (?)")
+    assert fault.matches("commit", "", "\n  INSERT INTO usage_daily (user_id)\n VALUES (%s)")
     assert not fault.matches("commit", "", "SELECT * FROM users")
     assert not fault.matches("commit", "", "")  # a commit with no statement before it
     assert not fault.matches("execute", "INSERT INTO usage_daily", "INSERT INTO usage_daily")
 
 
 def test_a_commit_fault_without_follows_matches_every_commit():
-    fault = Fault(NAMESPACE_SHUTDOWN_503, op="commit")
+    fault = Fault(CONNECTION_LOST, op="commit")
 
     assert fault.matches("commit", "", "") and fault.matches("commit", "", "SELECT 1")
 
 
 def test_follows_counts_only_the_commits_it_matches():
-    script = FaultScript(Fault(NAMESPACE_SHUTDOWN_503, op="commit", follows="UPDATE a", nth=2))
+    script = FaultScript(Fault(CONNECTION_LOST, op="commit", follows="UPDATE a", nth=2))
 
     outcomes = [
         script._decide("commit", last_sql=last)
@@ -396,7 +399,7 @@ def test_follows_counts_only_the_commits_it_matches():
 
 
 def test_clear_ends_the_outage_and_resets_the_counts():
-    fault = Fault(CONNECT_REFUSED, sql="SELECT 1", times=5)
+    fault = Fault(CONNECTION_LOST, sql="SELECT 1", times=5)
     script = FaultScript(fault)
     assert script._decide("execute", "SELECT 1") is fault
 
@@ -404,7 +407,7 @@ def test_clear_ends_the_outage_and_resets_the_counts():
 
     assert script._decide("execute", "SELECT 1") is None
     assert script.fired == [fault]  # the record of what fired is history, not state
-    script.add(Fault(CONNECT_REFUSED, sql="SELECT 1"))
+    script.add(Fault(CONNECTION_LOST, sql="SELECT 1"))
     assert script._decide("execute", "SELECT 1") is not None  # a new outage counts from one
 
 
@@ -412,7 +415,7 @@ def test_clear_ends_the_outage_and_resets_the_counts():
 
 
 def _landed(prefix: str) -> Fault:
-    return Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after", follows=prefix)
+    return Fault(CONNECTION_LOST, op="commit", when="after", follows=prefix)
 
 
 def _retry_lines(caplog):
@@ -433,7 +436,7 @@ def test_a_landed_admit_is_counted_once_and_the_request_fails_closed(faulty_db, 
     assert response.status_code == 503
     assert response.json() == {"detail": STORAGE_UNAVAILABLE_NOT_SENT_DETAIL}
     assert "retry-after" in response.headers
-    assert "Hrana" not in response.text and "Namespace" not in response.text  # no driver text
+    assert "PostgreSQL" not in response.text and "server closed" not in response.text  # no driver text
     assert _usage(user.user_id)[0][0] == 1  # counted once: the landed attempt
     assert faulty_db.forwarded("INSERT INTO USAGE_DAILY") == 1  # never replayed
     assert upstream.sent == 0  # nothing left for the model
@@ -458,18 +461,18 @@ async def test_a_landed_charge_is_counted_once_and_the_answer_is_released(faulty
 @pytest.mark.asyncio
 async def test_a_landed_append_is_one_message_not_two(faulty_db, upstream):
     baseline_user = _new_user("landed-append-base")
-    before = faulty_db.forwarded("INSERT INTO CHAT_MESSAGES")
+    before = faulty_db.forwarded(_APPEND)
     baseline = await _chat_second(baseline_user, lambda: None)
-    base_appends = faulty_db.forwarded("INSERT INTO CHAT_MESSAGES") - before
+    base_appends = faulty_db.forwarded(_APPEND) - before
     # Send 1 saves only its assistant bubble (no session yet when the user bubble is
     # shown); send 2 saves both.
     assert base_appends == 3
 
-    before = faulty_db.forwarded("INSERT INTO CHAT_MESSAGES")
+    before = faulty_db.forwarded(_APPEND)
     user = _new_user("landed-append")
-    observed = await _chat_second(user, lambda: faulty_db.add(_landed("INSERT INTO CHAT_MESSAGES")))
+    observed = await _chat_second(user, lambda: faulty_db.add(_landed(_APPEND)))
 
-    assert faulty_db.forwarded("INSERT INTO CHAT_MESSAGES") - before == base_appends  # no replay
+    assert faulty_db.forwarded(_APPEND) - before == base_appends  # no replay
     assert observed.footprint["chat_messages"] == baseline.footprint["chat_messages"]
     assert [kind for kind, _, _ in observed.outcome[0]] == [kind for kind, _, _ in baseline.outcome[0]]
     # The faulted append is one message after a reload too (nothing duplicated).
@@ -514,10 +517,10 @@ def test_an_in_flight_request_across_an_outage_is_journaled_and_drains_to_one_ro
 ):
     user = _new_user("outage")
     # The request is past steps 1-4 (identity, admit, duplicate lookup: healthy) when the
-    # database goes away: the charge and the audit row both meet a refused connection.
+    # database goes away: the charge and the audit row both lose their connection.
     faulty_db.add(
-        Fault(CONNECT_REFUSED, sql="UPDATE USAGE_DAILY", times=20),
-        Fault(CONNECT_REFUSED, sql="INSERT INTO AUDIT_LOGS", times=20),
+        Fault(CONNECTION_LOST, sql="UPDATE USAGE_DAILY", times=20),
+        Fault(CONNECTION_LOST, sql="INSERT INTO AUDIT_LOGS", times=20),
     )
 
     response = _post(user, prompt=_PROMPT)
@@ -537,7 +540,7 @@ def test_an_in_flight_request_across_an_outage_is_journaled_and_drains_to_one_ro
     if breaker_opened:
         now = [0.0]
         breaker = CircuitBreaker(
-            "storage", 5, 10.0, clock=lambda: now[0], probe=database._probe_fresh_client
+            "storage", 5, 10.0, clock=lambda: now[0], probe=database._probe_fresh_connection
         )
         monkeypatch.setattr(database, "_storage_breaker", breaker)
         breaker.force_open(10)
@@ -551,7 +554,7 @@ def test_an_in_flight_request_across_an_outage_is_journaled_and_drains_to_one_ro
 
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT timestamp FROM audit_logs WHERE write_id = ?", (body["audit_ref"],)
+            "SELECT timestamp FROM audit_logs WHERE write_id = %s", (body["audit_ref"],)
         ).fetchall()
         total = conn.execute("SELECT COUNT(*) AS n FROM audit_logs").fetchone()["n"]
     assert len(rows) == 1 and total == 1

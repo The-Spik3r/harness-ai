@@ -33,8 +33,8 @@ shape rules, so the `tool` flag tests build D6-valid conversations (an
 assistant call answered by a `tool` turn) and run the real guards with no
 bypass. The `{user: flag}` tests drive the same arm with no bypass either.
 
-Per the libSQL dev-server note: mass fixture errors here mean restart the
-`harness-libsql-dev` container, not bisect the code.
+Per the test-database note: mass fixture errors here mean restart the
+`harness-pg-test` container, not bisect the code.
 """
 
 import os
@@ -384,7 +384,7 @@ def _audit_rows_since(before_id: int) -> list:
         ids = [
             row["id"]
             for row in conn.execute(
-                "SELECT id FROM audit_logs WHERE id > ? ORDER BY id", (before_id,)
+                "SELECT id FROM audit_logs WHERE id > %s ORDER BY id", (before_id,)
             )
         ]
     return [get_audit_log(i) for i in ids]

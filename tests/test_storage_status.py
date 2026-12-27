@@ -33,8 +33,8 @@ from app.db.errors import AuditUnavailableError, StorageUnavailableError
 from app.db.models import AuditLog
 from app.main import app
 from app.services.circuit_breaker import CircuitBreaker
-from tests.db_faults import CONNECT_REFUSED, NAMESPACE_SHUTDOWN_503
-from tests.test_db_resilience_retry import _UNIQUE, _World
+from tests.db_fakes import UNIQUE_TOKEN_HASH, World
+from tests.db_faults import CONNECT_REFUSED, CONNECTION_LOST
 
 K = StatementKind
 F = FailureClass
@@ -132,15 +132,15 @@ def test_draining_truth_table(monkeypatch, journal, running, state, held, expect
     assert view.draining is expected
 
 
-# --- zero driver calls, never `_client_lock` (AC 1, AC 2) ------------------------
+# --- zero driver calls, never the pool (AC 1, AC 2) ------------------------
 
 
 def _forbid_driver(monkeypatch):
     def boom(*args, **kwargs):
         raise AssertionError("storage_status() reached the driver")
 
-    monkeypatch.setattr(database.libsql, "connect", boom)
-    monkeypatch.setattr(database, "_shared_client", boom)
+    monkeypatch.setattr(database, "_open_connection", boom)
+    monkeypatch.setattr(database, "_shared_pool", boom)
     monkeypatch.setattr(database, "get_connection", boom)
 
 
@@ -154,15 +154,15 @@ def test_storage_status_makes_no_driver_call_even_with_the_breaker_open(
     assert status.breaker.state == "open" and status.journal.entries == 1
 
 
-def test_storage_status_answers_while_the_client_lock_is_held(monkeypatch):
-    """The 21 s stall case: another thread sits inside `_client_lock`."""
+def test_storage_status_answers_while_the_pool_is_locked(monkeypatch):
+    """Whatever the pool is doing in another thread, this does not wait for it."""
     _forbid_driver(monkeypatch)
     answered = []
-    with database._client_lock:
+    with database._pool_lock:
         worker = threading.Thread(target=lambda: answered.append(storage_status()))
         worker.start()
         worker.join(timeout=5)
-        assert not worker.is_alive(), "storage_status() waited on _client_lock"
+        assert not worker.is_alive(), "storage_status() waited on the pool"
     assert len(answered) == 1
 
 
@@ -204,7 +204,7 @@ def test_endpoint_without_a_token_is_401():
 
 
 def test_one_retry_counts_once(monkeypatch):
-    world = _World(monkeypatch, {"execute": CONNECT_REFUSED})
+    world = World(monkeypatch, {"connect": CONNECT_REFUSED})
     assert world.run(K.READ, name="op") == "ok"
     snap = storage_counters.snapshot()
     assert snap.retries == {f"op:{F.NOT_SENT.value}": 1}
@@ -212,8 +212,8 @@ def test_one_retry_counts_once(monkeypatch):
 
 
 def test_a_spent_budget_counts_retries_then_one_exhausted(monkeypatch):
-    failing = {"execute": CONNECT_REFUSED}
-    world = _World(monkeypatch, failing, failing, failing, failing, failing)
+    failing = {"connect": CONNECT_REFUSED}
+    world = World(monkeypatch, failing, failing, failing, failing, failing)
     with pytest.raises(StorageUnavailableError):
         world.run(K.READ, name="op")
     snap = storage_counters.snapshot()
@@ -224,7 +224,7 @@ def test_a_spent_budget_counts_retries_then_one_exhausted(monkeypatch):
 
 def test_a_refused_retry_counts_in_exhausted_and_not_in_retries(monkeypatch):
     # Orchestrator ruling 1: refused retries share `exhausted` (PRD example).
-    world = _World(monkeypatch, {"execute": NAMESPACE_SHUTDOWN_503})
+    world = World(monkeypatch, {"commit": CONNECTION_LOST})
     with pytest.raises(StorageUnavailableError):
         world.run(K.NON_IDEMPOTENT, name="admit_usage")
     snap = storage_counters.snapshot()
@@ -233,7 +233,7 @@ def test_a_refused_retry_counts_in_exhausted_and_not_in_retries(monkeypatch):
 
 
 def test_a_statement_failure_counts_nothing(monkeypatch):
-    world = _World(monkeypatch, {"execute": _UNIQUE})
+    world = World(monkeypatch, {"execute": UNIQUE_TOKEN_HASH})
     with pytest.raises(Exception):
         world.run(K.READ, name="op")
     snap = storage_counters.snapshot()

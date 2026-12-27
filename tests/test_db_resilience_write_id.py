@@ -3,7 +3,7 @@
 `audit_logs` and `action_decisions` each gain a nullable `write_id TEXT` with a
 UNIQUE index. A row that carries one is written with `ON CONFLICT(write_id) DO
 NOTHING RETURNING id`; only when that returns no row (a replay) does one `SELECT
-id ... WHERE write_id = ?` run on the same connection. `lastrowid` is never read
+id ... WHERE write_id = %s` run on the same connection.
 on the keyed path: after a conflicting DO NOTHING the driver reports 0 or the
 previous insert's id (STORY-004 plan probe).
 
@@ -13,7 +13,7 @@ round trip (PRD Section 11), and `test_returning_with_do_nothing_on_this_driver`
 proves the driver behaves that way.
 
 Every test is a `db` test by fixture closure (`temp_db`, `uninitialized_db`,
-`faulty_db`), so none needs a `_DB_NODEIDS` entry. Under AUTOINCREMENT a
+`faulty_db`), so none needs a `_DB_NODEIDS` entry. On an identity column a
 conflicting DO NOTHING consumes an id, so no test asserts contiguous ids.
 """
 
@@ -58,9 +58,9 @@ from app.services.audit_logger import AuditRef, _new_write_id, log_query
 # PRD-021 STORY-009 (F7): log_query requires the two delivery fields; these
 # direct calls model a buffered row.
 from app.services.identity import Identity
+from tests.db_catalog import index_names, indexes, table_info
 from tests.db_faults import (
-    INVALID_BATON,
-    NAMESPACE_SHUTDOWN_503,
+    CONNECTION_LOST,
     Fault,
 )
 
@@ -113,11 +113,11 @@ def _scalar(sql, *params):
 
 
 def _audit_count(write_id):
-    return _scalar("SELECT COUNT(*) FROM audit_logs WHERE write_id = ?", write_id)
+    return _scalar("SELECT COUNT(*) FROM audit_logs WHERE write_id = %s", write_id)
 
 
 def _audit_id_of(write_id):
-    return _scalar("SELECT id FROM audit_logs WHERE write_id = ?", write_id)
+    return _scalar("SELECT id FROM audit_logs WHERE write_id = %s", write_id)
 
 
 def _decision_ids_in_input_order():
@@ -141,7 +141,7 @@ def _decide(tool_call_id, sql):
 @pytest.mark.parametrize("table", ["audit_logs", "action_decisions"])
 def test_a_fresh_database_has_the_write_id_column_as_nullable_text(temp_db, table):
     with get_connection() as conn:
-        info = {r["name"]: r for r in conn.execute(f"PRAGMA table_info({table})")}
+        info = {r["name"]: r for r in table_info(conn, table)}
 
     assert info["write_id"]["type"] == "TEXT"
     assert info["write_id"]["notnull"] == 0
@@ -157,11 +157,10 @@ def test_a_fresh_database_has_the_write_id_column_as_nullable_text(temp_db, tabl
 )
 def test_the_write_id_index_is_unique_on_the_one_column(temp_db, table, index):
     with get_connection() as conn:
-        listed = {r["name"]: r for r in conn.execute(f"PRAGMA index_list({table})")}
-        columns = [r["name"] for r in conn.execute(f"PRAGMA index_info({index})")]
+        listed = indexes(conn, table)
 
     assert listed[index]["unique"] == 1
-    assert columns == ["write_id"]
+    assert listed[index]["columns"] == ["write_id"]
 
 
 class _Recording:
@@ -204,13 +203,13 @@ def _build_pre_prd018_database():
         conn.execute(CREATE_ACTION_DECISIONS_USER_TS_INDEX)
         conn.execute(CREATE_ACTION_DECISIONS_AUDIT_INDEX)
         conn.execute(
-            "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, ?, ?)",
+            "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, %s, %s)",
             ("2026-11-01T09:00:00Z", "ana", "pre018"),
         )
         conn.execute(
             "INSERT INTO action_decisions (timestamp, user_id, role, tool_call_id, "
             "tool_name, arguments_hash, decision, rule, reason, classifications, "
-            "policy_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "policy_digest) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             ("2026-11-01T09:00:00Z", "ana", "user", "c0", "t", "h", "allow", "r", "w", "[]", "d"),
         )
 
@@ -226,44 +225,44 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
 
     init_db()
 
-    assert [s for s in statements if "ADD COLUMN" in s.upper()] == [
-        "ALTER TABLE audit_logs ADD COLUMN write_id TEXT",
+    assert [s for s in statements if "ADD COLUMN IF NOT EXISTS" in s.upper()] == [
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE \"C\"",
         # PRD-020 STORY-006 (D13): the five provider columns follow write_id.
-        "ALTER TABLE audit_logs ADD COLUMN provider TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN upstream_model TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN provider_trust TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN pii_input_relaxed INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN usage_estimated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS provider TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS upstream_model TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS provider_trust TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS pii_input_relaxed BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS usage_estimated BIGINT NOT NULL DEFAULT 0",
         # PRD-021 STORY-009 (F7, D14, D17): the four delivery columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN streamed_realtime INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN reasoning_shown INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN stream_redaction_divergence INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN completion_id TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS streamed_realtime BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_shown BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_redaction_divergence BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS completion_id TEXT COLLATE \"C\"",
         # PRD-022 STORY-003 (F8, D10): the seven audit columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN request_id TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN attempt INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN route_model TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN fallback_reason TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN skipped_providers TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN cache_read_tokens INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN cache_write_tokens INTEGER",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS attempt BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS route_model TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS fallback_reason TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS skipped_providers TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT",
         # PRD-024 STORY-004 (D4): the three semantic_* columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
-        "ALTER TABLE action_decisions ADD COLUMN write_id TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_outcome TEXT COLLATE \"C\"",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_match_id BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_similarity DOUBLE PRECISION",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE \"C\"",
         # PRD-023 STORY-008 (D21): the eleven gateway columns follow write_id.
-        "ALTER TABLE action_decisions ADD COLUMN surface TEXT NOT NULL DEFAULT 'v1'",
-        "ALTER TABLE action_decisions ADD COLUMN mcp_server TEXT",
-        "ALTER TABLE action_decisions ADD COLUMN skills TEXT",
-        "ALTER TABLE action_decisions ADD COLUMN arguments_canonical_hash TEXT",
-        "ALTER TABLE action_decisions ADD COLUMN linked_decision_id INTEGER",
-        "ALTER TABLE action_decisions ADD COLUMN outcome TEXT",
-        "ALTER TABLE action_decisions ADD COLUMN duration_ms INTEGER",
-        "ALTER TABLE action_decisions ADD COLUMN result_bytes INTEGER",
-        "ALTER TABLE action_decisions ADD COLUMN result_hash TEXT",
-        "ALTER TABLE action_decisions ADD COLUMN result_flags TEXT",
-        "ALTER TABLE action_decisions ADD COLUMN mcp_config_digest TEXT",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS surface TEXT COLLATE \"C\" NOT NULL DEFAULT 'v1'",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS mcp_server TEXT COLLATE \"C\"",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS skills TEXT COLLATE \"C\"",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS arguments_canonical_hash TEXT COLLATE \"C\"",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS linked_decision_id BIGINT",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS outcome TEXT COLLATE \"C\"",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS duration_ms BIGINT",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS result_bytes BIGINT",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS result_hash TEXT COLLATE \"C\"",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS result_flags TEXT COLLATE \"C\"",
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS mcp_config_digest TEXT COLLATE \"C\"",
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
     # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
@@ -273,10 +272,10 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
         for s in statements
     ), statements
     assert statements.index(CREATE_AUDIT_LOGS_WRITE_ID_INDEX) > statements.index(
-        "ALTER TABLE audit_logs ADD COLUMN write_id TEXT"
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE \"C\""
     )
     assert statements.index(CREATE_ACTION_DECISIONS_WRITE_ID_INDEX) > statements.index(
-        "ALTER TABLE action_decisions ADD COLUMN write_id TEXT"
+        "ALTER TABLE action_decisions ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE \"C\""
     )
 
     statements.clear()
@@ -287,7 +286,7 @@ def test_init_db_migrates_a_pre_prd018_database(uninitialized_db, monkeypatch):
     assert _scalar("SELECT write_id FROM audit_logs") is None
     assert _scalar("SELECT write_id FROM action_decisions") is None
     with get_connection() as conn:
-        names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master")}
+        names = index_names(conn)
     assert {"idx_audit_logs_write_id", "idx_action_decisions_write_id"} <= names
 
 
@@ -296,16 +295,23 @@ def test_the_action_decisions_pass_runs_between_its_table_and_its_write_id_index
 ):
     """The pass needs the table, and the index needs the column the pass may add."""
     statements: list[str] = []
-    real = database.get_connection
+    passes: list[tuple[str, int]] = []
+    real, real_pass = database.get_connection, database._add_missing_columns
     monkeypatch.setattr(
         database, "get_connection", lambda: _Recording(real(), statements)
     )
 
+    def spy(conn, table, columns):
+        passes.append((table, len(statements)))
+        real_pass(conn, table, columns)
+
+    monkeypatch.setattr(database, "_add_missing_columns", spy)
+
     init_db()
 
-    pragma = statements.index("PRAGMA table_info(action_decisions)")
-    assert statements.index(CREATE_ACTION_DECISIONS_TABLE) < pragma
-    assert pragma < statements.index(CREATE_ACTION_DECISIONS_WRITE_ID_INDEX)
+    at = dict(passes)["action_decisions"]
+    assert statements.index(CREATE_ACTION_DECISIONS_TABLE) < at
+    assert at <= statements.index(CREATE_ACTION_DECISIONS_WRITE_ID_INDEX)
 
 
 def test_two_null_write_ids_coexist_in_each_table(temp_db):
@@ -383,7 +389,7 @@ def test_the_same_keyed_entry_twice_is_one_row_and_one_id(temp_db):
 def test_a_landed_commit_whose_answer_is_lost_is_replayed_to_the_same_row(faulty_db):
     """The honest landed OUTCOME_UNKNOWN: the commit took, the answer was lost."""
     write_id = _new_write_id()
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     returned = insert_audit_log(_entry(write_id))
 
@@ -395,7 +401,7 @@ def test_a_landed_commit_whose_answer_is_lost_is_replayed_to_the_same_row(faulty
 def test_a_lost_execute_answer_is_retried_and_lands_once(faulty_db):
     """The AC's literal case: failure after forwarding the first INSERT."""
     write_id = _new_write_id()
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, sql=_AUDIT_INSERT, when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, sql=_AUDIT_INSERT, when="after"))
 
     returned = insert_audit_log(_entry(write_id))
 
@@ -410,7 +416,7 @@ def test_a_lost_execute_answer_is_retried_and_lands_once(faulty_db):
 @pytest.mark.parametrize("k", [1, 2, 3])
 def test_a_dead_stream_on_row_k_replays_the_keyed_batch_from_row_one(faulty_db, k):
     rows = _batch(3)
-    faulty_db.add(Fault(INVALID_BATON, sql=_DECISION_INSERT, nth=k))
+    faulty_db.add(Fault(CONNECTION_LOST, sql=_DECISION_INSERT, nth=k))
 
     ids = insert_action_decisions(rows)
 
@@ -421,7 +427,7 @@ def test_a_dead_stream_on_row_k_replays_the_keyed_batch_from_row_one(faulty_db, 
 
 def test_a_landed_keyed_batch_replayed_after_a_lost_commit_stays_n_rows(faulty_db):
     rows = _batch(3)
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     ids = insert_action_decisions(rows)
 
@@ -444,13 +450,12 @@ def test_returning_with_do_nothing_on_this_driver(temp_db):
 
     First insert: RETURNING hands back the new id. The conflicting replay, in the
     same transaction and again after the commit: RETURNING yields no row, and the
-    SELECT fallback returns the original id. `lastrowid` after a conflict is 0 or
-    stale (plan probe), which is why the keyed path never reads it.
+    SELECT fallback returns the original id.
     """
     sql = (
         "INSERT INTO action_decisions (timestamp, user_id, role, tool_call_id, "
         "tool_name, arguments_hash, decision, rule, reason, classifications, "
-        "policy_digest, write_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "policy_digest, write_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT(write_id) DO NOTHING RETURNING id"
     )
     params = ("t", "u", "user", "c", "n", "h", "allow", "r", "w", "[]", "d", "probe:0")
@@ -461,7 +466,7 @@ def test_returning_with_do_nothing_on_this_driver(temp_db):
         again = conn.execute(sql, params).fetchone()
         assert again is None  # a conflict returns no row
         in_txn = conn.execute(
-            "SELECT id FROM action_decisions WHERE write_id = ?", ("probe:0",)
+            "SELECT id FROM action_decisions WHERE write_id = %s", ("probe:0",)
         ).fetchone()
         assert in_txn["id"] == first["id"]
 
@@ -469,7 +474,7 @@ def test_returning_with_do_nothing_on_this_driver(temp_db):
         after_commit = conn.execute(sql, params).fetchone()
         assert after_commit is None
         fallback = conn.execute(
-            "SELECT id FROM action_decisions WHERE write_id = ?", ("probe:0",)
+            "SELECT id FROM action_decisions WHERE write_id = %s", ("probe:0",)
         ).fetchone()
     assert fallback["id"] == first["id"]
     assert _scalar("SELECT COUNT(*) FROM action_decisions") == 1
@@ -481,7 +486,7 @@ def test_a_keyed_insert_costs_one_round_trip_on_the_healthy_path(faulty_db):
     insert_action_decisions(_batch(2))
 
     selects = [
-        sql for op, sql in faulty_db.calls if op == "execute" and "WRITE_ID = ?" in sql
+        sql for op, sql in faulty_db.calls if op == "execute" and "WRITE_ID = %S" in sql
     ]
     assert selects == []
 
@@ -520,14 +525,14 @@ def test_log_query_mints_a_hex_write_id_and_returns_its_ref(temp_db):
 
 def test_log_query_keeps_one_write_id_across_a_retry(faulty_db):
     """A retry that minted a new key would have left two rows."""
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     audit_id = log_query("dana", "hello", streamed_realtime=False, reasoning_shown=False).audit_id  # PRD-018 F7: AuditRef
 
     assert faulty_db.forwarded(_AUDIT_INSERT) == 2
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT id FROM audit_logs WHERE user_id = ?", ("dana",)
+            "SELECT id FROM audit_logs WHERE user_id = %s", ("dana",)
         ).fetchall()
     assert [r["id"] for r in rows] == [audit_id]
 
@@ -566,12 +571,12 @@ def test_record_keys_its_rows_batch_colon_index(temp_db):
 
 def test_an_unkeyed_audit_row_is_not_replayed_after_a_landed_commit(faulty_db, caplog):
     caplog.set_level(logging.DEBUG, logger="app.db.database")
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     with pytest.raises(StorageError):
         insert_audit_log(_entry(None, user_id="unkeyed"))
 
-    assert _scalar("SELECT COUNT(*) FROM audit_logs WHERE user_id = ?", "unkeyed") == 1
+    assert _scalar("SELECT COUNT(*) FROM audit_logs WHERE user_id = %s", "unkeyed") == 1
     assert faulty_db.forwarded(_AUDIT_INSERT) == 1
     refused = [
         r.getMessage()
@@ -582,7 +587,7 @@ def test_an_unkeyed_audit_row_is_not_replayed_after_a_landed_commit(faulty_db, c
 
 
 def test_an_unkeyed_batch_is_not_replayed_after_a_landed_commit(faulty_db):
-    faulty_db.add(Fault(NAMESPACE_SHUTDOWN_503, op="commit", when="after"))
+    faulty_db.add(Fault(CONNECTION_LOST, op="commit", when="after"))
 
     with pytest.raises(StorageError):
         insert_action_decisions([_decision("c0"), _decision("c1"), _decision("c2")])

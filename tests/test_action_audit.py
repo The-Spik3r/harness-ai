@@ -10,8 +10,8 @@ Every decision recorded here is a real STORY-014 `ActionDecision`, built by
 `evaluate()`, never a hand-made stand-in.
 
 Requesting `temp_db` / `uninitialized_db` makes these `db` tests: they run
-against the libSQL dev server. If many of them error at fixture setup, restart
-the container (`docker restart harness-libsql-dev`) before suspecting code.
+against the test database. If many of them error at fixture setup, restart
+the container (`docker restart harness-pg-test`) before suspecting code.
 """
 
 import os
@@ -60,6 +60,7 @@ from app.services.action_policy import evaluate
 from app.services.audit_logger import AuditRef, _new_write_id
 from app.services.duplicate_checker import hash_prompt
 from app.services.identity import Identity
+from tests.db_catalog import indexes, table_info, table_names
 
 
 def _ref(audit_id: int) -> AuditRef:
@@ -74,7 +75,7 @@ DBA = Identity("d", "dba")
 # PRD Section 6.10 in order, plus `reason` after `rule` (orchestrator decision,
 # STORY-014 plan; PRD 6.10 amended). (name, notnull)
 _COLUMNS = [
-    ("id", 0),
+    ("id", 1),
     ("timestamp", 1),
     ("audit_id", 0),
     ("session_id", 0),
@@ -191,17 +192,16 @@ def sessions(monkeypatch):
 
 def test_init_db_creates_action_decisions_with_the_prd_columns(temp_db):
     with get_connection() as conn:
-        info = list(conn.execute("PRAGMA table_info(action_decisions)"))
+        info = table_info(conn, "action_decisions")
     assert [(r["name"], r["notnull"]) for r in info] == _COLUMNS
     assert [r["name"] for r in info if r["pk"]] == ["id"]
 
 
 def test_init_db_creates_both_action_decisions_indexes(temp_db):
     with get_connection() as conn:
-        user_ts = [r["name"] for r in conn.execute("PRAGMA index_info(idx_action_decisions_user_ts)")]
-        audit = [r["name"] for r in conn.execute("PRAGMA index_info(idx_action_decisions_audit)")]
-    assert user_ts == ["user_id", "timestamp"]
-    assert audit == ["audit_id"]
+        listed = indexes(conn, "action_decisions")
+    assert listed["idx_action_decisions_user_ts"]["columns"] == ["user_id", "timestamp"]
+    assert listed["idx_action_decisions_audit"]["columns"] == ["audit_id"]
 
 
 def test_a_second_init_db_keeps_recorded_rows(temp_db):
@@ -229,7 +229,7 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
     ):
         legacy.execute(statement)
     legacy.execute(
-        "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, ?, ?)",
+        "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, %s, %s)",
         ("2026-01-01T00:00:00Z", "dana", "h"),
     )
     legacy.commit()
@@ -238,8 +238,11 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
     def schema():
         with get_connection() as conn:
             return {
-                (r["type"], r["name"]): r["sql"]
-                for r in conn.execute("SELECT type, name, sql FROM sqlite_master")
+                ("table", name): [tuple(column) for column in table_info(conn, name)]
+                for name in table_names(conn)
+            } | {
+                ("index", r["indexname"]): r["indexdef"]
+                for r in conn.execute("SELECT * FROM pg_indexes WHERE schemaname = 'public'")
             }
 
     before = schema()
@@ -265,6 +268,9 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
         ("table", "dedup_embeddings"),
         ("index", "idx_dedup_embeddings_scope"),
         ("index", "idx_dedup_embeddings_ts"),
+        # PostgreSQL indexes a primary key under a name of its own.
+        ("index", "action_decisions_pkey"),
+        ("index", "dedup_embeddings_pkey"),
     }
     assert {key: after[key] for key in before} == before  # byte-identical
     assert get_user("dana").role == "user"
@@ -280,10 +286,9 @@ def test_init_db_creates_action_decisions_inside_the_one_bootstrap_session(
     holding = [s for s in sessions if any("action_decisions" in sql for sql in s)]
     assert len(holding) == 1
     assert any("CREATE TABLE IF NOT EXISTS audit_logs" in sql for sql in holding[0])
-    # PRD-018 STORY-004 (D4): table + PRAGMA table_info (the added-columns pass)
-    # + 3 indexes (user_ts, audit, write_id). PRD-023 STORY-008: + the link
-    # index, so 6.
-    assert sum("action_decisions" in sql for sql in holding[0]) == 6
+    # The table + 3 indexes (user_ts, audit, write_id) + PRD-023 STORY-008's link index.
+    # The added-columns pass reads the catalog with the table's name as a parameter.
+    assert sum("action_decisions" in sql for sql in holding[0]) == 5
 
 
 def test_the_db_decision_vocabulary_mirrors_the_classifiers():

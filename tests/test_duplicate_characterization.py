@@ -2,7 +2,7 @@
 
 **Every test in this module pins pre-PRD-009 behaviour. None of it is a
 requirement.** `find_duplicate_timestamp` (`app/db/database.py`) runs
-`WHERE prompt_hash = ? AND timestamp >= ?` over every `audit_logs` row -- no
+`WHERE prompt_hash = %s AND timestamp >= %s` over every `audit_logs` row -- no
 `user_id`, no `success`, no flag predicates -- and each test below observes one
 consequence of that through `POST /query`, which is where a user meets it.
 

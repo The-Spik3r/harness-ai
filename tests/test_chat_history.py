@@ -722,7 +722,7 @@ def test_fit_holds_its_properties_over_random_histories():
     **The 200 cases are iterated here rather than parametrized**, which is a
     deviation from this story's plan and is about the fixtures, not the
     properties. `tests/conftest.py:155` resets the database before *every* test,
-    autouse, so each parametrized case would open a real libSQL connection for a
+    autouse, so each parametrized case would open a real database connection for a
     function that performs no I/O -- and 200 of them in one module exhausts the
     dev server's sockets (`os error 10048`). Every assertion below names the
     seed, so a failure still reproduces exactly, which is the whole reason the

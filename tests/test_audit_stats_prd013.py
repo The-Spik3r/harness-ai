@@ -28,7 +28,7 @@ from app.db import database
 from app.db.database import (
     SUMMARY_FIGURES,
     SummarySnapshot,
-    _session,
+    get_connection,
     _summary_figure_by_figure,
     count_audit_logs,
     count_blocked_duplicates,
@@ -146,7 +146,7 @@ def _individually(row_limit: int = 100, ranked_limit: int = 5) -> dict:
 
 
 def _direct(sql: str):
-    with _session() as conn:
+    with get_connection() as conn:
         return conn.execute(sql).fetchone()[0]
 
 

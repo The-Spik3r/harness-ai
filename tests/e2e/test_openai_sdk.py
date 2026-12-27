@@ -18,7 +18,7 @@ its default, so every retry asserted below is the SDK's own decision.
     AC 5  the rows this module saw are written to `rows.json` for the report
 
 **Storage only in children.** User bootstrap, `set-limits` and audit reads run
-as subprocesses against `HARNESS_E2E_LIBSQL_URL`, so this process never reaches
+as subprocesses against `HARNESS_E2E_DATABASE_URL`, so this process never reaches
 storage, is not a `db` test, and never touches the unit suite's database. The
 children run in a temporary directory, so the developer's `.env` is not read.
 Every prompt and user id carries a run nonce, so a reused database still gives
@@ -26,9 +26,9 @@ clean per-user row counts and the duplicate checker never sees an earlier run.
 
 Run (skipped without `--run-e2e`; needs `pip install -r requirements-e2e.txt`):
 
-    docker run -d --name harness-libsql-e2e015 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 python -m pytest tests/e2e/test_openai_sdk.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e015
+    docker run -d --name harness-pg-e2e015 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres python -m pytest tests/e2e/test_openai_sdk.py -m e2e --run-e2e -v
+    docker rm -f harness-pg-e2e015
 """
 
 import json
@@ -49,9 +49,9 @@ _ALLOWLIST = "openai/gpt-4o,anthropic/claude-3.5-sonnet,gpt-4"
 _MODEL = "openai/gpt-4o"
 _CONTEXT_MAX_MESSAGES = 4
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e015 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e015 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 
 NONCE = secrets.token_hex(4)

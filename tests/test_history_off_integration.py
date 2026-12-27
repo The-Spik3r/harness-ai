@@ -33,8 +33,8 @@ already closed by `tests/test_config.py`'s `CHAT_HISTORY_ENABLED="false"` case;
 what a subprocess would *cost* is `_Tripwire`, which cannot observe calls it
 cannot reach. The instrument follows the claim.
 
-Running it needs the same local libSQL dev server the rest of the suite uses
-(`tests/conftest.py`), and no Turso account. See `_INVARIANTS` at the bottom.
+Running it needs the same local PostgreSQL test server the rest of the suite uses
+(`tests/conftest.py`). See `_INVARIANTS` at the bottom.
 """
 
 import dataclasses
@@ -109,7 +109,7 @@ class _Recording:
     """`database.get_connection`'s result, with every statement recorded.
 
     `tests/test_two_instance_smoke.py:163`'s proxy, itself `tests/test_db.py:967`'s.
-    `__enter__`/`__exit__` are not decoration: `app/db/database.py`'s `_session()`
+    `__enter__`/`__exit__` are not decoration: `app/db/database.py`'s `_unit_of_work()`
     does `with conn:`, so a proxy without them turns every measured write into an
     `AttributeError` instead of a measurement.
     """
@@ -516,9 +516,8 @@ async def test_persistence_resumes_when_the_flag_is_flipped_back(temp_db, monkey
 #: `tests/test_two_instance_smoke.py` records its own:
 #:
 #:  1. The endpoint comes from `tests/conftest.py` alone, so
-#:     `HARNESS_TEST_LIBSQL_URL` redirects this module with the rest of the
-#:     suite. Nothing here names a hosted Turso database and no test needs an
-#:     account.
+#:     `HARNESS_TEST_DATABASE_URL` redirects this module with the rest of the
+#:     suite. Nothing here names a hosted database.
 #:  2. No `time.sleep`, no polling, and no wall-clock value asserted as a bound.
 #:  3. Every "nothing was read" claim is carried by `_Tripwire`, never by an
 #:     empty return value alone -- an empty database returns empty either way.

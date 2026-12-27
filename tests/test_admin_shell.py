@@ -816,16 +816,9 @@ print(json.dumps(result))
 @pytest.fixture(scope="module")
 def pages_probe(database_url_factory):
     # DATABASE_URL is pinned because importing chat_ui.chat_ui calls init_db() at
-    # module scope; without it the probe writes harness_ai.db into chat_ui/ on
-    # every run. The file is gitignored, so it would go unnoticed. The URL comes
-    # from conftest so the libSQL swap has one place to change; the factory is
-    # session-scoped because this fixture is module-scoped and could not request
-    # a function-scoped one.
-    # It travels in DATABASE_URL alone. It briefly took two variables: STORY-005
-    # made a `sqlite:///` value a startup error, and a child constructs its own
-    # Settings() where monkeypatch cannot reach, so the validating URL and the
-    # real one had to travel separately. STORY-006 made the fixtures hand out a
-    # real libSQL endpoint, which validates, so one variable carries it again.
+    # module scope. The URL comes from conftest, the one place that spells it; the
+    # factory is session-scoped because this fixture is module-scoped and could
+    # not request a function-scoped one.
     db_url = database_url_factory("admin_pages")
     proc = subprocess.run(
         [sys.executable, "-c", _PAGES_CHECK_SCRIPT],

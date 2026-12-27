@@ -51,7 +51,7 @@ def test_create_user_invalid_role_exits_nonzero_and_lists_valid_roles(temp_db, c
 
 def test_create_user_duplicate_user_id_exits_nonzero(temp_db, capsys):
     """Also a PRD-007 STORY-002 characterization test, pinning the
-    `except sqlite3.IntegrityError` arm at scripts/manage_users.py:37 by its
+    `except IntegrityError` arm of scripts/manage_users.py by its
     observable CLI surface -- exit code, stream, and message -- so STORY-004's
     driver swap is measured against it rather than against memory.
     """
@@ -76,7 +76,7 @@ def test_create_user_duplicate_token_hash_is_not_distinguished_from_duplicate_us
     """PRD-007 STORY-002 characterization test -- pins a real gap, not a
     desirable behavior.
 
-    scripts/manage_users.py:37 catches sqlite3.IntegrityError and prints one
+    scripts/manage_users.py catches IntegrityError and prints one
     message for both constraint violations, so a duplicate token_hash on a
     *new* user_id reports "a user with user_id 'bob' already exists" -- the
     wrong cause, and false, since bob does not exist. app/db/database.py's

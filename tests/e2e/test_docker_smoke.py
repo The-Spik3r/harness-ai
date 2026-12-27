@@ -2,7 +2,7 @@
 
 The real image runs under its own compose project (`harness-smoke`), laid over
 the unchanged docker-compose.yml by tests/e2e/docker/compose.smoke.yml: a
-throwaway libSQL service, and the stub upstream inside the harness container's
+throwaway PostgreSQL service, and the stub upstream inside the harness container's
 network namespace, so `OPENROUTER_BASE_URL=http://127.0.0.1:9100/v1` stays a
 loopback URL. tests/e2e/docker_smoke_probe.py runs inside the container and
 prints JSON; the tests below assert on it. Timing is taken in-network because
@@ -95,6 +95,7 @@ def compose_env():
         **os.environ,
         "MSYS_NO_PATHCONV": "1",
         "PORT": _PORT,
+        "POSTGRES_PASSWORD": secrets.token_hex(16),
         "HARNESS_SMOKE_ADMIN_TOKEN": secrets.token_urlsafe(16),
         "HARNESS_SMOKE_WORKERS": str(_WORKERS),
     }
@@ -108,7 +109,7 @@ def stack(compose_env, tmp_path_factory):
     _compose(env, "down", "-v", "--remove-orphans", timeout=180, check=False)  # a previous run's leftovers
     try:
         _compose(env, "build", "harness-ai", timeout=1800)
-        _compose(env, "up", "-d", "libsql", timeout=180)
+        _compose(env, "up", "-d", "--wait", "postgres", timeout=180)
 
         def run(*args: str) -> subprocess.CompletedProcess:
             # _live.create_user passes the host path of manage_users.py; the
@@ -119,7 +120,7 @@ def stack(compose_env, tmp_path_factory):
                             timeout=300, check=False)
 
         # The users table must have a row before the harness starts (RBAC
-        # bootstrap), and libSQL may still be starting: retry for 30 s.
+        # bootstrap), and the database may still be starting: retry for 30 s.
         deadline = time.monotonic() + 30
         while True:
             try:

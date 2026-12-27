@@ -274,7 +274,7 @@ def test_outcome_8_usage_limit(temp_db, monkeypatch):
         conn.execute(
             "INSERT INTO usage_daily "
             "(user_id, day, requests, window_start, window_requests, input_tokens) "
-            "VALUES (?, date('now'), 0, strftime('%s','now') / 60, 0, 100)",
+            "VALUES (%s, to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), 0, floor(extract(epoch FROM now()) / 60)::bigint, 0, 100)",
             (_AUTH_USER_ID,),
         )
 
@@ -283,7 +283,7 @@ def test_outcome_8_usage_limit(temp_db, monkeypatch):
 
     with get_connection() as conn:
         (day,) = conn.execute(
-            "SELECT day FROM usage_daily WHERE user_id = ?", (_AUTH_USER_ID,)
+            "SELECT day FROM usage_daily WHERE user_id = %s", (_AUTH_USER_ID,)
         ).fetchone()
     resets_at = (
         datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)
