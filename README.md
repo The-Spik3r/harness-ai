@@ -149,6 +149,8 @@ Blocked requests (missing/invalid credential, missing permission, usage limit, d
 
 The transcript write is **not** a pipeline step. It happens in the chat UI after the pipeline has returned, it is allowed to fail without taking the answer with it, and `CHAT_HISTORY_ENABLED=false` removes it entirely — which is why removing it leaves the request pipeline exactly as the previous release ran it. `POST /query` writes no transcript at all; it only records which conversation a row belonged to.
 
+**Why PostgreSQL.** Up to version 0.6.0 the harness stored in libSQL / Turso. There a slow database call froze the whole process, and under concurrency an audit row reported as saved could be lost. PostgreSQL fixed both, and in our local benchmark 16 simultaneous requests went from a median of 8.7 s to 0.8 s. The reasoning, the numbers and the costs are in [Architecture decisions](docs/decisions.md#2-postgresql-replaces-libsql--turso).
+
 ---
 
 ## Features
@@ -412,6 +414,7 @@ The deep reference lives in [`docs/`](docs/) — the README stays focused on wha
 | [Configuration](docs/configuration.md) | Every environment variable, its default, and what it changes. |
 | [API reference](docs/api.md) | `POST /query`, `GET /audit`, `GET /audit/actions`, `GET /stats`, `POST /v1/chat/completions` and `GET /v1/models` — every request and response shape, and the `/v1` error codes. |
 | [Persistence & deployment](docs/deployment.md) | Where state lives, what is stored and who can read it, what a database outage does, running two instances behind a balancer (affinity, probes, timeouts, rolling restart), backup and restore, and moving off libSQL / Turso. |
+| [Architecture decisions](docs/decisions.md) | Why the big technical choices were made, what they improved and what they cost, starting with the move to PostgreSQL. |
 | [Testing](docs/testing.md) | Running the suite, the storage diagnostics verdicts, and troubleshooting. |
 | [Roadmap](docs/roadmap.md) | Shipped, next up, and design notes for the planned work. |
 | [Changelog](CHANGELOG.md) | What changed in each release, from 0.1.0. |
