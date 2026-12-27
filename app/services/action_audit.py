@@ -382,9 +382,11 @@ def record(
     try:
         return insert_action_decisions(rows)
     except StorageUnavailableError:
-        # R6: the entry's write_id is the audit row's own. It was never
-        # journaled (the row committed), so it cannot collide with a pending
-        # entry. AuditUnavailableError from a failed append propagates.
+        # R6: the entry's write_id is the audit row's own. That row committed,
+        # so the only entry that can be pending under it is a stream's
+        # write-ahead `open` one, which this entry supersedes (PRD-025 D6): the
+        # committed row already holds its key. AuditUnavailableError from a
+        # failed append propagates.
         audit_journal.append(
             None, rows, audit_id=audit_ref.audit_id, write_id=audit_ref.write_id
         )

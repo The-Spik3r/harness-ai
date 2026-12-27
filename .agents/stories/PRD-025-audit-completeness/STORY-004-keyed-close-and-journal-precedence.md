@@ -7,17 +7,17 @@ type: feature
 priority: high
 complexity: large
 phase: "2 - Schema, keyed close, sweep"
-status: todo
+status: done
 labels: [backend, storage, audit]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-004-keyed-close-and-journal-precedence.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-004-keyed-close-and-journal-precedence.report.md
+commit: 7579558
 depends_on: [STORY-001, STORY-002, STORY-003]
 blocks: [STORY-006, STORY-009]
 skills: []
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-004: One row per write_id: the closing upsert, journal supersede and drain precedence
@@ -28,12 +28,12 @@ As an auditor, I want the final row of a request always to win over its open row
 
 ## Acceptance Criteria
 
-- [ ] Given `log_query(write_id=, stream_state=, released_at=, stream_owner=, reasoning_hash=, reasoning_chars=)`, when a `write_id` is passed, then it is used as is; when it is not, one is minted and the statement text is the one 0.6.0 issues
-- [ ] Given each cell of the PRD 6.4 table, when an `open` or `closed` entry meets no row, an `open`, an `incomplete` or a `closed` row, then the outcome is the table's, `id`, `released_at` and `stream_owner` of the first row survive a close, and the returned id is the row's in every case
-- [ ] Given the five orderings (open journaled then close direct; close journaled then open drained; sweep before close; close before sweep; stalled open landing after close), when each runs, then one row remains, with the closed values whenever a close happened
-- [ ] Given a pending `open` journal entry, when a `closed` entry with the same `write_id` is appended, then it supersedes the open one (durably, across a reopen and an adoption); any other duplicate `write_id` is still a `ValueError`, and an `open` never supersedes a `closed`
-- [ ] Given a drain of the `open` entry in flight, when the `closed` entry supersedes it before `mark_drained`, then the closed entry stays pending and is drained afterwards, and a held-back `open` does not hold back its `closed`
-- [ ] Given `_INSERT_AUDIT_LOG_SQL`'s columns and the generated `DO UPDATE SET` list, when compared, then they are equal except `write_id`, `released_at` and `stream_owner`
+- [x] Given `log_query(write_id=, stream_state=, released_at=, stream_owner=, reasoning_hash=, reasoning_chars=)`, when a `write_id` is passed, then it is used as is; when it is not, one is minted and the statement text is the one 0.6.0 issues
+- [x] Given each cell of the PRD 6.4 table, when an `open` or `closed` entry meets no row, an `open`, an `incomplete` or a `closed` row, then the outcome is the table's, `id`, `released_at` and `stream_owner` of the first row survive a close, and the returned id is the row's in every case
+- [x] Given the five orderings (open journaled then close direct; close journaled then open drained; sweep before close; close before sweep; stalled open landing after close), when each runs, then one row remains, with the closed values whenever a close happened
+- [x] Given a pending `open` journal entry, when a `closed` entry with the same `write_id` is appended, then it supersedes the open one (durably, across a reopen and an adoption); any other duplicate `write_id` is still a `ValueError`, and an `open` never supersedes a `closed`
+- [x] Given a drain of the `open` entry in flight, when the `closed` entry supersedes it before `mark_drained`, then the closed entry stays pending and is drained afterwards, and a held-back `open` does not hold back its `closed`
+- [x] Given `_INSERT_AUDIT_LOG_SQL`'s columns and the generated `DO UPDATE SET` list, when compared, then they are equal except `write_id`, `released_at` and `stream_owner`
 
 ## Technical Notes
 

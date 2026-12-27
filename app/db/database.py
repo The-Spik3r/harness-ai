@@ -1453,6 +1453,28 @@ _INSERT_AUDIT_LOG_SQL = (
     f"VALUES ({', '.join(['%s'] * len(_AUDIT_LOG_INSERT_COLUMNS))})"
 )
 
+# What the close leaves as the write-ahead row had it (PRD-025 D2, 6.4): the
+# key, the release instant and the process that released.
+_CLOSE_KEPT_COLUMNS = frozenset({"write_id", "released_at", "stream_owner"})
+
+# Appended to a keyed insert of a `closed` row, and of no other (PRD-025 D2,
+# 6.4): the final values replace an `open` or `incomplete` row. The WHERE leaves
+# a `closed` row and a row outside the stream states as they are, so a replay is
+# still a no-op, and like a conflict under DO NOTHING it returns no row. Under
+# READ COMMITTED the update waits for an uncommitted insert of the same key and
+# re-reads the row it locks, so no order of the two writers loses the close.
+_ON_WRITE_ID_CLOSE = (
+    " ON CONFLICT(write_id) DO UPDATE SET "
+    + ", ".join(
+        f"{column} = excluded.{column}"
+        for column in _AUDIT_LOG_INSERT_COLUMNS
+        if column not in _CLOSE_KEPT_COLUMNS
+    )
+    + " WHERE excluded.stream_state = 'closed'"
+    " AND audit_logs.stream_state IN ('open', 'incomplete')"
+    " RETURNING id"
+)
+
 
 def _keyed_kind(write_ids: Sequence[Optional[str]]) -> StatementKind:
     """The kind of an audit insert, chosen per call (PRD-018 D4, STORY-004).
@@ -1502,10 +1524,20 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
     same connection (see `_keyed_row_id`), so the id is the row's whichever
     attempt inserted it. Unkeyed:
     a plain INSERT (`write_id` NULL, no `ON CONFLICT`) and its `RETURNING id`.
+
+    A keyed `closed` row (PRD-025 D2) takes `_ON_WRITE_ID_CLOSE` instead: it
+    overwrites the `open` or `incomplete` row under its key, and reads the id
+    back the same way when the row there is already final.
     """
     keyed = entry.write_id is not None
+    if not keyed:
+        suffix = _RETURNING_ID
+    elif entry.stream_state == "closed":
+        suffix = _ON_WRITE_ID_CLOSE
+    else:
+        suffix = _ON_WRITE_ID_CONFLICT
     cursor = conn.execute(
-        _INSERT_AUDIT_LOG_SQL + (_ON_WRITE_ID_CONFLICT if keyed else _RETURNING_ID),
+        _INSERT_AUDIT_LOG_SQL + suffix,
         (
             entry.timestamp,
             entry.user_id,
@@ -1582,6 +1614,10 @@ def insert_audit_log(entry: AuditLog) -> int:
     adds no round trip). A row without one is `NON_IDEMPOTENT`, exactly as
     before: an `OUTCOME_UNKNOWN` commit is never replayed, because a second
     INSERT would be a second audit row. `log_query` always keys.
+
+    A `closed` row (PRD-025 D2) overwrites the `open` or `incomplete` row under
+    its `write_id`; replayed, it meets its own `closed` row, writes nothing and
+    returns the same id, so it stays `IDEMPOTENT`.
     """
 
     def _op(conn: _Connection) -> int:
@@ -3532,9 +3568,12 @@ def drain_journal_entry(
     journal cannot know the id the database will assign. A decisions-only entry
     (`audit is None`) carries the `audit_id` its audit row already has and
     inserts the decisions alone. The audit row keeps its original `timestamp`
-    (`_insert_audit_row` writes `entry.timestamp`).
+    (`_insert_audit_row` writes `entry.timestamp`). A `closed` entry overwrites
+    an `open` or `incomplete` row under its key, and an `open` entry never
+    overwrites anything (PRD-025 D2), so the two drain in either order.
 
-    A replay is a no-op: every row meets `ON CONFLICT DO NOTHING`, so a crash
+    A replay is a no-op: every row meets its own key and writes nothing
+    (`DO NOTHING`, or the close's WHERE on a `closed` row), so a crash
     between this commit and the journal's checkpoint costs nothing at the next
     boot. The kind is a literal `IDEMPOTENT`, not `_keyed_kind(...)`: the
     journal refuses an unkeyed row at append (`audit_journal._validate`), and a
