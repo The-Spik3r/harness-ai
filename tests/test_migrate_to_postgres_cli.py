@@ -119,6 +119,7 @@ def _counts() -> dict:
 _COUNTS = {
     "audit_logs": 5, "users": 4, "chat_sessions": 1, "chat_messages": 2,
     "usage_daily": 4, "action_decisions": 1, "dedup_embeddings": 1,
+    "mcp_discovery": 0,  # PRD-025 D11: the libSQL source never had the table
 }
 
 
@@ -223,7 +224,12 @@ def test_every_row_of_every_table_is_copied_as_it_was(
     with get_connection() as conn:
         for table, key in migrate._KEYS.items():
             order = ", ".join(key)
-            old = [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY {order}")]
+            # PRD-025 D11: mcp_discovery is newer than libSQL, so the old file has none.
+            old = (
+                []
+                if table == "mcp_discovery"
+                else [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY {order}")]
+            )
             new = [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY {order}")]
             if table == "audit_logs":
                 # PRD-025 STORY-003: five nullable columns the old database never had.
@@ -279,6 +285,13 @@ def test_a_destination_with_rows_is_refused_and_untouched(
     with get_connection() as conn:
         for other in set(migrate._TABLES) - {table}:
             conn.execute(f"DELETE FROM {other}")
+        # PRD-025 D11: the old file has no discovery rows, so the copy leaves this
+        # table empty; the destination gets its one row here.
+        if table == "mcp_discovery":
+            conn.execute(
+                "INSERT INTO mcp_discovery (timestamp, user_id, method, mcp_config_digest)"
+                " VALUES ('t', 'ana', 'tools/list', 'd')"
+            )
     before = _counts()
 
     assert migrate.main(["--source", str(source)]) == 1

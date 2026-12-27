@@ -17,9 +17,12 @@ hit, or when any text is longer than `PATTERN_MAX_SCAN_CHARACTERS` (the text
 past the ceiling would go unscanned, so it fails closed). If a deployment's
 pattern file defines no `injection` list, the built-in one is used.
 
-Nothing is written to the database (O4): `tools/list` is not an action. The
-gateway never raises for an unreachable server; that server contributes no
-tool and one WARNING with the exception class name only (T16).
+The catalogue itself writes nothing: `tools/list` is not an action. With
+`MCP_AUDIT_DISCOVERY` on, `record_discovery` commits one `mcp_discovery` row for
+a `tools/list` or `prompts/get` before it is answered, and refuses the request
+when it cannot (PRD-025 6.8, D11). The gateway never raises for an unreachable
+server; that server contributes no tool and one WARNING with the exception class
+name only (T16).
 
 `call(identity, params, request_id)` is the `tools/call` path (PRD-023 Section
 6.3, M3-M9, D8, D9, D13-D15). In order: M3 the params shape (a fault is -32602
@@ -49,12 +52,15 @@ import asyncio
 import hashlib
 import logging
 import time
+import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from app.config import settings
+from app.db import database
+from app.db.models import McpDiscoveryRow
 from app.services import (
     action_audit,
     action_policy,
@@ -86,6 +92,8 @@ UNKNOWN_PROMPT_MESSAGE = "Unknown prompt"
 INVALID_ARGUMENTS_MESSAGE = "Invalid params: arguments must be an object"
 RECORD_FAILED_MESSAGE = "decision could not be recorded"
 USAGE_UNCHECKED_MESSAGE = "usage could not be checked"
+#: PRD-025 D3, D11: the discovery row did not commit, so nothing is listed.
+DISCOVERY_RECORD_FAILED_MESSAGE = "discovery could not be recorded"
 #: Harness-made `isError` texts (PRD-023 Section 10). The call may have run.
 TIMEOUT_TEXT = "[harness] {name} ({id}) timed out after {n}s; the call may have run"
 UPSTREAM_ERROR_TEXT = "[harness] {name} ({id}) failed on server {server}; the call may have run"
@@ -115,11 +123,13 @@ class Catalogue:
 
     `tools` is sorted by prefixed name. `callable` is server id -> the bare
     tool names actually emitted (held, listed and not withheld); a server with
-    none is absent.
+    none is absent. `withheld` counts the tools inspection withheld (PRD-025
+    6.8), not the unlisted or unreachable ones.
     """
 
     tools: tuple[dict, ...] = ()
     callable: Mapping[str, frozenset[str]] = field(default_factory=lambda: MappingProxyType({}))
+    withheld: int = 0
 
 
 def _log_once(key: tuple, message: str, *args: Any) -> None:
@@ -208,6 +218,7 @@ async def visible_catalogue(identity: Identity) -> Catalogue:
     )
     entries: list[dict] = []
     callable_by_server: dict[str, frozenset[str]] = {}
+    withheld = 0
     for sid, upstream in zip(server_ids, listed):
         if isinstance(upstream, BaseException) and not isinstance(upstream, Exception):
             raise upstream  # CancelledError and friends are never swallowed
@@ -234,6 +245,7 @@ async def visible_catalogue(identity: Identity) -> Catalogue:
                     "mcp tools/list: withheld server=%s tool=%s lists=%s",
                     sid, bare, ",".join(matched),
                 )
+                withheld += 1
                 continue
             if tool.input_schema.get("type") != "object":
                 _log_once(
@@ -246,7 +258,11 @@ async def visible_catalogue(identity: Identity) -> Catalogue:
         if emitted:
             callable_by_server[sid] = frozenset(emitted)
     entries.sort(key=lambda e: e["name"])
-    return Catalogue(tools=tuple(entries), callable=MappingProxyType(callable_by_server))
+    return Catalogue(
+        tools=tuple(entries),
+        callable=MappingProxyType(callable_by_server),
+        withheld=withheld,
+    )
 
 
 # --- tools/call (PRD-023 Section 6.3, M3-M9) -----------------------------------
@@ -434,7 +450,7 @@ def get_prompt(identity: Identity, params: Mapping[str, Any]) -> dict:
 
     `arguments` is ignored: the prompts declare none. A name that is unknown or
     not held raises -32602 with `UNKNOWN_PROMPT_MESSAGE` (same text, same path).
-    No row, no upstream call, no admit."""
+    No upstream call, no admit; the router records it (`record_discovery`)."""
     name = params.get("name")
     if not isinstance(name, str) or not name:
         raise GatewayRpcError(_INVALID_PARAMS, INVALID_NAME_MESSAGE)
@@ -445,6 +461,77 @@ def get_prompt(identity: Identity, params: Mapping[str, Any]) -> dict:
         "description": skill.description,
         "messages": [{"role": "user", "content": {"type": "text", "text": skill.instructions}}],
     }
+
+
+# --- discovery rows (PRD-025 6.8, D11) ----------------------------------------------------
+
+
+def description_hashes(tools: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
+    """`(prefixed name, sha256 hex of the description)` per listed tool: what the
+    `tools/list` INFO line prints and what `catalogue_digest` is made of."""
+    return [
+        (t["name"], hashlib.sha256(t["description"].encode("utf-8")).hexdigest()) for t in tools
+    ]
+
+
+def catalogue_digest(pairs: Sequence[tuple[str, str]]) -> str:
+    """One digest of a catalogue's names and descriptions, whatever their order
+    (PRD-025 6.8).
+
+    A configured tool name has no character restriction, so it is escaped into its
+    line: it then holds no newline and cannot pass itself off as two tools. Every
+    line ends in a fixed-width hash, so `=` in a name is harmless."""
+    lines = sorted(
+        f"{name.encode('unicode_escape').decode('ascii')}=sha256:{digest}" for name, digest in pairs
+    )
+    return "sha256:" + hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+async def record_discovery(
+    identity: Identity,
+    method: str,
+    *,
+    catalogue: Optional[Catalogue] = None,
+    hashes: Sequence[tuple[str, str]] = (),
+    prompt_name: Optional[str] = None,
+) -> None:
+    """Commit the `mcp_discovery` row before the reply leaves (PRD-025 D3, D11).
+
+    `catalogue` and its `hashes` come with `tools/list`, `prompt_name` with a
+    `prompts/get` that resolved. With `MCP_AUDIT_DISCOVERY` off: nothing at all.
+    A row that cannot be written, an open breaker included, is -32603 and the
+    content is not sent. Never journaled (D11). The log names the exception class
+    only."""
+    if not settings.MCP_AUDIT_DISCOVERY:
+        return
+    try:
+        servers = tool_count = withheld_count = digest = None
+        if catalogue is not None:
+            servers = ",".join(sorted(catalogue.callable)) or None
+            tool_count = len(catalogue.tools)
+            withheld_count = catalogue.withheld
+            digest = catalogue_digest(hashes)
+        row = McpDiscoveryRow(
+            timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            user_id=identity.user_id,
+            role=identity.role,
+            method=method,
+            skills=",".join(sorted(s.id for s in mcp_config.held_skills(identity))) or None,
+            servers=servers,
+            tool_count=tool_count,
+            withheld_count=withheld_count,
+            catalogue_digest=digest,
+            prompt_name=prompt_name,
+            mcp_config_digest=mcp_config.mcp_config_digest(),
+            write_id=uuid.uuid4().hex,
+        )
+        await pipeline_executor.run_in_pipeline(database.insert_mcp_discovery, row)
+    except Exception as exc:
+        logger.warning(
+            "mcp %s: discovery not recorded: user_id=%s (%s)",
+            method, identity.user_id, type(exc).__name__,
+        )
+        raise GatewayRpcError(_INTERNAL_ERROR, DISCOVERY_RECORD_FAILED_MESSAGE)
 
 
 def _parse_params(params: Mapping[str, Any]) -> tuple[str, dict, str]:

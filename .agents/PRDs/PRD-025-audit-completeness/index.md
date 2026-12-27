@@ -6,7 +6,7 @@
 
 ## Progress
 
-5/15 stories done — 33%
+6/15 stories done — 40%
 
 ## Stories
 
@@ -23,7 +23,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 | STORY-007 | Every exit after the upstream call writes a row | feature | ⬜ todo | medium | — | — |
 | STORY-008 | Reasoning hash and length on the row | feature | ⬜ todo | small | — | — |
 | STORY-009 | A stalled audit write is journaled after a deadline | feature | ⬜ todo | medium | — | — |
-| STORY-010 | Discovery rows for tools/list and prompts/get | feature | ⬜ todo | medium | — | — |
+| STORY-010 | Discovery rows for tools/list and prompts/get | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-010-mcp-discovery-rows.plan.md) | `2413115` |
 | STORY-011 | GET /audit/discovery | feature | ⬜ todo | small | — | — |
 | STORY-012 | Stream state in GET /audit and the Register | feature | ⬜ todo | medium | — | — |
 | STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ⬜ todo | medium | — | — |

@@ -567,7 +567,7 @@ def run_raw(seconds: float, rounds: int, rows: int, parts: set[str]) -> dict:
 
 
 APP_TABLES = ("audit_logs", "users", "chat_sessions", "chat_messages", "usage_daily",
-              "action_decisions", "dedup_embeddings")
+              "action_decisions", "dedup_embeddings", "mcp_discovery")
 
 
 def app_worker(part: str, container: str, seconds: float, rows: int) -> dict:

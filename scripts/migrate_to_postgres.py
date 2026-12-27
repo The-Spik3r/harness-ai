@@ -66,12 +66,13 @@ _KEYS = {
     "usage_daily": ("user_id", "day"),
     "action_decisions": ("id",),
     "dedup_embeddings": ("audit_id",),
+    "mcp_discovery": ("id",),
 }
 _TABLES = tuple(table for table, *_ in _SCHEMA)
 assert set(_TABLES) == set(_KEYS), "a table was added without its migration key"
 
 #: Tables whose `id` the database assigns: its sequence must continue after the copy.
-_IDENTITY_TABLES = ("audit_logs", "chat_messages", "action_decisions")
+_IDENTITY_TABLES = ("audit_logs", "chat_messages", "action_decisions", "mcp_discovery")
 
 #: Tables of the source that are the engine's own, not data.
 _ENGINE_TABLE_PREFIXES = ("sqlite_", "libsql_", "_litestream_")
