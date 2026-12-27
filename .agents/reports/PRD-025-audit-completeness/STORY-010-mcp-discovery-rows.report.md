@@ -3,7 +3,7 @@ story: STORY-010
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-010-mcp-discovery-rows.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: 2413115
 status: COMPLETE
 completed: 2026-12-27
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-27
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-010-mcp-discovery-rows.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness` (worktree branch `wt/PRD-025/STORY-010`)
-**Commit**: `pending`
+**Commit**: `2413115`
 
 ## Summary
 
