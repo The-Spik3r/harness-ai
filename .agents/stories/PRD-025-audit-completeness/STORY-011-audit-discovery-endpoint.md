@@ -7,17 +7,17 @@ type: feature
 priority: medium
 complexity: small
 phase: "5 - MCP discovery"
-status: todo
+status: done
 labels: [backend, api]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-011-audit-discovery-endpoint.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-011-audit-discovery-endpoint.report.md
+commit: c62e9cf
 depends_on: [STORY-010]
 blocks: [STORY-012]
 skills: []
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-011: GET /audit/discovery
@@ -28,10 +28,10 @@ As an auditor, I want to list discovery rows by user, method and time, so that I
 
 ## Acceptance Criteria
 
-- [ ] Given `audit:read:all`, when `GET /audit/discovery` is called, then it returns `{total, entries}` as in PRD Section 10, newest first
-- [ ] Given only `audit:read:own`, when it is called, with or without another user's `user_id`, then only the caller's rows come back, following `GET /audit`'s own scoping rule; with neither permission it is refused as `GET /audit` is
-- [ ] Given `user_id`, `method` and `since`, when combined, then they are ANDed with the scoping, and an unknown `method` or malformed `since` is 422
-- [ ] Given the balancer route matcher, when its test runs, then the new route reaches the backend
+- [x] Given `audit:read:all`, when `GET /audit/discovery` is called, then it returns `{total, entries}` as in PRD Section 10, newest first
+- [x] Given only `audit:read:own`, when it is called, with or without another user's `user_id`, then only the caller's rows come back, following `GET /audit`'s own scoping rule; with neither permission it is refused as `GET /audit` is
+- [x] Given `user_id`, `method` and `since`, when combined, then they are ANDed with the scoping, and an unknown `method` or malformed `since` is 422
+- [x] Given the balancer route matcher, when its test runs, then the new route reaches the backend
 
 ## Technical Notes
 

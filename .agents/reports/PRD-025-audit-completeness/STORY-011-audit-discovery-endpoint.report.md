@@ -3,7 +3,7 @@ story: STORY-011
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-011-audit-discovery-endpoint.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: c62e9cf
 status: COMPLETE
 completed: 2026-12-27
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-27
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-011-audit-discovery-endpoint.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness` (worked on `wt/PRD-025/STORY-011`)
-**Commit**: `pending`
+**Commit**: `c62e9cf`
 
 ## Summary
 
