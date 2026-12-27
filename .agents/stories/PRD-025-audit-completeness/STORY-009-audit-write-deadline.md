@@ -37,7 +37,9 @@ As a platform operator, I want an audit write that stalls to be journaled after 
 ## Technical Notes
 
 - Bounded executor of `PIPELINE_MAX_WORKERS` threads, lazily created; `cancel()` on expiry. An expiry is not reported to the breaker (OD4).
-- **Orchestrator decision (stories):** `tests/test_db_resilience_chaos.py` hard-codes the container `harness-libsql-dev`. The chaos container name must come from `HARNESS_LIBSQL_CONTAINER` (default `harness-libsql-dev`, the name `scripts/test-db-in-network.sh` already uses), so a parallel slot pauses its own server only.
+- The chaos test names its server through `HARNESS_TEST_PG_CONTAINER`, which already exists: a parallel slot pauses its own server only.
+- **Orchestrator decision (PostgreSQL, 2026-12-27):** the executor design stands. The spike's objection (the libSQL driver froze every thread, so `future.result(timeout)` returned late) does not apply to psycopg. A stalled call now also ends by itself after about 6 s (`DB_STATEMENT_TIMEOUT_SECONDS` + 1 s) with `StorageUnavailableError`, which already journals; the deadline is useful below that, so document 2 s as the recommended value, not 5.
+- The connection pool holds `PIPELINE_MAX_WORKERS` + 4. A worker waiting on the executor uses no connection, but an abandoned stalled call keeps one until its own time limit: cover a pool full of stalled calls in the plan.
 - When the journal append also fails after an expiry, `AuditUnavailableError` propagates as today.
 
 ## Dependencies

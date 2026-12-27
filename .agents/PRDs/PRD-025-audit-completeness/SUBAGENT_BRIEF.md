@@ -7,16 +7,16 @@ Date for every `created` / `updated` / `completed` field: **2026-12-26** (or the
 ## Your sandbox (from the orchestrator's prompt, never deviate)
 - **Work only inside your worktree**, the WT_DIR the orchestrator gives you. Everything you read, write and run is under WT_DIR. Never `cd` into the main checkout `G:/coding/harness-ai` or another worktree, and use absolute paths under WT_DIR with Read/Edit/Write.
 - You are on branch **WT_BRANCH**, already checked out. **Never** switch, create, rebase, merge, push, amend or force any branch. Commit on WT_BRANCH only. Where `implement.md` says "switch to the epic branch", this rule wins.
-- Your databases are **your own** libSQL containers: server A (HARNESS_TEST_LIBSQL_URL in your prompt) and server B (HARNESS_TEST_LIBSQL_URL_B). Never target another slot's URL or the shared `harness-libsql-dev` on :8080. Stop or restart no container but your own two.
+- Your databases are **your own** PostgreSQL containers: server A (HARNESS_TEST_DATABASE_URL in your prompt) and server B (HARNESS_TEST_DATABASE_URL_B). Never target another slot's URL, `harness-pg-test`, or the compose stack's `postgres`. Stop or restart no container but your own two.
 - Run Python with **WT_PYTHON** (the main checkout's venv), with **cwd = WT_DIR**. `.wt-env.json` is never staged.
 
 ## Running tests: complete, and quick
-- Form: `cd "$WT_DIR" && HARNESS_TEST_LIBSQL_URL=$URL DATABASE_URL=$URL TURSO_AUTH_TOKEN= PYTHONUTF8=1 "$WT_PYTHON" -m pytest -q -p no:cacheprovider <files>`
+- Form: `cd "$WT_DIR" && HARNESS_TEST_DATABASE_URL=$URL DATABASE_URL=$URL PYTHONUTF8=1 "$WT_PYTHON" -m pytest -q -p no:cacheprovider <files>`
 - **Do NOT run the full suite**: CI runs it on every push. Run the new/changed test files, the `tests/test_<module>.py` of each module you changed, the tests the plan names, and the guards that apply (`test_pii_redaction_integration.py` when you rename/remove a test; `test_untouched_app.py` when you touch `app/`).
-- **Split a slow run into two independent halves and run them at the same time, one on server A and one on server B, in one tool call** (two background jobs plus `wait`, each with its own log and exit code reported). Balance them by duration; use `-k` or node ids to split one slow file (`tests/test_db.py` alone takes about 12 minutes). Never drop, skip or thin a test to save time.
+- **Split a slow run into two independent halves and run them at the same time, one on server A and one on server B, in one tool call** (two background jobs plus `wait`, each with its own log and exit code reported). Balance them by duration; use `-k` or node ids to split one slow file. Never drop, skip or thin a test to save time.
 - **At most two pytest processes at once, and never two on the same server**: DB tests share one server's tables and fail each other with `no such table`. Timing-sensitive tests (chaos, latency) run alone.
 - A script you write to check or measure something should finish in about a minute unless a reliable answer needs longer.
-- Chaos (`--run-chaos`) and e2e (`--run-e2e`) are skipped by default. Run them only if your story is about them, against your own container (`HARNESS_LIBSQL_CONTAINER`, once STORY-009 has added it), never `harness-libsql-dev`.
+- Chaos (`--run-chaos`) and e2e (`--run-e2e`) are skipped by default. Run them only if your story is about them, against your own container (`HARNESS_TEST_PG_CONTAINER`).
 - Renaming/removing a pre-existing test: register the old name in `_DELIBERATELY_SUPERSEDED_TESTS`.
 - Exit 137 with no output is memory pressure: run the halves one after the other and say so. Leave no background process behind.
 
@@ -33,7 +33,7 @@ Date for every `created` / `updated` / `completed` field: **2026-12-26** (or the
 After any story frontmatter change, from WT_DIR: `PYTHONIOENCODING=utf-8 "$WT_PYTHON" .agents/scripts/gen_index.py PRD-025` (must print `errors: none`).
 
 ## Code conventions (non-negotiable)
-Match surrounding code: comment density, docstrings citing PRD sections/decisions (e.g. "PRD-025 D7"), naming, frozen dataclasses for config, closed vocabularies, errors naming file/node/rule. Every modified pre-existing assertion gets a comment citing PRD-025 and the decision. Do not implement a later story's work. If the story conflicts with the PRD or the real code, follow the code, document the deviation, tell the orchestrator. Use Edit/Write for code: Git Bash heredocs on this machine mangle `\\` escapes. Pre-existing failures: none (CI run 52003432207 on `main@9d5f4dd`).
+Match surrounding code: comment density, docstrings citing PRD sections/decisions (e.g. "PRD-025 D7"), naming, frozen dataclasses for config, closed vocabularies, errors naming file/node/rule. Every modified pre-existing assertion gets a comment citing PRD-025 and the decision. Do not implement a later story's work. If the story conflicts with the PRD or the real code, follow the code, document the deviation, tell the orchestrator. Use Edit/Write for code: Git Bash heredocs on this machine mangle `\\` escapes. Pre-existing failures: none (CI run 52147401229 on the PostgreSQL branch, 13132 passed).
 
 ### PRD-025 rules
 - **Off is 0.6.0 (D13).** With all four switches off: same statements, same responses, every new column NULL, no extra thread. Never edit an older test to make it pass, except to register a new name, column, key or arm in a guard/inventory: report anything else.
@@ -43,6 +43,11 @@ Match surrounding code: comment density, docstrings citing PRD sections/decision
 - **The MCP pre-forward write and discovery rows are never journaled** (PRD-018 O8, D11).
 - **No text in the record or the logs:** reasoning, descriptions, instructions and exception messages (D9, D11, T11).
 - No new dependencies. No upstream retry after a release (PRD-022).
+
+### Storage is PostgreSQL (since PR #39)
+- Placeholders are `%s`, text columns `TEXT COLLATE "C"`, integers `BIGINT`. A new index or column is registered in `_SCHEMA` / `AUDIT_LOGS_ADDED_COLUMNS`. Schema tests read `tests/db_catalog.py`, never `PRAGMA`.
+- Each unit of work has its own connection and transaction, so races are real: name them in the plan and test them with two threads (`tests/test_db_concurrency.py` shows how).
+- Where the PRD, a story or the spike describes libSQL behaviour (shared client, dead stream, the process freezing), PostgreSQL's behaviour in `app/db/database.py` wins. Line numbers cited before 2026-12-27 have moved.
 
 ### Lessons from earlier PRDs
 - A new public function in `app/db/database.py` is registered in `tests/test_db_resilience_retry.py` (`_EXPECTED_KINDS` or `_EXEMPT`, and the caller sets of `test_nothing_opens_a_session_outside_the_unit_and_the_boot_path`). A changed reader signature: `tests/test_db.py`'s snapshot. A changed `run_query`/`run_conversation`/`log_query` signature or call count: grep `tests/` for `inspect.signature(`, `kwargs == {` and `log_query`.
@@ -58,8 +63,7 @@ Match surrounding code: comment density, docstrings citing PRD sections/decision
 - IMPLEMENT: the commit SHA(s), files changed, exact targeted test counts, each AC with pass/fail and its proving test, deviations, anything left undone. If something failed, say so. Do not report success you did not verify.
 
 ## Checkpoint
-- **PAUSED on 2026-12-26 by the user's decision**: a move from libSQL to Postgres is being built and measured on branch `feat/postgres-storage` (from `main`). The user decides whether to merge it. Do not schedule STORY-004 onwards until then: their SQL and STORY-009's design depend on the answer.
-- Merged and green in CI (run 52019776942 on c66a031): STORY-001, STORY-002.
-- STORY-003 is implemented on `wt/PRD-025/STORY-003` (a39c579, 14b6f55) and reported, **not yet verified or merged** by the orchestrator.
-- Findings, reproduced by the orchestrator: a stalled libSQL call freezes the whole process, so STORY-009 cannot work as written; threads share one transaction, so one request's rollback can discard another's audit row already reported as saved (present in 0.6.0). See `.agents/spikes/PRD-025-driver-and-runtime.md`.
-- Also open: the Anthropic adapter catches `httpx` errors but anthropic 2.11.0 raises `httpx2`, so a mid-stream fault escapes unmapped (spike, needs an owner). `tests/test_two_instance_smoke.py` is flaky locally (SQLITE_BUSY), also on the base commit.
+- **Resumed on 2026-12-27**: the user merged PostgreSQL (PR #39) into `main`, and `main` is merged into this epic.
+- Merged: STORY-001, STORY-002, STORY-003 (ported to PostgreSQL). Ready next: STORY-004, STORY-005, STORY-010.
+- STORY-009 works as written again: a waiting database call no longer freezes the process, and no transaction is shared between threads. See the note in the story.
+- Open, needs an owner: the Anthropic adapter catches `httpx` errors but anthropic 2.11.0 raises `httpx2`, so a mid-stream fault escapes unmapped (spike report).

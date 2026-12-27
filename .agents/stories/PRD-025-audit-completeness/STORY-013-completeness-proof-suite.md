@@ -36,7 +36,7 @@ As a security admin, I want the completeness claims proven end to end, so that t
 ## Technical Notes
 
 - Reuse what STORY-006 and 009 already prove; add only what is missing.
-- The e2e needs its own server (`HARNESS_E2E_LIBSQL_URL` pattern); the chaos test uses `HARNESS_LIBSQL_CONTAINER` (STORY-009). Independent kill runs may share one server, a few at a time.
+- The e2e needs its own server (a database URL of its own); the chaos test uses `HARNESS_TEST_PG_CONTAINER`. Independent kill runs may share one server, a few at a time.
 
 ## Dependencies
 

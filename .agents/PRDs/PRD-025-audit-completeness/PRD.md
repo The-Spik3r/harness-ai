@@ -111,7 +111,7 @@ Core principles:
    *Example:* a reasoning model streams for 200 s. `rolling_restart.sh` sleeps its 130 s drain window and recreates `harness-a`. The stream's row is `open`. At 15:03 the sweep on `harness-b` (any instance with the switch on) marks it `incomplete`. If the stream had in fact finished on a surviving process, its closing upsert would overwrite `incomplete` with `closed`.
 
 5. **As an operator, I want a database that stalls (accepts the connection, then goes silent) to stop holding audit rows hostage.**
-   *Example:* `AUDIT_WRITE_DEADLINE_SECONDS=5`. Turso stalls at 09:10. A buffered `/query` answer reaches step 8. Its insert has not returned after 5 s, so the row is fsynced to the journal, the answer is released with `audit_id: null, audit_ref: "7f3c…"`, `audit_writes_stalled` counts 1, and a `WARNING` names the user and `write_id`. When the stalled insert finally lands, the drain finds the row by `write_id` and does nothing: `SELECT COUNT(*) … WHERE write_id='7f3c…'` is 1.
+   *Example:* `AUDIT_WRITE_DEADLINE_SECONDS=5`. The database stalls at 09:10. A buffered `/query` answer reaches step 8. Its insert has not returned after 5 s, so the row is fsynced to the journal, the answer is released with `audit_id: null, audit_ref: "7f3c…"`, `audit_writes_stalled` counts 1, and a `WARNING` names the user and `write_id`. When the stalled insert finally lands, the drain finds the row by `write_id` and does nothing: `SELECT COUNT(*) … WHERE write_id='7f3c…'` is 1.
 
 6. **As an auditor, I want to know that reasoning was shown and to be able to check a claimed transcript against it, without the harness storing the reasoning.**
    *Example:* a `reasoning:view` role receives 3,214 characters of redacted reasoning. The row has `reasoning_shown: true`, `reasoning_chars: 3214`, `reasoning_hash: "sha256…"`. A user's saved transcript of that reasoning hashes to the same value, and an edited one does not.
@@ -213,7 +213,7 @@ log_query(entry) with AUDIT_WRITE_DEADLINE_SECONDS = d > 0
 ```
 
 - **Why this is safe.** The audit insert is idempotent by `write_id` (PRD-018 D4). The journaled copy and the late copy are the same row, so whichever commits second becomes a no-op (or, for a close, overwrites only an `open` row). A stall therefore never produces two rows and never loses one.
-- **What it does not do.** It does not cut the driver call. The shared client still serialises its callers behind the stall ([database.py:175](../../../app/db/database.py)), so identity reads and gate checks still wait. Those are not holes: nothing is released or forwarded while they wait. The deadline only stops the **record** of an answer that is already paid for from waiting with them.
+- **What it does not do.** It does not cut the driver call, which ends by its own time limit (`DB_STATEMENT_TIMEOUT_SECONDS` + 1 s, about 6 s by default) and leaves the process running meanwhile. Identity reads and gate checks still wait for theirs. Those are not holes: nothing is released or forwarded while they wait. The deadline only stops the **record** of an answer that is already paid for from waiting with them.
 - **Bounded.** `_audit_write_executor` has `PIPELINE_MAX_WORKERS` threads, since no more audit writes can be in flight than pipeline workers. A submission queued behind stalled threads still times out and is journaled, and its `cancel()` then succeeds, so no stale work is left in the queue. The journal's headroom check already reserves one entry per worker (`_JOURNAL_ENTRY_RESERVE_BYTES`, [audit_journal.py:90](../../../app/db/audit_journal.py)). A write-ahead stream needs two small entries, and the startup validator already requires `× 2` ([config.py:1135](../../../app/config.py)).
 - **Scope.** Only writes that PRD-018 D13 lets the journal satisfy: `log_query`, and `action_audit.record(..., audit_ref=…)` at step 8. The MCP pre-forward `record(…, mcp=…)` without `audit_ref` is never covered (PRD-018 O8, PRD-023 T9). A stall there delays the forward, and nothing executes unrecorded.
 
@@ -296,7 +296,7 @@ scripts/measure_write_ahead_latency.py
 | Layer | Technology | Use in this PRD |
 |---|---|---|
 | Runtime | Python 3.11 | `concurrent.futures.ThreadPoolExecutor` for the deadline; no new dependency |
-| Storage | Turso / libSQL, `libsql==0.1.11`, test server pinned by digest (`tests/conftest.py`) | `INSERT … ON CONFLICT(write_id) DO UPDATE … WHERE … RETURNING id`. `DO UPDATE … RETURNING` is already used by `admit_usage` (PRD-018 Evidence). **The `WHERE` clause on the upsert and the no-row `RETURNING` when it is false are not verified on this driver** (STORY-001) |
+| Storage | PostgreSQL 17, `psycopg` 3.3.11, one pooled connection per unit of work (PR #39) | `INSERT … ON CONFLICT(write_id) DO UPDATE … WHERE … RETURNING id`: a false `WHERE` returns no row and no error, so a keyed `SELECT` answers the id, as `_keyed_row_id` does today |
 | Journal | PRD-018 `audit_journal` (JSON Lines, fsync, per-process lock) | one new rule: a `closed` entry supersedes a pending `open` entry |
 | Upstream | PRD-020/022 adapters, `httpx` | unchanged; generator `.close()` on fail-closed |
 | Tests | pytest, `db` marker, PRD-014 recorder, PRD-018 `_FaultyClient`, `--run-chaos`, stub upstream `stream: {delay_ms, fail_after}` (`scripts/stub_openrouter.py:72-78`) | kill-mid-stream e2e runs the API in a subprocess |
@@ -459,7 +459,7 @@ audit_journal.append(entry, decisions, *, supersede_open: bool = False) -> None
 - **Released-content evidence.** `response_hash` is the raw upstream text. A `released_hash` over what the reader actually received (redacted, plus denial notes) would let a transcript be checked the way F5 checks reasoning.
 - **Journaled updates**, so `record_outcome` (H8) and `mark_audit_log_failed` can be buffered like inserts.
 - **Write-ahead for buffered requests**: an intent row before the upstream call, so a crash during a paid call leaves a trace even though nothing was released. Today the last-resort row (F4) covers live processes only.
-- **A stall class for the breaker** (OD4), and driver timeouts if `libsql` ever offers them (PRD-018 Section 13).
+- **A stall class for the breaker** (OD4).
 - **Cross-instance duplicate visibility** (PRD-018 T4), if the measured window proves material.
 - **Tamper evidence**: a hash chain or signed checkpoints over `audit_logs`, which answers "was a row removed", a question completeness cannot answer.
 
@@ -527,7 +527,7 @@ audit_journal.append(entry, decisions, *, supersede_open: bool = False) -> None
 
 ### Not verified (settled in STORY-001 or by the named story)
 
-- `INSERT … ON CONFLICT(write_id) DO UPDATE SET … WHERE … RETURNING id` on `libsql==0.1.11` and the pinned server, in particular whether a false `WHERE` yields no `RETURNING` row without an error. Only `DO UPDATE … RETURNING` without a `WHERE` is verified (`admit_usage`).
+- `INSERT … ON CONFLICT(write_id) DO UPDATE SET … WHERE … RETURNING id` on PostgreSQL, in particular whether a false `WHERE` yields no `RETURNING` row without an error. Only `DO UPDATE … RETURNING` without a `WHERE` is verified (`admit_usage`).
 - That a keyed insert still running on a stalled call, raced by an identical insert from another thread through the shared client, ends with one row and no driver error.
 - That `httpx`'s timeout does not bound a stream that keeps sending (read from httpx's documented semantics, not measured here).
 - That closing the upstream generator releases the HTTP stream on both adapters (OpenAI-compatible and Anthropic).
