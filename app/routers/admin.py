@@ -1,5 +1,6 @@
 import dataclasses
 import json
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,6 +10,7 @@ from app.db.database import (
     count_audit_logs,
     list_action_decisions,
     list_audit_logs,
+    list_mcp_discovery,
     storage_status,
     summary_snapshot,
 )
@@ -21,6 +23,8 @@ from app.models.schemas import (
     ActionsResponse,
     AuditQueryEntry,
     AuditResponse,
+    DiscoveryEntry,
+    DiscoveryResponse,
     ProvidersStatusResponse,
     SkillEntry,
     SkillsResponse,
@@ -152,6 +156,10 @@ ActionDecisionFilter = Literal["allow", "flag", "deny"]
 # surface vocabulary constant exists); tests/test_admin_mcp.py pins it.
 ActionSurfaceFilter = Literal["v1", "mcp"]
 
+# PRD-025 F8: `?method=`, the two methods that are recorded (app/routers/mcp.py);
+# tests/test_admin_discovery.py pins them.
+DiscoveryMethodFilter = Literal["tools/list", "prompts/get"]
+
 # PRD-017 Section 10: `?audit_id=` lists one request's decisions. `ge=1` as
 # `limit`'s: an `audit_logs.id` is an AUTOINCREMENT id, so FastAPI rejects a
 # non-integer, zero or negative value with 422 before the handler runs.
@@ -245,6 +253,80 @@ def _action_entry(row: ActionDecisionRow) -> ActionDecisionEntry:
         result_bytes=row.result_bytes,
         result_flags=None if row.result_flags is None else json.loads(row.result_flags),
     )
+
+
+@router.get("/audit/discovery", response_model=DiscoveryResponse)
+def get_audit_discovery(
+    identity: Identity = Depends(require_identity),
+    limit: int = Query(ACTIONS_LIMIT_DEFAULT, ge=1, le=ACTIONS_LIMIT_MAX),
+    user_id: Optional[str] = Query(None, min_length=1, max_length=128),
+    method: Optional[DiscoveryMethodFilter] = Query(None),
+    since: Optional[str] = Query(None),
+) -> DiscoveryResponse:
+    """MCP discovery rows, newest first, with the matching total (PRD-025 F8).
+
+    Scoped exactly as `GET /audit`. `?user_id=`, `?method=` and `?since=` are
+    ANDed with the scoping, so under `audit:read:own` another user's id reads
+    as empty, not as a 403. Reads no switch: with `MCP_AUDIT_DISCOVERY` off it
+    returns whatever was stored.
+    """
+    try:
+        authorize(identity, PERMISSION_AUDIT_READ_ALL)
+        scope_user_id = None
+    except PermissionDenied:
+        try:
+            authorize(identity, PERMISSION_AUDIT_READ_OWN)
+        except PermissionDenied as exc:
+            raise HTTPException(
+                status_code=403, detail=f"Permission denied: {exc.permission}"
+            ) from exc
+        scope_user_id = identity.user_id
+
+    total, rows = list_mcp_discovery(
+        limit=limit,
+        scope_user_id=scope_user_id,
+        user_id=user_id,
+        method=method,
+        # Parsed here, after the permission check: 403 wins over a bad `since`.
+        since=None if since is None else _since_bound(since),
+    )
+    entries = [
+        DiscoveryEntry(
+            id=row.id,
+            timestamp=row.timestamp,
+            user_id=row.user_id,
+            role=row.role,
+            method=row.method,
+            skills=row.skills,
+            servers=row.servers,
+            tool_count=row.tool_count,
+            withheld_count=row.withheld_count,
+            catalogue_digest=row.catalogue_digest,
+            prompt_name=row.prompt_name,
+            mcp_config_digest=row.mcp_config_digest,
+        )
+        for row in rows
+    ]
+    return DiscoveryResponse(total=total, entries=entries)
+
+
+def _since_bound(since: str) -> str:
+    """`?since=` in the stored `...Z` form (PRD-025 F8).
+
+    A date or an ISO-8601 timestamp; naive means UTC, an offset is converted,
+    fractions of a second are dropped. Anything else is a 422 that does not
+    echo the input. `isoformat`, not `strftime`: `%Y` does not zero-pad years
+    below 1000 on Linux.
+    """
+    try:
+        parsed = datetime.fromisoformat(since)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(
+            status_code=422, detail="since must be an ISO-8601 date or timestamp"
+        ) from exc
+    return parsed.replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
 
 
 @router.get(
