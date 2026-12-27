@@ -31,7 +31,9 @@ Rulings recorded with the orchestrator (plan "Design decisions"):
   and the pass moves on: one poison entry must not wedge every later row. A held
   back entry is never deleted and never marked drained, so it stays on disk and
   in the journal's duplicate index, the checkpoint cannot pass it, and the next
-  boot adopts and retries it.
+  boot adopts and retries it. What is held back is that entry, not its
+  `write_id`: an entry that supersedes it (PRD-025 D6) is drained like any
+  other, and the superseded one leaves the count.
 - D-4 One journal and one thread per process: `start()` / `stop()` are
   reference counted, so both lifespans running in one process share the first's
   journal and the last `stop()` closes it.
@@ -51,7 +53,7 @@ import threading
 from typing import Optional
 
 from app.db import audit_journal, database
-from app.db.audit_journal import AuditJournal
+from app.db.audit_journal import AuditJournal, JournalEntry
 from app.db.errors import StorageUnavailableError
 from app.services.circuit_breaker import BreakerOpen
 
@@ -85,7 +87,7 @@ _users = 0
 _thread: Optional[threading.Thread] = None
 _stop_event: Optional[threading.Event] = None
 _journal: Optional[AuditJournal] = None
-_held_back: set[str] = set()
+_held_back: dict[str, JournalEntry] = {}
 
 
 def _storage_ready() -> bool:
@@ -102,9 +104,14 @@ def _storage_ready() -> bool:
 
 def drain_once(journal: AuditJournal) -> DrainOutcome:
     """Drain at most one entry: the oldest not held back (D-7)."""
+    pending = journal.pending()
     with _lock:
-        skip = frozenset(_held_back)
-    entry = next((e for e in journal.pending() if e.write_id not in skip), None)
+        # A held back entry that was superseded is gone (PRD-025 D6).
+        live = {e.write_id: e for e in pending}
+        for write_id in [w for w, e in _held_back.items() if live.get(w) is not e]:
+            del _held_back[write_id]
+        skip = dict(_held_back)
+    entry = next((e for e in pending if skip.get(e.write_id) is not e), None)
     if entry is None:
         return DrainOutcome.EMPTY
     if not _storage_ready():
@@ -120,13 +127,13 @@ def drain_once(journal: AuditJournal) -> DrainOutcome:
         return DrainOutcome.UNAVAILABLE  # already in the breaker; entry stays first
     except Exception as exc:  # noqa: BLE001 - a refused entry, held back (D-3)
         with _lock:
-            _held_back.add(entry.write_id)
+            _held_back[entry.write_id] = entry
         logger.error(
             "journal drain held back write_id=%s user_id=%s error=%s",
             entry.write_id, user, type(exc).__name__,
         )
         return DrainOutcome.HELD_BACK
-    journal.mark_drained(entry.write_id)
+    journal.mark_drained(entry)  # a no-op if superseded in flight (PRD-025 D6)
     logger.info(
         "journal drained write_id=%s user_id=%s audit_id=%d decisions=%d",
         entry.write_id, user, audit_id, len(entry.decisions),
