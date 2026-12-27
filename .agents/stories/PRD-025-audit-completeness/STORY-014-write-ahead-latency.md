@@ -29,7 +29,7 @@ As an integrating developer, I want the first-token cost of write-ahead publishe
 ## Acceptance Criteria
 
 - [x] Given `scripts/measure_write_ahead_latency.py`, when run, then it reports p50/p95 time to first content chunk with the switch on and off over 50 runs each, interleaved, and p50/p95 of one `insert_audit_log` on the same host
-- [ ] Given the figures, when compared with the target (added p95 <= insert p95 + 2 ms), then the report says met or missed, with the raw numbers and the host
+- [x] Given the figures, when compared with the target (added p95 <= insert p95 + 2 ms), then the report says met or missed, with the raw numbers and the host
 - [x] Given the script's pure helpers (percentiles, verdict), when tested, then they pass without a database
 
 ## Technical Notes
