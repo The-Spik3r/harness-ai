@@ -38,7 +38,7 @@ def test_plain():
 
 def _run(pytester, monkeypatch, *args):
     monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
-    monkeypatch.setenv("HARNESS_TEST_LIBSQL_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HARNESS_TEST_DATABASE_URL", "postgresql://postgres:x@127.0.0.1:9/harness_test")
     pytester.makeconftest((_REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8"))
     pytester.makepyfile(test_child=_CHILD)
     return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-rs", *args)
@@ -64,7 +64,7 @@ def test_run_benchmark_does_not_unskip_e2e(pytester, monkeypatch):
 
 def test_the_marker_is_registered(pytester, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
-    monkeypatch.setenv("HARNESS_TEST_LIBSQL_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HARNESS_TEST_DATABASE_URL", "postgresql://postgres:x@127.0.0.1:9/harness_test")
     pytester.makeconftest((_REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8"))
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "--markers")
     result.stdout.fnmatch_lines(["@pytest.mark.e2e: live client E2E*--run-e2e"])

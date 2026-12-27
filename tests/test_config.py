@@ -77,19 +77,19 @@ def test_env_example_rbac_vars_appear_in_settings_field_order():
     assert positions == sorted(positions)
 
 
-# --- PRD-007 STORY-005: DATABASE_URL semantics and TURSO_AUTH_TOKEN ----------
+# --- PRD-007 STORY-005: DATABASE_URL semantics -------------------------------
 #
 # Every test below constructs Settings explicitly rather than reading the
 # process environment, because the whole point of the story is what happens at
 # construction. `_env_file=None` keeps a developer's real `.env` -- which on a
-# pre-migration machine still says `sqlite:///harness_ai.db` -- from deciding
+# machine from before PostgreSQL still names a libSQL endpoint -- from deciding
 # whether these pass.
 
-# A token value no message is allowed to echo (AC 6).
+# A password no message is allowed to echo (AC 6).
 _TOKEN_SENTINEL = "s3cr3t-sentinel"
 
-_REMOTE_URL = "libsql://harness-ai-acme.turso.io"
-_LOCAL_URL = "http://127.0.0.1:8080"
+_REMOTE_URL = "postgresql://harness:pw@db.example.com:5432/harness?sslmode=verify-full"
+_LOCAL_URL = "postgresql://postgres:harness@127.0.0.1:5432/harness"
 
 
 def _settings(**overrides) -> Settings:
@@ -97,42 +97,114 @@ def _settings(**overrides) -> Settings:
     return Settings(_env_file=None, **{**base, **overrides})
 
 
-@pytest.mark.parametrize("url", [_REMOTE_URL, "https://harness-ai-acme.turso.io"])
-def test_remote_endpoint_without_a_token_is_a_startup_error(url):
-    """AC 2: both remote schemes require the credential, not just libsql://."""
+@pytest.mark.parametrize("scheme", ["postgresql", "postgres"])
+def test_remote_endpoint_without_a_password_is_a_startup_error(scheme):
+    """AC 2: a remote database without its credential fails at startup, not per request."""
     with pytest.raises(ValidationError) as exc_info:
-        _settings(DATABASE_URL=url, TURSO_AUTH_TOKEN="")
+        _settings(DATABASE_URL=f"{scheme}://harness@db.example.com/harness?sslmode=require")
 
-    assert "TURSO_AUTH_TOKEN" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert "DATABASE_URL" in message and "password" in message and "Example" in message
 
 
-def test_local_dev_server_without_a_token_is_accepted():
-    """AC 3: the local libSQL server takes no token (PRD Section 9)."""
-    result = _settings(DATABASE_URL=_LOCAL_URL)
+@pytest.mark.parametrize("query", ["", "?sslmode=disable", "?sslmode=allow", "?sslmode=prefer"])
+@pytest.mark.parametrize("host", ["db.example.com", "10.0.0.7", "[2001:db8::1]"])
+def test_a_remote_endpoint_without_tls_is_a_startup_error(host, query):
+    """`prefer`, the driver's default, falls back to plaintext without a word."""
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=f"postgresql://harness:{_TOKEN_SENTINEL}@{host}/harness{query}")
 
-    assert result.DATABASE_URL == _LOCAL_URL
-    assert result.TURSO_AUTH_TOKEN == ""
+    message = str(exc_info.value)
+    assert "sslmode=verify-full" in message
+    assert _TOKEN_SENTINEL not in message
+
+
+@pytest.mark.parametrize("sslmode", ["require", "verify-ca", "verify-full"])
+def test_a_remote_endpoint_that_requires_tls_is_accepted(sslmode):
+    url = f"postgresql://harness:pw@db.example.com/harness?sslmode={sslmode}"
+    assert _settings(DATABASE_URL=url).DATABASE_URL == url
 
 
 @pytest.mark.parametrize(
     "url",
     [
-        "sqlite:///harness_ai.db",  # the default this story removed
-        "sqlite:///:memory:",  # Dockerfile:17's build placeholder
-        "sqlite:////app/data/harness_ai.db",  # docker-compose.yml:12
+        _LOCAL_URL,
+        "postgresql://harness:pw@localhost/harness",
+        "postgresql://harness:pw@[::1]:5432/harness",
+        "postgresql://harness:pw@postgres:5432/harness",  # docker-compose.yml's service
+        "postgresql://harness:pw@host.docker.internal:5432/harness",
+        "postgresql://127.0.0.1/build",  # the Dockerfile's builder stage
+    ],
+)
+def test_a_server_on_this_machine_or_network_needs_no_tls(url):
+    """AC 3: traffic that never leaves the host or a private Docker network."""
+    assert _settings(DATABASE_URL=url).DATABASE_URL == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite:///harness_ai.db",
+        "sqlite:///:memory:",
+        "sqlite:////app/data/harness_ai.db",
     ],
 )
 def test_any_sqlite_url_is_rejected_and_the_message_names_the_replacement(url):
     """AC 4: never a file, never silently ignored, and the error is actionable.
 
-    Parametrized over the three spellings that actually exist in this repo, so
+    Parametrized over the three spellings this repo has used, so
     a validator that only caught `sqlite:///` relative paths would fail here.
     """
     with pytest.raises(ValidationError) as exc_info:
         _settings(DATABASE_URL=url)
 
     message = str(exc_info.value)
-    assert "libsql://" in message, "the message must name the replacement form"
+    assert "postgresql://" in message, "the message must name the replacement form"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"libsql://harness-ai-acme.turso.io?authToken={_TOKEN_SENTINEL}",
+        "https://harness-ai-acme.turso.io",
+        "http://127.0.0.1:8080",
+    ],
+)
+def test_a_libsql_url_is_rejected_and_names_the_migration(url):
+    """An upgraded deployment still has this value: it must be told its data has to be
+    copied, not that a scheme is unsupported."""
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=url, TURSO_AUTH_TOKEN=_TOKEN_SENTINEL)
+
+    message = str(exc_info.value)
+    assert "scripts/migrate_to_postgres.py" in message and "postgresql://" in message
+    assert _TOKEN_SENTINEL not in message
+
+
+def test_the_old_token_may_stay_in_the_environment():
+    """The application ignores it, and refusing it would stop the upgraded deployment."""
+    result = _settings(DATABASE_URL=_LOCAL_URL, TURSO_AUTH_TOKEN="left-over", POSTGRES_PASSWORD="x")
+
+    assert result.DATABASE_URL == _LOCAL_URL
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql:///harness",  # no host
+        "postgresql://harness:pw@127.0.0.1",  # no database
+        "postgresql://harness:pw@127.0.0.1/",
+        "postgresql://harness:p/w@127.0.0.1/harness",  # an unescaped password
+        "postgresql://harness:p#w@127.0.0.1/harness",
+        "postgresql://harness:pw@127.0.0.1:port/harness",
+    ],
+)
+def test_a_url_without_a_host_and_a_database_is_a_startup_error(url):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=url)
+
+    message = str(exc_info.value)
+    assert "host and a database" in message and "percent-encoded" in message
 
 
 def test_database_url_is_required_with_no_default(monkeypatch):
@@ -152,63 +224,31 @@ def test_database_url_is_required_with_no_default(monkeypatch):
     assert Settings.model_fields["DATABASE_URL"].is_required()
 
 
-def test_a_valid_remote_pair_constructs():
-    """AC 7's fifth case: the configuration this PRD is migrating toward."""
-    result = _settings(DATABASE_URL=_REMOTE_URL, TURSO_AUTH_TOKEN=_TOKEN_SENTINEL)
-
-    assert result.DATABASE_URL == _REMOTE_URL
-    assert result.TURSO_AUTH_TOKEN == _TOKEN_SENTINEL
-
-
 @pytest.mark.parametrize(
     "url",
     [
-        "sqlite:///harness_ai.db",  # scheme failure, token present but irrelevant
-        "postgres://db.example.com",  # unsupported scheme
+        f"sqlite://u:{_TOKEN_SENTINEL}@/harness_ai.db",
+        f"mysql://u:{_TOKEN_SENTINEL}@db.example.com/x",
+        f"postgresql://u:{_TOKEN_SENTINEL}@db.example.com/x",
+        f"postgresql://u:{_TOKEN_SENTINEL}@db.example.com",
+        f"postgresql://u@db.example.com/x?password={_TOKEN_SENTINEL}&sslmode=require",
+        f"postgresql://u:{_TOKEN_SENTINEL}@db.example.com:x/x",
     ],
 )
-def test_no_failure_message_ever_echoes_the_token(url):
+def test_no_failure_message_ever_echoes_the_password(url):
     """AC 6: the credential is "never echoed in error messages" (PRD Section 9)."""
     with pytest.raises(ValidationError) as exc_info:
-        _settings(DATABASE_URL=url, TURSO_AUTH_TOKEN=_TOKEN_SENTINEL)
+        _settings(DATABASE_URL=url)
 
     assert _TOKEN_SENTINEL not in str(exc_info.value)
 
 
-def test_a_token_carried_inside_the_url_is_not_echoed_either():
-    """AC 6's sharp case, and the reason messages quote only the scheme.
-
-    A libSQL endpoint can carry its credential in the URL itself. Here the
-    setting is empty, so validation fails for a missing TURSO_AUTH_TOKEN -- and
-    a message that echoed `DATABASE_URL`, the way `app/db/database.py:25` does,
-    would print the token while reporting that no token was given.
-    """
-    url = f"libsql://harness-ai-acme.turso.io?authToken={_TOKEN_SENTINEL}"
-
+def test_unsupported_scheme_names_the_accepted_one():
     with pytest.raises(ValidationError) as exc_info:
-        _settings(DATABASE_URL=url, TURSO_AUTH_TOKEN="")
-
-    assert _TOKEN_SENTINEL not in str(exc_info.value)
-
-
-def test_unsupported_scheme_names_the_accepted_ones():
-    with pytest.raises(ValidationError) as exc_info:
-        _settings(DATABASE_URL="postgres://db.example.com", TURSO_AUTH_TOKEN="t")
+        _settings(DATABASE_URL="mysql://db.example.com/x")
 
     message = str(exc_info.value)
-    for scheme in ("libsql://", "https://", "http://"):
-        assert scheme in message
-
-
-def test_https_is_remote_even_though_it_starts_like_http():
-    """`"https://".startswith("http://")` is False, and the token rule depends on it.
-
-    Pinned because the next reader will assume the opposite, and the failure it
-    would cause -- a remote endpoint silently accepted with no credential -- is
-    the one this story exists to prevent.
-    """
-    with pytest.raises(ValidationError):
-        _settings(DATABASE_URL="https://harness-ai-acme.turso.io")
+    assert "'mysql://'" in message and "postgresql://" in message
 
 
 def test_surrounding_whitespace_is_stripped_not_rejected():
@@ -218,30 +258,67 @@ def test_surrounding_whitespace_is_stripped_not_rejected():
     assert result.DATABASE_URL == _LOCAL_URL
 
 
-# --- AC4 (STORY-005): .env.example documents both new variables --------------
+# --- The connection pool and its timeouts ------------------------------------
 
 
-def test_env_example_documents_both_turso_vars_with_a_comment():
+def test_the_pool_holds_one_connection_per_worker_and_some_to_spare():
+    assert _settings(DATABASE_URL=_LOCAL_URL, PIPELINE_MAX_WORKERS=10).db_pool_max_size == 14
+    assert _settings(DATABASE_URL=_LOCAL_URL, DB_POOL_MAX_SIZE="7").db_pool_max_size == 7
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("DB_POOL_MAX_SIZE", 0),
+        ("DB_CONNECT_TIMEOUT_SECONDS", 1),
+        ("DB_CONNECT_TIMEOUT_SECONDS", 61),
+        ("DB_STATEMENT_TIMEOUT_SECONDS", 0),
+        ("DB_STATEMENT_TIMEOUT_SECONDS", "nan"),
+        ("DB_STATEMENT_TIMEOUT_SECONDS", 601),
+    ],
+)
+def test_a_database_limit_out_of_range_names_the_variable_the_rule_and_an_example(name, value):
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(DATABASE_URL=_LOCAL_URL, **{name: value})
+
+    message = str(exc_info.value)
+    assert f"{name} must be" in message and f"Example: {name}=" in message
+
+
+# --- AC4 (STORY-005): .env.example documents the variables -------------------
+
+_DATABASE_VARS = (
+    "DATABASE_URL", "POSTGRES_PASSWORD", "TURSO_AUTH_TOKEN",
+    "DB_CONNECT_TIMEOUT_SECONDS", "DB_STATEMENT_TIMEOUT_SECONDS",
+)
+
+
+def test_env_example_documents_the_database_vars_with_a_comment():
     text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
 
-    for var in ("DATABASE_URL", "TURSO_AUTH_TOKEN"):
+    for var in _DATABASE_VARS:
         assert re.search(rf"(?m)^#.+\n{var}=", text), f"{var} missing from .env.example or missing its comment line"
+    assert "\n# DB_POOL_MAX_SIZE=\n" in text  # empty would not parse as a number
 
 
-def test_env_example_carries_no_sqlite_url():
-    """The committed example must not hand anyone the value that now fails."""
+def test_env_example_carries_a_database_url_that_starts():
+    """The committed example must not hand anyone a value that fails."""
     text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    url = re.search(r"(?m)^DATABASE_URL=(.+)$", text).group(1)
+    password = re.search(r"(?m)^POSTGRES_PASSWORD=(.+)$", text).group(1)
 
-    assert "DATABASE_URL=sqlite:" not in text
+    assert _settings(DATABASE_URL=url).DATABASE_URL == url
+    assert f":{password}@postgres:5432/" in url  # the two that must agree
 
 
-def test_env_example_turso_vars_appear_in_settings_field_order():
+def test_env_example_database_vars_appear_in_settings_field_order():
     text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
-    declared_order = ["DATABASE_URL", "TURSO_AUTH_TOKEN"]
+    fields = list(Settings.model_fields)
 
-    positions = [text.index(f"{var}=") for var in declared_order]
+    positions = [text.index(f"\n{var}=") for var in _DATABASE_VARS]
 
     assert positions == sorted(positions)
+    assert sorted(_DATABASE_VARS, key=fields.index) == list(_DATABASE_VARS)
 
 
 def test_env_example_ships_no_token_value():

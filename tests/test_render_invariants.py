@@ -292,10 +292,6 @@ def probe(database_url_factory):
             # fields. Same defaults tests/test_register.py sets.
             "ADMIN_TOKEN": os.environ.get("ADMIN_TOKEN", "test-token"),
             "OPENROUTER_API_KEY": os.environ.get("OPENROUTER_API_KEY", "test-key"),
-            # One variable again: STORY-005 made `sqlite:///` a startup error
-            # in the child's own Settings(), which briefly forced the real URL to
-            # travel beside a validating one. Since STORY-006 the fixture hands
-            # out a libSQL endpoint, which validates, so DATABASE_URL carries it.
             **child_db_env(database_url_factory("render_probe")),
         },
         capture_output=True,

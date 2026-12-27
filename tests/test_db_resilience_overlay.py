@@ -200,9 +200,9 @@ def _sql_clauses() -> list[str]:
 
 # clause -> (row overrides) for a row that violates exactly that clause.
 _SHAPES = {
-    "user_id = ?": {"user_id": "u2"},
-    "dedup_key = ?": {"dedup_key": "OTHER"},
-    "timestamp >= ?": {"timestamp": "2026-11-15T23:59:59Z"},
+    "user_id = %s": {"user_id": "u2"},
+    "dedup_key = %s": {"dedup_key": "OTHER"},
+    "timestamp >= %s": {"timestamp": "2026-11-15T23:59:59Z"},
     "success = 1": {"success": False},
     "was_duplicate_blocked = 0": {"was_duplicate_blocked": True},
     "denied_permission IS NULL": {"denied_permission": "query:submit"},

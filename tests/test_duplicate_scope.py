@@ -130,7 +130,7 @@ def _backdate(audit_id: int, hours_ago: float) -> str:
     """
     timestamp = _timestamp(hours_ago)
     with get_connection() as conn:
-        conn.execute("UPDATE audit_logs SET timestamp = ? WHERE id = ?", (timestamp, audit_id))
+        conn.execute("UPDATE audit_logs SET timestamp = %s WHERE id = %s", (timestamp, audit_id))
     assert get_audit_log(audit_id).timestamp == timestamp
     return timestamp
 
@@ -691,7 +691,7 @@ def test_pre_prd009_row_with_null_dedup_key_does_not_block_the_same_prompt_risk_
 
     response = client.post("/query", headers=_JUAN_HEADERS, json={"prompt": prompt})
 
-    # D6: NULL = ? is never true, so the pre-PRD row cannot hold the send.
+    # D6: NULL = %s is never true, so the pre-PRD row cannot hold the send.
     assert response.status_code == 200
     assert response.json()["status"] == "SUCCESS"
     assert len(calls) == 1

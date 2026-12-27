@@ -130,7 +130,7 @@ class Evidence:
             return call_id in self._rows
         with database.get_connection() as conn:
             return conn.execute(
-                "SELECT COUNT(*) AS n FROM action_decisions WHERE tool_call_id = ?", (call_id,)
+                "SELECT COUNT(*) AS n FROM action_decisions WHERE tool_call_id = %s", (call_id,)
             ).fetchone()["n"] > 0
 
     def row(self, call_id: str) -> dict:
@@ -140,7 +140,7 @@ class Evidence:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM action_decisions WHERE tool_call_id = ?", (call_id,)
+                    "SELECT * FROM action_decisions WHERE tool_call_id = %s", (call_id,)
                 ).fetchall()
             ]
         assert len(rows) == 1, f"{call_id}: expected one decision row, found {len(rows)}"
@@ -484,9 +484,9 @@ def _seed_prior(prior: mc.Prior) -> tuple:
     if prior.audit:
         with database.get_connection() as conn:
             audit_id = conn.execute(
-                "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, ?, 'h')",
+                "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, %s, 'h') RETURNING id",
                 (stamp, identity.user_id),
-            ).lastrowid
+            ).fetchone()["id"]
     aliases = query_pipeline._alias_input(identity)
     arguments = strict_json.loads(prior.arguments)
     call = ToolCall("c", prior.name, action_audit.canonical_json(arguments))

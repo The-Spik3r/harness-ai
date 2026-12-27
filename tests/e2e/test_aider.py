@@ -33,16 +33,16 @@ told `openai/openai/gpt-4o` for the harness to see `openai/gpt-4o`.
 `--env-file` files under a temporary home (with names Aider does not look for
 on its own), `HOME`/`USERPROFILE` pointing there, and no inherited `OPENAI_*`,
 `OPENROUTER_*`, `ANTHROPIC_*` or `AIDER_*` variable. Storage is reached only by
-children, against `HARNESS_E2E_LIBSQL_URL`. The token is never printed.
+children, against `HARNESS_E2E_DATABASE_URL`. The token is never printed.
 
 Run (skipped without `--run-e2e`):
 
     uv venv --python 3.11 C:\\Users\\<you>\\.venvs\\aider-e2e
     uv pip install --python C:\\Users\\<you>\\.venvs\\aider-e2e\\Scripts\\python.exe -r requirements-e2e-aider.txt
-    docker run -d --name harness-libsql-e2e016 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 HARNESS_E2E_AIDER=C:/Users/<you>/.venvs/aider-e2e/Scripts/aider.exe \\
+    docker run -d --name harness-pg-e2e016 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres HARNESS_E2E_AIDER=C:/Users/<you>/.venvs/aider-e2e/Scripts/aider.exe \\
         python -m pytest tests/e2e/test_aider.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e016
+    docker rm -f harness-pg-e2e016
 """
 
 import json
@@ -63,9 +63,9 @@ _ALLOWLIST = "openai/gpt-4o"
 _HARNESS_MODEL = "openai/gpt-4o"
 _AIDER_MODEL = "openai/openai/gpt-4o"
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e016 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e016 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 _AIDER_RECIPE = (
     "uv venv --python 3.11 C:/Users/<you>/.venvs/aider-e2e, then "

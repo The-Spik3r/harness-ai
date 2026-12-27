@@ -10,11 +10,12 @@ import logging
 import threading
 import time
 
-import libsql
+import psycopg
 import pytest
 
 from app.db import database
 from app.services.circuit_breaker import CircuitBreaker
+from tests.db_fakes import FakeConnection
 
 
 def _new_breaker(clock):
@@ -22,31 +23,27 @@ def _new_breaker(clock):
         "storage",
         database._BREAKER_FAILURE_THRESHOLD,
         database._BREAKER_OPEN_SECONDS,
-        probe=database._probe_fresh_client,
+        probe=database._probe_fresh_connection,
         clock=clock,
     )
 
 
-class _Stub:
-    """A client whose `execute(sql)` records calls, and can raise or block on an Event."""
+class _Stub(FakeConnection):
+    """A connection whose `execute(sql)` records calls, and can raise or block on an Event."""
 
     def __init__(self, raises=None, block=None):
+        super().__init__()
         self.calls = []
         self.raises = raises
         self.block = block
 
-    def execute(self, sql):
+    def execute(self, sql, parameters=None):
         self.calls.append(sql)
         if self.block is not None:
             self.block.wait(timeout=10)  # bounded: never hangs the run
         if self.raises is not None:
             raise self.raises
         return self
-
-    description = (("1", None, None, None, None, None, None),)  # what `_Cursor` names columns from
-
-    def fetchone(self):
-        return (1,)
 
 
 @pytest.fixture(autouse=True)
@@ -69,24 +66,26 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def spy(monkeypatch):
-    """Counts `_shared_client` and `libsql.connect` calls; hands out the stub in use."""
-    state = {"shared": 0, "connect": 0, "stub": _Stub()}
+    """Counts the connections asked of the pool; lends the stub in use."""
+    state = {"lent": 0, "stub": _Stub()}
 
-    def shared():
-        state["shared"] += 1
-        return state["stub"]
+    class _Lending(database._Pool):
+        def acquire(self):
+            state["lent"] += 1
+            return state["stub"]
 
-    def connect(*args, **kwargs):
-        state["connect"] += 1
-        raise AssertionError("check_ready must not connect directly")
+        def release(self, connection):
+            pass
 
-    monkeypatch.setattr(database, "_shared_client", shared)
-    monkeypatch.setattr(libsql, "connect", connect)
+        discard = release
+
+    pool = _Lending(1)
+    monkeypatch.setattr(database, "_shared_pool", lambda: pool)
     return state
 
 
 def _calls(spy):
-    return spy["shared"] + spy["connect"]
+    return spy["lent"]
 
 
 def test_breaker_open_returns_breaker_open_with_zero_driver_calls(clock, spy):
@@ -202,10 +201,10 @@ def test_second_call_while_stuck_does_not_submit(clock, spy, monkeypatch, _relea
 
 
 def test_auth_text_is_classified_database_auth(clock, spy):
-    spy["stub"] = _Stub(raises=ValueError("Hrana: http error: 401 Unauthorized"))
+    spy["stub"] = _Stub(raises=psycopg.OperationalError('FATAL:  password authentication failed for user "x"'))
     assert database.check_ready().reason == "database_auth"
 
-    spy["stub"] = _Stub(raises=ValueError("connection refused"))
+    spy["stub"] = _Stub(raises=psycopg.OperationalError("connection refused"))
     assert database.check_ready().reason == "database_unreachable"
 
 
@@ -221,15 +220,16 @@ def test_it_never_raises(clock, spy, monkeypatch):
     monkeypatch.setattr(database, "_storage_breaker", _new_breaker(lambda: 0.0))
 
     def raising():
-        raise RuntimeError("client exploded")
+        raise RuntimeError("pool exploded")
 
-    monkeypatch.setattr(database, "_shared_client", raising)
+    monkeypatch.setattr(database, "_shared_pool", raising)
     assert database.check_ready().reason == "database_unreachable"
 
 
-def test_the_warning_never_carries_the_token(clock, spy, caplog):
-    sentinel = "SENTINEL-TOKEN-123"
-    spy["stub"] = _Stub(raises=ValueError(f"http error: https://x.turso.io/?auth_token={sentinel}"))
+def test_the_warning_never_carries_the_password(clock, spy, caplog, monkeypatch):
+    sentinel = "SENTINEL-PASSWORD-123"
+    monkeypatch.setattr(database.settings, "DATABASE_URL", f"postgresql://u:{sentinel}@db/x")
+    spy["stub"] = _Stub(raises=psycopg.OperationalError(f"failed: postgresql://u:{sentinel}@db/x"))
 
     with caplog.at_level(logging.WARNING, logger=database.logger.name):
         database.check_ready()
@@ -250,7 +250,7 @@ def test_ready_check_is_frozen_and_reasons_are_closed(clock, spy):
 
 
 @pytest.mark.db
-def test_happy_path_against_the_libsql_dev_server(temp_db):
+def test_happy_path_against_the_test_server(temp_db):
     result = database.check_ready()
 
     assert result == database.ReadyCheck(None, "closed", None)

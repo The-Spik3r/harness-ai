@@ -23,7 +23,7 @@ from app.services import action_config, authz, mcp_config
 from app.services.identity import Identity
 from scripts.stub_openrouter import Request, parse_script
 from tests import mcp_corpus
-from tests.e2e import _embedded_db, _live, _mcp
+from tests.e2e import _live, _mcp
 
 _PROMPT_ALLOW = "E2E-MCP-ALLOW [abcd1234] run the scripted stub query"
 _PROMPT_DROP = "E2E-MCP-DROP [abcd1234] run the scripted stub query"
@@ -190,34 +190,3 @@ def test_the_client_configs_have_the_shapes_the_clients_need():
     assert entry["type"] == "streamableHttp"  # without it Cline falls back to SSE
     assert entry["url"] == "http://127.0.0.1:2/mcp"
     assert entry["headers"] == {"Authorization": "Bearer secret-token"}
-
-
-def test_the_launcher_parses_its_three_modes_and_demands_the_database_file(monkeypatch, tmp_path):
-    assert _embedded_db.parse(["-m", "uvicorn", "app.main:app", "--port", "1"]) == (
-        "module", "uvicorn", ["app.main:app", "--port", "1"])
-    assert _embedded_db.parse(["-c", "print(1)", "arg"]) == ("code", "print(1)", ["arg"])
-    assert _embedded_db.parse(["scripts/x.py", "create-user"]) == ("script", "scripts/x.py", ["create-user"])
-    for bad in ([], ["-m"], ["-X", "dev"]):
-        with pytest.raises(SystemExit):
-            _embedded_db.parse(bad)
-
-    monkeypatch.delenv(_embedded_db.SERVER_ENV, raising=False)
-    monkeypatch.delenv(_embedded_db.DB_FILE_ENV, raising=False)
-    with pytest.raises(SystemExit, match=_embedded_db.DB_FILE_ENV):
-        _embedded_db.db_file()
-    monkeypatch.setenv(_embedded_db.DB_FILE_ENV, "relative.db")
-    with pytest.raises(SystemExit, match=_embedded_db.DB_FILE_ENV):
-        _embedded_db.db_file()
-    monkeypatch.setenv(_embedded_db.DB_FILE_ENV, str(tmp_path / "x.db"))
-    assert _embedded_db.db_file() == str(tmp_path / "x.db")
-    monkeypatch.setenv(_embedded_db.SERVER_ENV, "http://127.0.0.1:8088")
-    with pytest.raises(SystemExit, match=_embedded_db.SERVER_ENV):
-        _embedded_db.db_file()
-
-
-def test_start_harness_without_a_launcher_keeps_its_argv():
-    """`launcher=None` is the default every existing caller relies on (PRD-023 STORY-020)."""
-    import inspect
-
-    parameters = inspect.signature(_live.start_harness.__wrapped__).parameters
-    assert list(parameters) == ["cwd", "env", "launcher"] and parameters["launcher"].default is None

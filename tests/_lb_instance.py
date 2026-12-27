@@ -77,7 +77,7 @@ def breaker_open() -> dict:
         database._BREAKER_FAILURE_THRESHOLD,
         database._BREAKER_OPEN_SECONDS,
         clock=lambda: 0.0,
-        probe=database._probe_fresh_client,
+        probe=database._probe_fresh_connection,
         on_transition=database._count_breaker_open,
     )
     database._storage_breaker.force_open(database._BREAKER_OPEN_SECONDS)

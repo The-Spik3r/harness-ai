@@ -1,6 +1,6 @@
 """PRD-018 STORY-013: the `chaos` marker is opt-in, like `e2e` and `benchmark`.
 
-The chaos tests restart the shared libSQL dev server, so the everyday run and CI must
+The chaos tests restart the test PostgreSQL server, so the everyday run and CI must
 never start them. These run in a `pytester` child that loads a copy of the real
 `tests/conftest.py`, the way `tests/test_e2e_marker.py` checks `e2e`. The child test
 bodies reach no storage, so the endpoint is a dead port and Docker is not needed.
@@ -41,7 +41,7 @@ def test_plain():
 
 def _run(pytester, monkeypatch, *args):
     monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
-    monkeypatch.setenv("HARNESS_TEST_LIBSQL_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HARNESS_TEST_DATABASE_URL", "postgresql://postgres:x@127.0.0.1:9/harness_test")
     pytester.makeconftest((_REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8"))
     pytester.makepyfile(test_child=_CHILD)
     return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-rs", *args)
@@ -67,7 +67,7 @@ def test_run_e2e_does_not_unskip_chaos(pytester, monkeypatch):
 
 def test_the_marker_is_registered(pytester, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
-    monkeypatch.setenv("HARNESS_TEST_LIBSQL_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HARNESS_TEST_DATABASE_URL", "postgresql://postgres:x@127.0.0.1:9/harness_test")
     pytester.makeconftest((_REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8"))
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "--markers")
     result.stdout.fnmatch_lines(["@pytest.mark.chaos: real-fault test*--run-chaos"])

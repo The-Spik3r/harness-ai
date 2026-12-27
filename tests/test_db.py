@@ -7,11 +7,12 @@ import dataclasses
 import inspect
 import json
 import re
-import sqlite3
 import threading
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 
+import psycopg
 import pytest
 
 from app.config import settings
@@ -54,6 +55,7 @@ from app.db.errors import (
     IntegrityError,
     MissingRelationError,
     StorageError,
+    StorageUnavailableError,
 )
 from app.db.models import (
     AUDIT_LOGS_ADDED_COLUMNS,
@@ -71,20 +73,20 @@ from app.db.models import (
     StoredMessage,
     User,
 )
+from tests.db_catalog import index_names, indexes, table_info, table_names
 
 
 def test_init_db_creates_table(temp_db):
     init_db()  # calling twice must not raise or duplicate the schema
 
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='audit_logs'"
-        ).fetchone()
-    assert row is not None
+        row = "audit_logs" in table_names(conn)
+    assert row
 
 
 def test_added_columns_declaring_not_null_also_declare_a_default():
-    """SQLite rejects ALTER TABLE ... ADD COLUMN NOT NULL without a DEFAULT.
+    """PostgreSQL rejects ALTER TABLE ... ADD COLUMN NOT NULL without a DEFAULT when the
+    table has rows.
 
     A violation only surfaces against a database that predates the column, so it
     passes every fresh-database test and breaks on exactly the deployments the
@@ -95,7 +97,7 @@ def test_added_columns_declaring_not_null_also_declare_a_default():
         if "NOT NULL" in declaration:
             assert "DEFAULT" in declaration, (
                 f"{name}: NOT NULL requires a DEFAULT -- "
-                f"SQLite rejects ADD COLUMN NOT NULL without one"
+                f"PostgreSQL rejects ADD COLUMN NOT NULL without one"
             )
             assert "DEFAULT NULL" not in declaration, (
                 f"{name}: DEFAULT NULL does not satisfy NOT NULL"
@@ -117,13 +119,13 @@ def test_add_missing_columns_applies_any_declared_column(uninitialized_db, monke
     # setitem, not setattr: app/db/database.py binds this dict by name at import,
     # so both modules share one object and only in-place mutation is visible.
     monkeypatch.setitem(
-        AUDIT_LOGS_ADDED_COLUMNS, "synthetic_flag", "INTEGER NOT NULL DEFAULT 7"
+        AUDIT_LOGS_ADDED_COLUMNS, "synthetic_flag", "BIGINT NOT NULL DEFAULT 7"
     )
 
     init_db()
 
     with get_connection() as conn:
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        columns = {row["name"] for row in table_info(conn, "audit_logs")}
         row = conn.execute(
             "SELECT synthetic_flag FROM audit_logs WHERE id = 1"
         ).fetchone()
@@ -139,11 +141,11 @@ def test_init_db_issues_no_alter_when_schema_is_current(temp_db, monkeypatch):
 
     Since PRD-008 STORY-003 it carries a second claim, because the same
     recording gives it for free: the whole schema is built on **one**
-    connection. `init_db()` opens exactly one `_session()`, so one transaction
+    connection. `init_db()` opens exactly one transaction, so one transaction
     either lands every table or none of them -- and a boot that could commit
     `users` and fail before `chat_messages` is precisely the half-built schema
     the single block exists to rule out. Counting connections is what makes a
-    second `with _session()` fail here rather than pass review.
+    second `with get_connection()` fail here rather than pass review.
     """
     statements: list[str] = []
     connections: list[object] = []
@@ -152,13 +154,9 @@ def test_init_db_issues_no_alter_when_schema_is_current(temp_db, monkeypatch):
     class _RecordingConnection:
         """Records the SQL passed through, and delegates everything else.
 
-        PRD-007 STORY-006 replaced `sqlite3`'s `set_trace_callback` with this:
-        the libSQL connection has no tracing hook (its whole surface is
-        close/commit/cursor/execute/executemany/executescript/in_transaction/
-        isolation_level/rollback/sync). The claim below is unchanged; only the
-        instrument moved, onto the same proxy idiom
+        The same proxy idiom
         `test_find_user_by_token_hash_raises_when_the_failure_is_not_a_missing_table`
-        already uses.
+        uses.
         """
 
         def __init__(self, conn):
@@ -175,6 +173,9 @@ def test_init_db_issues_no_alter_when_schema_is_current(temp_db, monkeypatch):
             statements.append(sql)
             return self._conn.execute(sql, *parameters)
 
+        def allow(self, seconds):
+            self._conn.allow(seconds)
+
     def _record_connection():
         proxy = _RecordingConnection(real_get_connection())
         connections.append(proxy)
@@ -187,15 +188,22 @@ def test_init_db_issues_no_alter_when_schema_is_current(temp_db, monkeypatch):
     assert statements, "the proxy captured nothing -- the patch did not take"
     assert not any("ALTER" in sql.upper() for sql in statements), statements
 
-    # One `_session()` for the whole schema (PRD-008 STORY-003). `SELECT 1` is
+    # One transaction for the whole schema (PRD-008 STORY-003). `SELECT 1` is
     # check_database_reachable()'s own connection, so two is the correct total
     # and three would mean the bootstrap block was split.
     assert len(connections) == 2, [type(c).__name__ for c in connections]
     assert statements.count("SELECT 1") == 1, statements
 
+    # A `CREATE ... IF NOT EXISTS` that has nothing to do still locks: an index's takes
+    # a lock that blocks every write to its table, on every start of every instance.
+    assert not any("CREATE" in sql.upper() for sql in statements), statements
+
     # Imported, not spelled out: the DDL is app/db/models.py's to define, and a
     # statement that stops being issued must fail here rather than leave this
     # test quietly passing on a schema init_db() no longer builds.
+    with real_get_connection() as conn:
+        conn.execute("DROP TABLE audit_logs, chat_sessions, chat_messages")
+    init_db()
     for ddl in (
         CREATE_AUDIT_LOGS_DEDUP_INDEX,  # PRD-009 STORY-002
         CREATE_CHAT_SESSIONS_TABLE,
@@ -223,7 +231,7 @@ def _create_pre_pii_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -232,16 +240,16 @@ def _create_pre_pii_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT
         )
         """
     )
     legacy.execute(
-        "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, ?, ?)",
+        "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, %s, %s)",
         ("2026-07-04T10:30:00Z", "juan@empresa.com", "abc123"),
     )
     legacy.commit()
@@ -260,7 +268,7 @@ def test_init_db_migrates_pre_pii_database(uninitialized_db, db_connect):
     init_db()
 
     with get_connection() as conn:
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        columns = {row["name"] for row in table_info(conn, "audit_logs")}
     assert {"pii_detected_input", "pii_detected_output", "pii_entities"} <= columns
 
     # The pre-existing row survives and takes the column defaults.
@@ -293,7 +301,7 @@ def _create_pre_rbac_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -302,19 +310,19 @@ def _create_pre_rbac_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT
         )
         """
     )
     legacy.execute(
-        "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (?, ?, ?)",
+        "INSERT INTO audit_logs (timestamp, user_id, prompt_hash) VALUES (%s, %s, %s)",
         ("2026-08-20T09:00:00Z", "ana@empresa.com", "xyz789"),
     )
     legacy.commit()
@@ -342,7 +350,7 @@ def _create_pre_chat_sessions_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -351,13 +359,13 @@ def _create_pre_chat_sessions_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             role TEXT,
             denied_permission TEXT
@@ -366,7 +374,7 @@ def _create_pre_chat_sessions_database(connect, url) -> None:
     )
     legacy.execute(
         "INSERT INTO audit_logs (timestamp, user_id, prompt_hash, role) "
-        "VALUES (?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s)",
         ("2026-09-01T09:00:00Z", "carla@empresa.com", "pre008", "user"),
     )
     legacy.commit()
@@ -386,7 +394,7 @@ def _create_pre_dedup_key_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -395,13 +403,13 @@ def _create_pre_dedup_key_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             role TEXT,
             denied_permission TEXT,
@@ -411,7 +419,7 @@ def _create_pre_dedup_key_database(connect, url) -> None:
     )
     legacy.execute(
         "INSERT INTO audit_logs (timestamp, user_id, prompt_hash, role, session_id) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s)",
         (
             "2026-09-15T09:00:00Z",
             "carla@empresa.com",
@@ -445,16 +453,16 @@ def _create_pre_history_trimmed_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE chat_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             session_id TEXT NOT NULL,
             kind TEXT NOT NULL,
             content TEXT NOT NULL,
             created_at TEXT NOT NULL,
             prompt TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            audit_id INTEGER,
-            pii_redacted INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            audit_id BIGINT,
+            pii_redacted BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             pattern TEXT,
             required_permission TEXT,
@@ -465,7 +473,7 @@ def _create_pre_history_trimmed_database(connect, url) -> None:
     )
     legacy.execute(
         "INSERT INTO chat_sessions "
-        "(session_id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        "(session_id, user_id, title, created_at, updated_at) VALUES (%s, %s, %s, %s, %s)",
         (
             _PRE_010_SESSION_ID,
             "carla@empresa.com",
@@ -477,7 +485,7 @@ def _create_pre_history_trimmed_database(connect, url) -> None:
     legacy.execute(
         "INSERT INTO chat_messages "
         "(session_id, kind, content, created_at, model_used, tokens_used) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s)",
         (
             _PRE_010_SESSION_ID,
             "assistant",
@@ -513,7 +521,7 @@ def _create_pre_user_limits_database(connect, url) -> None:
             user_id TEXT PRIMARY KEY NOT NULL,
             role TEXT NOT NULL,
             token_hash TEXT NOT NULL,
-            active INTEGER NOT NULL DEFAULT 1,
+            active BIGINT NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL
         )
         """
@@ -523,12 +531,12 @@ def _create_pre_user_limits_database(connect, url) -> None:
     )
     legacy.execute(
         "INSERT INTO users (user_id, role, token_hash, active, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s)",
         ("dana", "user", "hash-dana", 1, "2026-10-01T09:00:00Z"),
     )
     legacy.execute(
         "INSERT INTO users (user_id, role, token_hash, active, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s)",
         ("eli", "admin", "hash-eli", 0, "2026-10-02T09:00:00Z"),
     )
     legacy.commit()
@@ -551,7 +559,7 @@ def _create_pre_pattern_role_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -560,13 +568,13 @@ def _create_pre_pattern_role_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             role TEXT,
             denied_permission TEXT,
@@ -579,7 +587,7 @@ def _create_pre_pattern_role_database(connect, url) -> None:
     legacy.execute(
         "INSERT INTO audit_logs "
         "(timestamp, user_id, prompt_hash, suspicious_pattern, session_id, dedup_key) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s)",
         (
             "2026-09-20T09:00:00Z",
             "carla@empresa.com",
@@ -606,7 +614,7 @@ def _create_pre_profile_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -615,13 +623,13 @@ def _create_pre_profile_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             role TEXT,
             denied_permission TEXT,
@@ -637,7 +645,7 @@ def _create_pre_profile_database(connect, url) -> None:
         "INSERT INTO audit_logs "
         "(timestamp, user_id, prompt_hash, suspicious_pattern, session_id, dedup_key, "
         "pattern_role, pattern_action) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
         (
             "2026-09-24T09:00:00Z",
             "carla@empresa.com",
@@ -668,7 +676,7 @@ def _create_pre_prd013_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -677,13 +685,13 @@ def _create_pre_prd013_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             role TEXT,
             denied_permission TEXT,
@@ -700,7 +708,7 @@ def _create_pre_prd013_database(connect, url) -> None:
         "INSERT INTO audit_logs "
         "(timestamp, user_id, prompt_hash, model_used, tokens_used, session_id, "
         "dedup_key, profile) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
         (
             "2026-10-01T09:00:00Z",
             "carla@empresa.com",
@@ -715,7 +723,7 @@ def _create_pre_prd013_database(connect, url) -> None:
     legacy.execute(
         "INSERT INTO audit_logs "
         "(timestamp, user_id, prompt_hash, was_duplicate_blocked, dedup_key, profile) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s)",
         ("2026-10-01T09:05:00Z", "carla@empresa.com", "pre013", 1, "k-pre013", "chat"),
     )
     legacy.commit()
@@ -731,7 +739,7 @@ def test_init_db_migrates_pre_rbac_database(uninitialized_db, db_connect):
     init_db()
 
     with get_connection() as conn:
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        columns = {row["name"] for row in table_info(conn, "audit_logs")}
     assert {"role", "denied_permission"} <= columns
 
     assert count_audit_logs() == 1
@@ -754,7 +762,7 @@ def test_init_db_migrates_pre_rbac_database(uninitialized_db, db_connect):
 
 def test_init_db_migration_is_idempotent_across_repeated_calls(uninitialized_db, db_connect):
     """Reflex calls init_db() on every hot reload; a second ADD COLUMN for an
-    existing column raises sqlite3.OperationalError: duplicate column name."""
+    existing column would refuse the boot."""
     _create_pre_pii_database(db_connect, uninitialized_db)
 
     init_db()
@@ -763,7 +771,7 @@ def test_init_db_migration_is_idempotent_across_repeated_calls(uninitialized_db,
 
     with get_connection() as conn:
         columns = [
-            row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")
+            row["name"] for row in table_info(conn, "audit_logs")
         ]
 
     assert {"pii_detected_input", "pii_detected_output", "pii_entities"} <= set(columns)
@@ -1047,7 +1055,7 @@ def test_get_audit_log_missing_id_returns_none(temp_db):
 
 def test_schema_has_no_ip_or_location_column(temp_db):
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
 
     expected = {
         "id",
@@ -1730,8 +1738,7 @@ class _RecordingConnection:
     """Counts the statements that reach the database, and delegates the rest.
 
     The same proxy idiom `test_init_db_issues_no_alter_when_schema_is_current`
-    uses: the libSQL connection has no tracing hook, so the instrument is a
-    wrapper rather than `set_trace_callback`.
+    uses.
     """
 
     def __init__(self, conn, statements):
@@ -1748,6 +1755,9 @@ class _RecordingConnection:
     def execute(self, sql, *parameters):
         self._statements.append(sql)
         return self._conn.execute(sql, *parameters)
+
+    def allow(self, seconds):
+        self._conn.allow(seconds)
 
     def cursor(self):
         return self._conn.cursor()
@@ -1768,8 +1778,8 @@ def test_summary_snapshot_agrees_with_the_individual_reads(temp_db):
     """AC 5. Every figure identical to the function it replaces a call to.
 
     `rows` is compared as a whole ordered list of AuditLog objects, not a
-    field subset: the batched path carries them through `json_object`, where
-    the INTEGER columns arrive as 0/1 and would quietly stop being bools.
+    field subset: the batched path carries them through `json_agg`, where
+    the BIGINT columns arrive as 0/1 and would quietly stop being bools.
     """
     _seed_summary_fixture()
 
@@ -2004,21 +2014,19 @@ def test_count_audit_logs_still_scopes_by_user(temp_db):
 
 def test_init_db_creates_users_table(temp_db):
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
-        ).fetchone()
-    assert row is not None
+        row = "users" in table_names(conn)
+    assert row
 
 
 def test_users_schema_matches_expected_columns(temp_db):
     """Pins the identity schema, including the explicit NOT NULL on user_id.
 
-    Outside INTEGER PRIMARY KEY, SQLite lets a PRIMARY KEY column hold NULL --
-    and more than one row of them -- so dropping that NOT NULL would silently
+    PostgreSQL implies it for a primary key, and the declaration says it anyway:
+    in the libSQL schema this replaced, dropping that NOT NULL would silently
     allow nameless users in the table that answers "who is this".
     """
     with get_connection() as conn:
-        info = list(conn.execute("PRAGMA table_info(users)"))
+        info = table_info(conn, "users")
 
     columns = {row["name"]: row for row in info}
     assert set(columns) == {
@@ -2048,11 +2056,8 @@ def test_users_schema_matches_expected_columns(temp_db):
 
 def test_init_db_creates_users_token_hash_index(temp_db):
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='index' AND name='idx_users_token_hash'"
-        ).fetchone()
-    assert row is not None
+        row = "idx_users_token_hash" in index_names(conn)
+    assert row
 
 
 def test_init_db_is_idempotent_for_users_table(temp_db):
@@ -2066,11 +2071,8 @@ def test_init_db_is_idempotent_for_users_table(temp_db):
 
     assert count_active_users() == 1
     with get_connection() as conn:
-        index = conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='index' AND name='idx_users_token_hash'"
-        ).fetchone()
-    assert index is not None
+        index = "idx_users_token_hash" in index_names(conn)
+    assert index
 
 
 def test_init_db_adds_users_table_to_pre_rbac_database(uninitialized_db, db_connect):
@@ -2086,10 +2088,7 @@ def test_init_db_adds_users_table_to_pre_rbac_database(uninitialized_db, db_conn
     init_db()
 
     with get_connection() as conn:
-        tables = {
-            row["name"]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
+        tables = table_names(conn)
     assert {"audit_logs", "users"} <= tables
     assert count_active_users() == 0
 
@@ -2101,13 +2100,13 @@ def test_init_db_adds_users_table_to_pre_rbac_database(uninitialized_db, db_conn
 # ---------------------------------------------------------------------------
 # Transcript schema (PRD-008 STORY-002)
 #
-# These assert the DDL **constants**, not PRAGMA table_info, and that is not an
+# These assert the DDL **constants**, not the catalog, and that is not an
 # oversight: STORY-002 declares the schema and STORY-003 is what teaches
 # init_db() to execute it, so there is no chat_sessions table to interrogate
-# yet. STORY-003 owns the PRAGMA assertions; these own the declarations, and
+# yet. STORY-003 owns the catalog assertions; these own the declarations, and
 # they keep holding afterwards.
 #
-# STORY-003 has since landed: its PRAGMA half is the section headed
+# STORY-003 has since landed: its catalog half is the section headed
 # "Transcript schema, as built (PRD-008 STORY-003)" below.
 # ---------------------------------------------------------------------------
 
@@ -2147,13 +2146,13 @@ def test_chat_table_ddl_declares_if_not_exists(ddl):
 
 
 def test_chat_sessions_key_columns_declare_not_null_explicitly():
-    """Outside INTEGER PRIMARY KEY, SQLite lets a PRIMARY KEY column hold NULL
-    -- and more than one row of them -- so dropping the explicit NOT NULL would
+    """PostgreSQL implies it for a primary key, and the declaration says it anyway:
+    in the libSQL schema this replaced, dropping the explicit NOT NULL would
     silently allow unowned, unaddressable conversations. Same reasoning as
     test_users_schema_matches_expected_columns, one table over.
     """
-    assert "session_id TEXT PRIMARY KEY NOT NULL" in CREATE_CHAT_SESSIONS_TABLE
-    assert "user_id TEXT NOT NULL" in CREATE_CHAT_SESSIONS_TABLE
+    assert 'session_id TEXT COLLATE "C" PRIMARY KEY' in CREATE_CHAT_SESSIONS_TABLE
+    assert 'user_id TEXT COLLATE "C" NOT NULL' in CREATE_CHAT_SESSIONS_TABLE
     assert _declared_columns(CREATE_CHAT_SESSIONS_TABLE) == [
         "session_id",
         "user_id",
@@ -2167,7 +2166,7 @@ def test_chat_messages_ddl_orders_by_an_autoincrement_key():
     """PRD Section 6, Ordering: messages are read ORDER BY id ASC and never by
     timestamp, because a TEXT timestamp ties arbitrarily when two rows share a
     second. The key is the order, so it has to be an autoincrement one."""
-    assert "id INTEGER PRIMARY KEY AUTOINCREMENT" in CREATE_CHAT_MESSAGES_TABLE
+    assert "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY" in CREATE_CHAT_MESSAGES_TABLE
 
 
 @pytest.mark.parametrize("field", _RESTORABLE_MESSAGE_FIELDS)
@@ -2180,13 +2179,13 @@ def test_chat_messages_ddl_carries_every_restorable_chat_message_field(field):
 
 def test_chat_messages_ddl_requires_the_columns_every_bubble_has():
     for column in ("session_id", "kind", "content", "created_at"):
-        assert f"{column} TEXT NOT NULL" in CREATE_CHAT_MESSAGES_TABLE
+        assert f'{column} TEXT COLLATE "C" NOT NULL' in CREATE_CHAT_MESSAGES_TABLE
 
 
 def test_chat_messages_pii_redacted_follows_the_boolean_convention():
-    """audit_logs stores booleans as INTEGER NOT NULL DEFAULT 0 throughout;
+    """audit_logs stores booleans as BIGINT NOT NULL DEFAULT 0 throughout;
     one table storing them differently is how a truthiness bug gets in."""
-    assert "pii_redacted INTEGER NOT NULL DEFAULT 0" in CREATE_CHAT_MESSAGES_TABLE
+    assert "pii_redacted BIGINT NOT NULL DEFAULT 0" in CREATE_CHAT_MESSAGES_TABLE
 
 
 @pytest.mark.parametrize(
@@ -2206,10 +2205,9 @@ def test_chat_messages_ddl_stores_no_humanized_duplicate_copy(field):
 
 
 def test_chat_messages_declares_no_foreign_key():
-    """SQLite enforces foreign keys only under PRAGMA foreign_keys=ON per
-    connection, and the shared libSQL client gives no place to guarantee that on
-    every path. A declared-but-unenforced constraint reads as a guarantee it is
-    not; delete_chat_session()'s single transaction is the enforcement."""
+    """Data migrated from the libSQL schema may hold messages without a session, which a
+    constraint would refuse. `append_chat_message()`'s row lock and
+    `delete_chat_session()`'s order are the enforcement."""
     assert "REFERENCES" not in CREATE_CHAT_MESSAGES_TABLE.upper()
     assert "FOREIGN KEY" not in CREATE_CHAT_MESSAGES_TABLE.upper()
 
@@ -2246,7 +2244,7 @@ def test_audit_logs_added_columns_carries_a_nullable_session_id():
     Declared in both places, like every other migrated column: the mapping
     upgrades an old database, the CREATE is what a fresh one is built to.
     """
-    assert AUDIT_LOGS_ADDED_COLUMNS["session_id"] == "TEXT"
+    assert AUDIT_LOGS_ADDED_COLUMNS["session_id"] == 'TEXT COLLATE "C"'
     assert "session_id TEXT" in CREATE_AUDIT_LOGS_TABLE
 
 
@@ -2257,7 +2255,7 @@ def test_audit_logs_added_columns_carries_a_nullable_dedup_key():
 
     Declared in both places, like session_id above.
     """
-    assert AUDIT_LOGS_ADDED_COLUMNS["dedup_key"] == "TEXT"
+    assert AUDIT_LOGS_ADDED_COLUMNS["dedup_key"] == 'TEXT COLLATE "C"'
     assert "dedup_key TEXT" in CREATE_AUDIT_LOGS_TABLE
 
 
@@ -2347,13 +2345,13 @@ def test_chat_messages_added_columns_carries_a_nullable_history_trimmed():
     """PRD-010 STORY-010. Nullable with no default, and the distinction is the
     feature: NULL is "written before this PRD" and 0 is "this send dropped
     nothing", so a restored transcript can tell a pre-feature row from a send
-    that trimmed nothing. INTEGER NOT NULL DEFAULT 0 would report both as the
+    that trimmed nothing. BIGINT NOT NULL DEFAULT 0 would report both as the
     second, which is a footer that lies about what was sent.
 
     Declared in both places, like every migrated column on audit_logs above.
     """
-    assert CHAT_MESSAGES_ADDED_COLUMNS == {"history_trimmed": "INTEGER"}
-    assert "history_trimmed INTEGER" in CREATE_CHAT_MESSAGES_TABLE
+    assert CHAT_MESSAGES_ADDED_COLUMNS == {"history_trimmed": "BIGINT"}
+    assert "history_trimmed BIGINT" in CREATE_CHAT_MESSAGES_TABLE
     assert "NOT NULL" not in CHAT_MESSAGES_ADDED_COLUMNS["history_trimmed"].upper()
     assert "DEFAULT" not in CHAT_MESSAGES_ADDED_COLUMNS["history_trimmed"].upper()
 
@@ -2371,7 +2369,7 @@ def test_chat_messages_added_columns_declaring_not_null_also_declare_a_default()
     """The twin of test_added_columns_declaring_not_null_also_declare_a_default.
 
     Vacuous today -- the mapping holds one nullable column -- and written for
-    the entry after it: SQLite rejects ADD COLUMN NOT NULL without a DEFAULT,
+    the entry after it: PostgreSQL rejects ADD COLUMN NOT NULL without a DEFAULT,
     and the violation surfaces only against a database that predates the column,
     so it passes every fresh-database test and breaks on exactly the deployments
     the migration exists to serve.
@@ -2381,7 +2379,7 @@ def test_chat_messages_added_columns_declaring_not_null_also_declare_a_default()
         if "NOT NULL" in declaration:
             assert "DEFAULT" in declaration, (
                 f"{name}: NOT NULL requires a DEFAULT -- "
-                f"SQLite rejects ADD COLUMN NOT NULL without one"
+                f"PostgreSQL rejects ADD COLUMN NOT NULL without one"
             )
             assert "DEFAULT NULL" not in declaration, (
                 f"{name}: DEFAULT NULL does not satisfy NOT NULL"
@@ -2397,11 +2395,11 @@ def test_users_added_columns_carries_two_nullable_limits():
     Declared in both places, like every migrated column on the other two tables.
     """
     assert USERS_ADDED_COLUMNS == {
-        "token_budget_daily": "INTEGER",
-        "requests_per_minute": "INTEGER",
+        "token_budget_daily": "BIGINT",
+        "requests_per_minute": "BIGINT",
     }
     for name, ddl in USERS_ADDED_COLUMNS.items():
-        assert f"{name} INTEGER" in CREATE_USERS_TABLE
+        assert f"{name} BIGINT" in CREATE_USERS_TABLE
         assert "NOT NULL" not in ddl.upper()
         assert "DEFAULT" not in ddl.upper()
 
@@ -2424,7 +2422,7 @@ def test_users_added_columns_declaring_not_null_also_declare_a_default():
         if "NOT NULL" in declaration:
             assert "DEFAULT" in declaration, (
                 f"{name}: NOT NULL requires a DEFAULT -- "
-                f"SQLite rejects ADD COLUMN NOT NULL without one"
+                f"PostgreSQL rejects ADD COLUMN NOT NULL without one"
             )
             assert "DEFAULT NULL" not in declaration, (
                 f"{name}: DEFAULT NULL does not satisfy NOT NULL"
@@ -2499,27 +2497,14 @@ _CHAT_TABLES = ("chat_sessions", "chat_messages")
 _CHAT_INDEXES = ("idx_chat_sessions_user_updated", "idx_chat_messages_session_id")
 
 
-def _table_names(conn) -> set:
-    return {
-        row["name"]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        )
-    }
-
-
 def _column_names(conn, table) -> list:
-    return [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+    return [row["name"] for row in table_info(conn, table)]
 
 
 @pytest.mark.parametrize("table", _CHAT_TABLES)
 def test_init_db_creates_the_chat_tables(temp_db, table):
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-    assert row is not None
+        assert table in table_names(conn)
 
 
 @pytest.mark.parametrize("index", _CHAT_INDEXES)
@@ -2528,23 +2513,11 @@ def test_init_db_creates_the_chat_indexes(temp_db, index):
     the rail's read and the transcript's read are the only two access paths the
     PRD has, and these are them."""
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='index' AND name=?", (index,)
-        ).fetchone()
-    assert row is not None
+        assert index in index_names(conn)
 
 
 def _dedup_index_rows(conn) -> list:
-    return [
-        row
-        for row in conn.execute("PRAGMA index_list(audit_logs)")
-        if row["name"] == "idx_audit_logs_dedup"
-    ]
-
-
-def _index_columns(conn, index) -> list:
-    rows = sorted(conn.execute(f"PRAGMA index_info({index})"), key=lambda r: r["seqno"])
-    return [row["name"] for row in rows]
+    return [row for name, row in indexes(conn, "audit_logs").items() if name == "idx_audit_logs_dedup"]
 
 
 def test_init_db_creates_the_dedup_index_with_its_columns_in_order(temp_db):
@@ -2553,16 +2526,15 @@ def test_init_db_creates_the_dedup_index_with_its_columns_in_order(temp_db):
     reordering is a regression even though every column is still present."""
     with get_connection() as conn:
         rows = _dedup_index_rows(conn)
-        columns = _index_columns(conn, "idx_audit_logs_dedup")
 
     assert len(rows) == 1, rows
     assert rows[0]["unique"] == 0
-    assert columns == ["user_id", "dedup_key", "timestamp"]
+    assert rows[0]["columns"] == ["user_id", "dedup_key", "timestamp"]
 
 
 def test_init_db_adds_a_nullable_dedup_key_column(temp_db):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info["dedup_key"]["type"] == "TEXT"
     assert info["dedup_key"]["notnull"] == 0
@@ -2571,7 +2543,7 @@ def test_init_db_adds_a_nullable_dedup_key_column(temp_db):
 
 _DEDUP_LOOKUP_SQL = (
     "SELECT timestamp FROM audit_logs "
-    "WHERE user_id = ? AND dedup_key = ? AND timestamp >= ? "
+    "WHERE user_id = %s AND dedup_key = %s AND timestamp >= %s "
     "AND success = 1 AND was_duplicate_blocked = 0 "
     "AND denied_permission IS NULL "
     # PRD-011 STORY-009 (plan D-E): a pattern flag row is not a prior query.
@@ -2602,16 +2574,18 @@ def test_dedup_lookup_shape_uses_the_dedup_index(temp_db):
     )
 
     with get_connection() as conn:
+        # On a table this small a scan is cheaper; the question is whether the index can serve.
+        conn.execute("SET LOCAL enable_seqscan = off")
         plan = " ".join(
-            row["detail"]
+            row[0]
             for row in conn.execute(
-                "EXPLAIN QUERY PLAN " + _DEDUP_LOOKUP_SQL,
+                "EXPLAIN " + _DEDUP_LOOKUP_SQL,
                 ("ana@empresa.com", "k", "2026-09-15T09:00:00Z"),
             )
         )
 
     assert "idx_audit_logs_dedup" in plan, plan
-    assert "SCAN" not in plan.upper(), plan
+    assert "Seq Scan" not in plan, plan
     assert (
         database.find_duplicate_timestamp("ana@empresa.com", "k", "2026-09-15T09:00:00Z")
         == "2026-09-16T09:00:00Z"
@@ -2659,9 +2633,10 @@ def test_mark_audit_log_failed_unknown_id_is_a_no_op_and_storage_errors_are_type
     assert count_audit_logs() == 0
 
     def broken():
-        raise ValueError("Hrana: `api error`: boom")
+        raise psycopg.OperationalError("boom")
 
-    monkeypatch.setattr(database, "get_connection", broken)
+    database._renew_pool()
+    monkeypatch.setattr(database, "_open_connection", broken)
     with pytest.raises(StorageError):
         database.mark_audit_log_failed(1, "action audit failed")
 
@@ -2679,8 +2654,8 @@ def test_audit_logs_added_columns_carries_nullable_pattern_role_and_action():
     (test_added_columns_declaring_not_null_also_declare_a_default) does not
     bite here. Declared in both places, like every other migrated column.
     """
-    assert AUDIT_LOGS_ADDED_COLUMNS["pattern_role"] == "TEXT"
-    assert AUDIT_LOGS_ADDED_COLUMNS["pattern_action"] == "TEXT"
+    assert AUDIT_LOGS_ADDED_COLUMNS["pattern_role"] == 'TEXT COLLATE "C"'
+    assert AUDIT_LOGS_ADDED_COLUMNS["pattern_action"] == 'TEXT COLLATE "C"'
     assert "pattern_role TEXT" in CREATE_AUDIT_LOGS_TABLE
     assert "pattern_action TEXT" in CREATE_AUDIT_LOGS_TABLE
 
@@ -2688,7 +2663,7 @@ def test_audit_logs_added_columns_carries_nullable_pattern_role_and_action():
 @pytest.mark.parametrize("column", ["pattern_role", "pattern_action"])
 def test_init_db_adds_nullable_pattern_role_and_action_columns(temp_db, column):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info[column]["type"] == "TEXT"
     assert info[column]["notnull"] == 0
@@ -2874,13 +2849,13 @@ def test_duplicate_lookup_ignores_a_usage_limit_row(temp_db, limit_exceeded, is_
 def test_audit_logs_added_columns_carries_nullable_profile():
     """AC 1: nullable with no default, like dedup_key, and declared in both
     places, like every other migrated column."""
-    assert AUDIT_LOGS_ADDED_COLUMNS["profile"] == "TEXT"
+    assert AUDIT_LOGS_ADDED_COLUMNS["profile"] == 'TEXT COLLATE "C"'
     assert "profile TEXT" in CREATE_AUDIT_LOGS_TABLE
 
 
 def test_init_db_adds_a_nullable_profile_column(temp_db):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info["profile"]["type"] == "TEXT"
     assert info["profile"]["notnull"] == 0
@@ -2999,14 +2974,14 @@ def test_audit_log_carries_profile_without_breaking_construction():
 #: read from AUDIT_LOGS_ADDED_COLUMNS: it is what that mapping is checked
 #: against.
 _PRD013_COLUMNS = {
-    "ingress": "TEXT",
-    "message_count": "INTEGER",
-    "input_tokens": "INTEGER",
-    "output_tokens": "INTEGER",
-    "streamed": "INTEGER NOT NULL DEFAULT 0",
-    "has_tool_calls": "INTEGER NOT NULL DEFAULT 0",
-    "conversation_key": "TEXT",
-    "limit_exceeded": "TEXT",
+    "ingress": 'TEXT COLLATE "C"',
+    "message_count": "BIGINT",
+    "input_tokens": "BIGINT",
+    "output_tokens": "BIGINT",
+    "streamed": "BIGINT NOT NULL DEFAULT 0",
+    "has_tool_calls": "BIGINT NOT NULL DEFAULT 0",
+    "conversation_key": 'TEXT COLLATE "C"',
+    "limit_exceeded": 'TEXT COLLATE "C"',
 }
 _PRD013_FLAGS = tuple(n for n, ddl in _PRD013_COLUMNS.items() if "NOT NULL" in ddl)
 _PRD013_NULLABLE = tuple(n for n in _PRD013_COLUMNS if n not in _PRD013_FLAGS)
@@ -3069,7 +3044,7 @@ def test_the_prd013_columns_are_declared_last_and_in_order():
 @pytest.mark.parametrize("name", list(_PRD013_COLUMNS))
 def test_init_db_creates_each_prd013_column_with_its_shape(temp_db, name):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info[name]["type"] == _PRD013_COLUMNS[name].split()[0]
     if name in _PRD013_FLAGS:
@@ -3093,36 +3068,36 @@ def test_init_db_migrates_a_pre_prd013_database(uninitialized_db, db_connect, mo
     # it is ALTERed in last; test_init_db_migrates_a_pre_prd015_database is
     # where it is the only one in flight.
     assert [sql for sql in statements if "ADD COLUMN" in sql.upper()] == [
-        f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
+        f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD013_COLUMNS.items()
     ] + [
-        "ALTER TABLE audit_logs ADD COLUMN ignored_params TEXT",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS ignored_params TEXT COLLATE "C"',
         # PRD-018 STORY-004 (D4): write_id follows ignored_params. This database
         # has no action_decisions, so its CREATE builds the column in: no ALTER.
-        "ALTER TABLE audit_logs ADD COLUMN write_id TEXT",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE "C"',
         # PRD-020 STORY-006 (D13): the five provider columns follow write_id.
-        "ALTER TABLE audit_logs ADD COLUMN provider TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN upstream_model TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN provider_trust TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN pii_input_relaxed INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN usage_estimated INTEGER NOT NULL DEFAULT 0",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS provider TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS upstream_model TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS provider_trust TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS pii_input_relaxed BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS usage_estimated BIGINT NOT NULL DEFAULT 0",
         # PRD-021 STORY-009 (F7, D14, D17): the four delivery columns follow usage_estimated.
-        "ALTER TABLE audit_logs ADD COLUMN streamed_realtime INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN reasoning_shown INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN stream_redaction_divergence INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN completion_id TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS streamed_realtime BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_shown BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_redaction_divergence BIGINT NOT NULL DEFAULT 0",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS completion_id TEXT COLLATE "C"',
         # PRD-022 STORY-003 (F8, D10): the seven audit columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN request_id TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN attempt INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN route_model TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN fallback_reason TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN skipped_providers TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN cache_read_tokens INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN cache_write_tokens INTEGER",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS attempt BIGINT",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS route_model TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS fallback_reason TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS skipped_providers TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT",
         # PRD-024 STORY-004 (D4): the three semantic_* columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_outcome TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_match_id BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_similarity DOUBLE PRECISION",
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
     # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
@@ -3183,7 +3158,7 @@ def test_prd013_fields_default_when_not_supplied(temp_db):
 
     with get_connection() as conn:
         raw = conn.execute(
-            "SELECT streamed, has_tool_calls FROM audit_logs WHERE id = ?", (new_id,)
+            "SELECT streamed, has_tool_calls FROM audit_logs WHERE id = %s", (new_id,)
         ).fetchone()
     assert (raw["streamed"], raw["has_tool_calls"]) == (0, 0)
 
@@ -3244,7 +3219,7 @@ def test_prd013_fields_survive_the_batched_read(temp_db):
         raw = conn.execute(database._SUMMARY_SQL, (100, 5, 5, 5, 5)).fetchone()  # PRD-022 STORY-015: fifth `?`
     entries = {entry["id"]: entry for entry in json.loads(raw["rows"])}
     assert all(set(_PRD013_COLUMNS) <= set(entry) for entry in entries.values())
-    # json_object hands the flags back as integers, which is what makes the
+    # json_agg hands the flags back as integers, which is what makes the
     # mapper's bool() load-bearing on this path.
     assert [(entries[i]["streamed"], entries[i]["has_tool_calls"]) for i in ids] == [
         (1, 0),
@@ -3312,7 +3287,7 @@ def _create_pre_prd015_database(connect, url) -> None:
     legacy.execute(
         """
         CREATE TABLE audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             timestamp TEXT NOT NULL,
             user_id TEXT NOT NULL,
             device TEXT,
@@ -3321,13 +3296,13 @@ def _create_pre_prd015_database(connect, url) -> None:
             response_hash TEXT,
             response_preview TEXT,
             model_used TEXT,
-            tokens_used INTEGER,
-            was_duplicate_blocked INTEGER NOT NULL DEFAULT 0,
+            tokens_used BIGINT,
+            was_duplicate_blocked BIGINT NOT NULL DEFAULT 0,
             suspicious_pattern TEXT,
-            success INTEGER NOT NULL DEFAULT 1,
+            success BIGINT NOT NULL DEFAULT 1,
             error_message TEXT,
-            pii_detected_input INTEGER NOT NULL DEFAULT 0,
-            pii_detected_output INTEGER NOT NULL DEFAULT 0,
+            pii_detected_input BIGINT NOT NULL DEFAULT 0,
+            pii_detected_output BIGINT NOT NULL DEFAULT 0,
             pii_entities TEXT,
             role TEXT,
             denied_permission TEXT,
@@ -3337,11 +3312,11 @@ def _create_pre_prd015_database(connect, url) -> None:
             pattern_action TEXT,
             profile TEXT,
             ingress TEXT,
-            message_count INTEGER,
-            input_tokens INTEGER,
-            output_tokens INTEGER,
-            streamed INTEGER NOT NULL DEFAULT 0,
-            has_tool_calls INTEGER NOT NULL DEFAULT 0,
+            message_count BIGINT,
+            input_tokens BIGINT,
+            output_tokens BIGINT,
+            streamed BIGINT NOT NULL DEFAULT 0,
+            has_tool_calls BIGINT NOT NULL DEFAULT 0,
             conversation_key TEXT,
             limit_exceeded TEXT
         )
@@ -3351,7 +3326,7 @@ def _create_pre_prd015_database(connect, url) -> None:
     legacy.execute(
         "INSERT INTO audit_logs "
         "(timestamp, user_id, prompt_hash, tokens_used, dedup_key, profile, ingress) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
         ("2026-10-21T09:00:00Z", "ana@empresa.com", "pre015", 42, "k-pre015", "chat", "query"),
     )
     legacy.commit()
@@ -3361,7 +3336,7 @@ def _create_pre_prd015_database(connect, url) -> None:
 def test_audit_logs_declares_ignored_params_in_both_places_last():
     """The mapping converges an old database, the CREATE builds a fresh one,
     and both declare it the same way, after every earlier column."""
-    assert AUDIT_LOGS_ADDED_COLUMNS["ignored_params"] == "TEXT"
+    assert AUDIT_LOGS_ADDED_COLUMNS["ignored_params"] == 'TEXT COLLATE "C"'
     assert "ignored_params TEXT" in CREATE_AUDIT_LOGS_TABLE
     # PRD-018 STORY-004 (D4): write_id now follows ignored_params in both places.
     # PRD-020 STORY-006 (D13): the five provider columns follow write_id.
@@ -3374,7 +3349,7 @@ def test_audit_logs_declares_ignored_params_in_both_places_last():
 
 def test_init_db_creates_ignored_params_as_nullable_text(temp_db):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info["ignored_params"]["type"] == "TEXT"
     assert info["ignored_params"]["notnull"] == 0
@@ -3390,32 +3365,32 @@ def test_init_db_migrates_a_pre_prd015_database(uninitialized_db, db_connect, mo
     init_db()
 
     assert [sql for sql in statements if "ADD COLUMN" in sql.upper()] == [
-        "ALTER TABLE audit_logs ADD COLUMN ignored_params TEXT",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS ignored_params TEXT COLLATE "C"',
         # PRD-018 STORY-004 (D4): write_id is missing from this database too.
-        "ALTER TABLE audit_logs ADD COLUMN write_id TEXT",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS write_id TEXT COLLATE "C"',
         # PRD-020 STORY-006 (D13): the five provider columns follow write_id.
-        "ALTER TABLE audit_logs ADD COLUMN provider TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN upstream_model TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN provider_trust TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN pii_input_relaxed INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN usage_estimated INTEGER NOT NULL DEFAULT 0",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS provider TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS upstream_model TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS provider_trust TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS pii_input_relaxed BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS usage_estimated BIGINT NOT NULL DEFAULT 0",
         # PRD-021 STORY-009 (F7, D14, D17): the four delivery columns follow usage_estimated.
-        "ALTER TABLE audit_logs ADD COLUMN streamed_realtime INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN reasoning_shown INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN stream_redaction_divergence INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE audit_logs ADD COLUMN completion_id TEXT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS streamed_realtime BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS reasoning_shown BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS stream_redaction_divergence BIGINT NOT NULL DEFAULT 0",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS completion_id TEXT COLLATE "C"',
         # PRD-022 STORY-003 (F8, D10): the seven audit columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN request_id TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN attempt INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN route_model TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN fallback_reason TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN skipped_providers TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN cache_read_tokens INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN cache_write_tokens INTEGER",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS attempt BIGINT",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS route_model TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS fallback_reason TEXT COLLATE "C"',
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS skipped_providers TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT",
         # PRD-024 STORY-004 (D4): the three semantic_* columns follow it.
-        "ALTER TABLE audit_logs ADD COLUMN semantic_outcome TEXT",
-        "ALTER TABLE audit_logs ADD COLUMN semantic_match_id INTEGER",
-        "ALTER TABLE audit_logs ADD COLUMN semantic_similarity REAL",
+        'ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_outcome TEXT COLLATE "C"',
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_match_id BIGINT",
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS semantic_similarity DOUBLE PRECISION",
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
     # DELETE (purge or sweep); it is not a backfill, so it is exempt here.
@@ -3490,13 +3465,13 @@ def test_summary_snapshot_carries_ignored_params(temp_db):
 def test_chat_sessions_table_matches_its_ddl(temp_db):
     """Pins the built table, including the explicit NOT NULL on session_id.
 
-    Outside INTEGER PRIMARY KEY, SQLite lets a PRIMARY KEY column hold NULL --
-    and more than one row of them -- so dropping that NOT NULL would silently
+    PostgreSQL implies it for a primary key, and the declaration says it anyway:
+    in the libSQL schema this replaced, dropping that NOT NULL would silently
     allow unowned, unaddressable conversations. Same assertion shape as
     test_users_schema_matches_expected_columns, one table over.
     """
     with get_connection() as conn:
-        info = list(conn.execute("PRAGMA table_info(chat_sessions)"))
+        info = table_info(conn, "chat_sessions")
 
     columns = {row["name"]: row for row in info}
     assert set(columns) == {
@@ -3524,7 +3499,7 @@ def test_chat_messages_table_matches_its_ddl(temp_db):
     would drift the first time a column is added at either end.
     """
     with get_connection() as conn:
-        info = list(conn.execute("PRAGMA table_info(chat_messages)"))
+        info = table_info(conn, "chat_messages")
 
     assert [row["name"] for row in info] == _declared_columns(
         CREATE_CHAT_MESSAGES_TABLE
@@ -3547,10 +3522,10 @@ def test_init_db_adds_a_nullable_history_trimmed_column(temp_db):
     """
     with get_connection() as conn:
         info = {
-            row["name"]: row for row in conn.execute("PRAGMA table_info(chat_messages)")
+            row["name"]: row for row in table_info(conn, "chat_messages")
         }
 
-    assert info["history_trimmed"]["type"] == "INTEGER"
+    assert info["history_trimmed"]["type"] == "BIGINT"
     assert info["history_trimmed"]["notnull"] == 0
     assert info["history_trimmed"]["dflt_value"] is None
 
@@ -3580,17 +3555,14 @@ def test_init_db_is_idempotent_for_the_chat_tables(temp_db):
     init_db()
 
     with get_connection() as conn:
-        tables = _table_names(conn)
-        indexes = {
-            row["name"]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
-        }
+        tables = table_names(conn)
+        built = index_names(conn)
         for table in _CHAT_TABLES:
             columns = _column_names(conn, table)
             assert len(columns) == len(set(columns)), f"{table}: a column added twice"
 
     assert set(_CHAT_TABLES) <= tables
-    assert set(_CHAT_INDEXES) <= indexes
+    assert set(_CHAT_INDEXES) <= built
 
 
 def test_init_db_adds_the_chat_tables_to_a_pre_chat_database(
@@ -3606,7 +3578,7 @@ def test_init_db_adds_the_chat_tables_to_a_pre_chat_database(
     init_db()
 
     with get_connection() as conn:
-        tables = _table_names(conn)
+        tables = table_names(conn)
     assert {"audit_logs", "users", "chat_sessions", "chat_messages"} <= tables
 
     # The legacy audit row is untouched by the new tables.
@@ -3674,7 +3646,7 @@ def test_init_db_migrates_a_pre_dedup_key_database(uninitialized_db, db_connect)
     with get_connection() as conn:
         assert "dedup_key" in _column_names(conn, "audit_logs")
         assert len(_dedup_index_rows(conn)) == 1
-        assert _index_columns(conn, "idx_audit_logs_dedup") == [
+        assert indexes(conn, "audit_logs")["idx_audit_logs_dedup"]["columns"] == [
             "user_id",
             "dedup_key",
             "timestamp",
@@ -3743,9 +3715,9 @@ def test_init_db_adds_the_history_trimmed_column_after_creating_the_table(
     uninitialized_db, db_connect, monkeypatch
 ):
     """The story's ordering rule, pinned directly rather than only through its
-    symptom: CREATE_CHAT_MESSAGES_TABLE precedes the ALTER that adds
-    history_trimmed, on the one `_session()` connection that builds the whole
-    schema.
+    symptom: with `chat_messages` missing, the table is created and needs no ALTER;
+    with an old one there, only the ALTER is issued -- both on the one connection that
+    builds the whole schema.
 
     The mirror of test_init_db_creates_the_dedup_index_after_adding_the_column
     below, and the opposite ordering for the opposite reason: an index needs its
@@ -3772,13 +3744,13 @@ def test_init_db_adds_the_history_trimmed_column_after_creating_the_table(
     alter = [
         i
         for i, sql in enumerate(statements)
-        if "ALTER TABLE CHAT_MESSAGES ADD COLUMN HISTORY_TRIMMED"
+        if "ALTER TABLE CHAT_MESSAGES ADD COLUMN IF NOT EXISTS HISTORY_TRIMMED"
         in " ".join(sql.upper().split())
     ]
     assert len(alter) == 1, statements
-    assert CREATE_CHAT_MESSAGES_TABLE in statements, statements
-    assert statements.index(CREATE_CHAT_MESSAGES_TABLE) < alter[0], statements
-    # check_database_reachable()'s probe plus the one bootstrap `_session()`.
+    # The table is there: its CREATE would do nothing but take a lock.
+    assert CREATE_CHAT_MESSAGES_TABLE not in statements, statements
+    # check_database_reachable()'s probe plus the one bootstrap transaction.
     assert len(connections) == 2
 
 
@@ -3790,7 +3762,7 @@ def test_init_db_adds_no_history_trimmed_alter_to_a_fresh_database(
     On a database with no tables at all, CREATE_CHAT_MESSAGES_TABLE declares the
     column itself, so the pass that follows must find it and issue **nothing**.
     A pass placed before the CREATE would instead read "no columns" from a
-    PRAGMA against a table that does not exist -- indistinguishable from a table
+    catalog read of a table that does not exist -- indistinguishable from a table
     missing every column -- and ALTER a table that is not there, which fails
     every boot. This test is what makes that regression visible here rather than
     on first deployment.
@@ -3849,7 +3821,7 @@ def test_init_db_adds_the_user_limit_columns_after_creating_the_table(
     uninitialized_db, db_connect, monkeypatch
 ):
     """The ordering rule for the third pass, pinned directly:
-    CREATE_USERS_TABLE precedes both ALTERs, on the one bootstrap connection.
+    an existing `users` gets both ALTERs and no CREATE, on the one bootstrap connection.
     The same rule, for the same reason, as the chat_messages pass."""
     _create_pre_user_limits_database(db_connect, uninitialized_db)
     statements: list[str] = []
@@ -3876,9 +3848,8 @@ def test_init_db_adds_the_user_limit_columns_after_creating_the_table(
         if sql.startswith("ALTER TABLE USERS ADD COLUMN")
     ]
     assert len(alters) == 2, statements
-    assert CREATE_USERS_TABLE in statements, statements
-    assert statements.index(CREATE_USERS_TABLE) < alters[0], statements
-    # check_database_reachable()'s probe plus the one bootstrap `_session()`.
+    assert CREATE_USERS_TABLE not in statements, statements
+    # check_database_reachable()'s probe plus the one bootstrap transaction.
     assert len(connections) == 2
 
 
@@ -3976,7 +3947,7 @@ def test_init_db_creates_the_dedup_index_after_adding_the_column(
 ):
     """The story's ordering rule, pinned directly rather than only through its
     symptom: the ALTER that adds dedup_key precedes the index on it, on the one
-    `_session()` connection that builds the whole schema."""
+    connection that builds the whole schema."""
     _create_pre_dedup_key_database(db_connect, uninitialized_db)
     statements: list[str] = []
     connections: list[object] = []
@@ -3998,12 +3969,12 @@ def test_init_db_creates_the_dedup_index_after_adding_the_column(
     alter = [
         i
         for i, sql in enumerate(statements)
-        if "ALTER TABLE AUDIT_LOGS ADD COLUMN DEDUP_KEY" in " ".join(sql.upper().split())
+        if "ALTER TABLE AUDIT_LOGS ADD COLUMN IF NOT EXISTS DEDUP_KEY" in " ".join(sql.upper().split())
     ]
     assert len(alter) == 1, statements
     assert CREATE_AUDIT_LOGS_DEDUP_INDEX in statements, statements
     assert alter[0] < statements.index(CREATE_AUDIT_LOGS_DEDUP_INDEX), statements
-    # check_database_reachable()'s probe plus the one bootstrap `_session()`.
+    # check_database_reachable()'s probe plus the one bootstrap transaction.
     assert len(connections) == 2
     assert statements.count("SELECT 1") == 1, statements
 
@@ -4023,7 +3994,7 @@ def test_bootstrap_disabled_creates_no_chat_tables(database_url, monkeypatch):
     init_db()
 
     with get_connection() as conn:
-        assert _table_names(conn) == set()
+        assert table_names(conn) == set()
 
 
 def test_find_user_by_token_hash_returns_active_user(temp_db):
@@ -4067,8 +4038,7 @@ def test_find_user_by_token_hash_returns_none_when_users_table_does_not_exist(
 ):
     """PRD-007 STORY-002 characterization test.
 
-    Pins the `except sqlite3.OperationalError` arm at app/db/database.py:289:
-    a missing `users` table is folded into the same "no match" outcome as an
+    Pins the `except MissingRelationError` arm: a missing `users` table is folded into the same "no match" outcome as an
     unknown credential, rather than escaping to the caller.
 
     Asserted by return value, never by exception type -- STORY-004 replaces
@@ -4143,17 +4113,19 @@ def test_find_user_by_token_hash_uses_the_index(temp_db):
     insert_user(User(user_id="ana", role="user", token_hash="hash-ana"))
 
     with get_connection() as conn:
+        # On a table this small a scan is cheaper; the question is whether the index can serve.
+        conn.execute("SET LOCAL enable_seqscan = off")
         plan = " ".join(
-            row["detail"]
+            row[0]
             for row in conn.execute(
-                "EXPLAIN QUERY PLAN "
-                "SELECT * FROM users WHERE token_hash = ? AND active = 1",
+                "EXPLAIN "
+                "SELECT * FROM users WHERE token_hash = %s AND active = 1",
                 ("hash-ana",),
             )
         )
 
     assert "idx_users_token_hash" in plan, plan
-    assert "SCAN" not in plan.upper(), plan
+    assert "Seq Scan" not in plan, plan
 
 
 def test_insert_and_read_user_round_trip(temp_db):
@@ -4211,7 +4183,7 @@ def test_insert_user_rejects_duplicate_token_hash(temp_db):
 
 def test_no_driver_exception_escapes_app_db(temp_db):
     """PRD-007 STORY-004 AC2: every driver exception is translated at the
-    module boundary, so no caller ever sees a sqlite3 type."""
+    module boundary, so no caller ever sees a psycopg type."""
     with get_connection() as conn:
         conn.execute("DROP TABLE audit_logs")
 
@@ -4221,60 +4193,32 @@ def test_no_driver_exception_escapes_app_db(temp_db):
     raised = exc_info.value
     assert raised.relation == "audit_logs"
     # A subclass of the general failure on purpose: duplicate_checker catches
-    # StorageError and must keep catching a missing table, exactly as
-    # `except sqlite3.Error` did before the translation existed.
+    # StorageError and must keep catching a missing table.
     assert isinstance(raised, StorageError)
-    assert not isinstance(raised, sqlite3.Error)
+    assert not isinstance(raised, psycopg.Error)
+    assert raised.__cause__ is None and raised.__context__ is None
 
 
 def test_find_user_by_token_hash_raises_when_the_failure_is_not_a_missing_table(
-    temp_db, monkeypatch
+    temp_db, monkeypatch, request
 ):
     """The 401 arm is narrow by design (PRD-007 STORY-004, Design Note 3).
 
-    Before the translation it caught every sqlite3.OperationalError, so a locked
-    or unreadable database resolved as "no match" -- a real storage outage
-    reported as a bad credential. Only a missing `users` table folds into None
-    now; anything else must surface. The induced failure is the libSQL driver's
-    own shape since STORY-006, which is the point: the arm has to stay narrow
-    across a driver swap, not merely across a refactor.
-
-    Mirrors the connection-patching idiom at test_init_db_issues_no_alter... --
-    a proxy stands in for the connection so the failure is induced at execute
-    time rather than by writing a broken database to disk.
+    A database that cannot answer must not resolve as "no match": that is a real storage
+    outage reported as a bad credential. Only a missing `users` table folds into None;
+    anything else must surface. The failure here is a real one, a lock timeout.
     """
-
-    class _LockedConnection:
-        def __init__(self, conn):
-            self._conn = conn
-
-        def __enter__(self):
-            self._conn.__enter__()
-            return self
-
-        def __exit__(self, *exc_info):
-            return self._conn.__exit__(*exc_info)
-
-        def execute(self, *args, **kwargs):
-            # The driver's real failure shape, captured from the live endpoint by
-            # PRD-007 STORY-006: libSQL raises a bare `builtins.ValueError` whose
-            # message is Hrana-wrapped, and `_translated()` recognises it by that
-            # wrapper rather than by an exception type there is none of.
-            raise ValueError(
-                "Hrana: `stream error: `Error { message: \"SQLite error: database "
-                'is locked", code: "SQLITE_BUSY" }``'
-            )
-
-    real_get_connection = database.get_connection
-    monkeypatch.setattr(
-        database, "get_connection", lambda: _LockedConnection(real_get_connection())
-    )
+    monkeypatch.setattr(database, "_RETRY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(settings, "DB_STATEMENT_TIMEOUT_SECONDS", 0.2)
+    blocker = psycopg.connect(settings.DATABASE_URL)
+    blocker.execute("LOCK TABLE users")
+    request.addfinalizer(blocker.close)
 
     with pytest.raises(StorageError) as exc_info:
         find_user_by_token_hash("any-hash")
 
     assert not isinstance(exc_info.value, MissingRelationError)
-    assert "locked" in str(exc_info.value)
+    assert "statement timeout" in str(exc_info.value)
 
 
 def test_get_user_missing_returns_none(temp_db):
@@ -4305,356 +4249,131 @@ def test_set_user_token_hash_unknown_returns_false(temp_db):
     assert set_user_token_hash("ghost", "hash") is False
 
 
-# PRD-007 STORY-006: the shared client itself
+# The connection pool, against a real server. Its rules without one are in
+# tests/test_db_resilience_classify.py; the races it makes possible in
+# tests/test_db_concurrency.py.
 # ---------------------------------------------------------------------------
 
 
-def test_the_shared_client_is_reused_across_calls(temp_db):
-    """PRD-007 Section 6 Pattern 1. Against a remote endpoint every construction
-    is a TCP + TLS handshake, so a client built per call would make a single
-    admin console load pay ten of them. Asserted by identity, because "it is
-    reused" is the whole claim -- a correct-looking module that quietly rebuilds
-    passes every other test in this file."""
-    first = database._shared_client()
+def _backend_pid() -> int:
+    with get_connection() as conn:
+        return conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+
+
+def _terminate(pid: int) -> None:
+    """End a pooled connection from the server's side, as a restart or a failover does."""
+    with psycopg.connect(settings.DATABASE_URL, autocommit=True) as other:
+        other.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+
+
+def test_a_pooled_connection_is_reused_across_calls(temp_db):
+    """PRD-007 Section 6 Pattern 1: opening one costs several round trips and a process
+    on the server, so a call that opened its own would pay that every time."""
+    first = _backend_pid()
 
     count_audit_logs()
 
-    assert database._shared_client() is first
+    assert _backend_pid() == first
 
 
-def test_the_shared_client_is_rebuilt_when_the_database_url_changes(
-    temp_db, monkeypatch
+def test_the_pool_is_rebuilt_when_the_database_url_changes(temp_db, monkeypatch):
+    """Every fixture repoints `settings.DATABASE_URL`; a pool that ignored it would keep
+    serving the database it was first built for."""
+    first = database._shared_pool()
+
+    monkeypatch.setattr(settings, "DATABASE_URL", _UNREACHABLE_URL)
+
+    assert database._shared_pool() is not first
+
+
+def test_an_idle_connection_the_server_closed_is_replaced_before_it_is_used(
+    temp_db, monkeypatch, caplog
 ):
-    """The cache is keyed on the URL, and it has to be.
+    """PRD-008 STORY-024: past the idle gate the probe finds it, and no retry is spent."""
+    caplog.set_level("INFO", logger="app.db.database")
+    pid = _backend_pid()
+    monkeypatch.setattr(database, "_IDLE_PROBE_AFTER_SECONDS", 0.0)
+    _terminate(pid)
 
-    Every fixture in `tests/conftest.py` repoints `settings.DATABASE_URL` on the
-    constructed `Settings` instance. A client cached without regard to that
-    would keep serving the endpoint it was first built against -- so one test's
-    reads would come from another's database, and the whole suite would report
-    green while testing one thing.
-    """
-    first = database._shared_client()
-
-    monkeypatch.setattr(settings, "DATABASE_URL", "http://127.0.0.1:59999")
-
-    assert database._shared_client() is not first
+    assert _backend_pid() != pid  # `get_connection()` alone, which never retries
+    assert caplog.records == []
 
 
-# PRD-008 STORY-024: recovering a dead stream
-# ---------------------------------------------------------------------------
-#
-# The client above is cached for the life of the process, and the stream behind
-# it is server-side state the server expires when it goes quiet. Before this
-# story nothing ever set `_client = None`, so an idle process was a dead one:
-# the first request after the pause failed and so did every one after it.
-#
-# **None of this can be reached by waiting.** Every pytest run is a fresh
-# process that queries continuously, so the stream is never idle long enough to
-# expire -- which is exactly why the defect survived 1472 passing tests. The
-# dead stream is therefore simulated, and the one assertion that needs a wall
-# clock is the manual boot in the story's AC 9.
+def test_a_connection_closed_while_the_pool_is_busy_costs_one_retry(temp_db, caplog):
+    """Inside the idle gate there is no probe: the statement finds it and is run again."""
+    caplog.set_level("INFO", logger="app.db.database")
+    _terminate(_backend_pid())
 
-#: The idle-expiry message, captured verbatim from the live driver twice: the
-#: PRD-007 STORY-009 report and the PRD-008 STORY-014 report record the same
-#: text. Pinned as a literal for the reason `_MISSING_RELATION` is -- libSQL
-#: raises a bare ValueError, so message text is the only thing to branch on.
-_STREAM_EXPIRED_TEXT = (
-    "Hrana: `api error: `status=400 Bad Request, "
-    'body={"message":"The stream has expired due to inactivity",'
-    '"code":"STREAM_EXPIRED"}``'
-)
-
-#: The post-restart message, captured verbatim during STORY-024 by restarting
-#: the libSQL server under a live process. Worth noting that it is **not** shaped
-#: like the one above: the body is plain text, with no JSON and no `code` field
-#: to branch on even if this module wanted to -- which is the second reason the
-#: classifier reads message text. `libsql-server` raises it from
-#: `ProtocolError::BatonInvalid`, for a stream handle the server no longer has.
-_INVALID_BATON_TEXT = (
-    "Hrana: `api error: `status=400 Bad Request, "
-    "body=Received an invalid baton``"
-)
+    assert count_audit_logs() == 0
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert line.startswith("retry op=count_audit_logs class=dead_stream attempt=1")
 
 
-@pytest.fixture
-def _restore_client_cache():
-    """Drops all three pieces of client cache state after the test.
+def test_a_lost_connection_is_not_retried_below_the_unit_of_work(temp_db):
+    """PRD-018 D1: from inside a transaction a replay could repeat half of it."""
+    _terminate(_backend_pid())
 
-    Separate from `_restore_shared_client` below, which these tests could
-    otherwise have borrowed: the tests in this section stub `_client` outright
-    and force the idle gate open by rewinding `_client_used_at`, so a stale
-    timestamp left behind would make the *next* test probe, or decline to, for
-    reasons that have nothing to do with it.
-    """
-    yield
-    database._client = None
-    database._client_key = None
-    database._client_used_at = 0.0
+    with pytest.raises(StorageError) as raised:
+        with get_connection() as conn:
+            conn.execute("SELECT 1")
+    assert database._failure_of(raised.value) is database.FailureClass.DEAD_STREAM
+    assert count_audit_logs() == 0
 
 
-class _StandInClient:
-    """A client that fails its first `execute()` and delegates afterwards.
-
-    Everything but `execute` is delegated, so the object is a usable client for
-    `_Connection`'s `commit()` / `rollback()` as well -- the same
-    proxy-over-the-real-thing idiom as `_LockedConnection` and the recording
-    connections elsewhere in this file, one level lower down.
-    """
-
-    def __init__(self, real, message: str, failures: int = 1) -> None:
-        self._real = real
-        self._message = message
-        self._remaining = failures
-        self.statements: list = []
-
-    def execute(self, sql, *parameters):
-        self.statements.append(sql)
-        if self._remaining > 0:
-            self._remaining -= 1
-            raise ValueError(self._message)
-        return self._real.execute(sql, *parameters)
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-
-def _counting_connect(monkeypatch, result) -> list:
-    """Points `libsql.connect` at `result` and records every construction.
-
-    Construction count is the assertion these tests turn on: "the dead client
-    was discarded and a new one was built" is a claim about `libsql.connect`
-    being called, and "the reconnect happens at most once" is a claim about how
-    many times.
-    """
-    built: list = []
-
-    def _connect(url, auth_token=None):
-        built.append(url)
-        return result
-
-    monkeypatch.setattr(database.libsql, "connect", _connect)
-    return built
-
-
-def test_a_dead_stream_is_discarded_and_the_call_is_served(
-    temp_db, monkeypatch, _restore_client_cache
-):
-    """AC 1 and AC 4: the caller sees a result, not a StorageError.
-
-    The stand-in raises the captured expiry text on its first call and serves
-    the second, and `libsql.connect` hands the recovery that same object back --
-    so both of its arms are exercised by one call, and the construction counter
-    is what proves the dead client was actually discarded rather than retried
-    in place. Retrying in place cannot work: the baton the client holds is for a
-    stream the server has already dropped.
-    """
-    real = database._shared_client()
-    stand_in = _StandInClient(real, _STREAM_EXPIRED_TEXT)
-    database._client = stand_in
-    database._client_used_at = 0.0  # past the idle gate, so the probe fires
-    built = _counting_connect(monkeypatch, stand_in)
-
-    total = count_audit_logs()
-
-    assert total == 0
-    assert len(built) == 1
-    assert stand_in.statements[0] == "SELECT 1"
-    assert len(stand_in.statements) == 2
-
-
-def test_a_second_connection_failure_surfaces_rather_than_looping(
-    temp_db, monkeypatch, _restore_client_cache
-):
-    """AC 2. A database that is genuinely down must stay visible.
-
-    The replacement client is dead too, and the failure it raises has to reach
-    the caller as a `StorageError`. Asserting the construction count is what
-    makes a retry loop fail this test rather than hang it -- a loop would build
-    a third client, and a fourth.
-    """
-    real = database._shared_client()
-    dead = _StandInClient(real, _STREAM_EXPIRED_TEXT, failures=99)
-    database._client = dead
-    database._client_used_at = 0.0
-    built = _counting_connect(monkeypatch, dead)
-    monkeypatch.setattr(database, "_retry_sleep", lambda seconds: None)
-
-    with pytest.raises(StorageError) as exc_info:
-        count_audit_logs()
-
-    assert not isinstance(exc_info.value, (IntegrityError, MissingRelationError))
-    # PRD-018 D5: `count_audit_logs` is a READ unit, retried at most three times,
-    # each attempt on a freshly built client (one from the idle probe's
-    # replacement, two from `_unit_of_work`'s rebuilds after `_translated()`
-    # dropped the dead one). Still bounded, still a `StorageError`: the premise
-    # of "a down database stays visible" holds. This was `== 1` before the retry.
-    assert len(built) == database._RETRY_MAX_ATTEMPTS
-    assert database._client is None  # dropped, so the next call rebuilds
-
-
-@pytest.mark.parametrize(
-    "message, recognised",
-    [
-        (_STREAM_EXPIRED_TEXT, True),
-        (_INVALID_BATON_TEXT, True),
-        ("Received an invalid baton", True),
-        ('Hrana: `... "SQLite error: UNIQUE constraint failed: users.token_hash"', False),
-        ('Hrana: `... "SQLite error: no such table: users"', False),
-    ],
-)
-def test_the_captured_dead_stream_messages_are_told_from_statement_failures(
-    message, recognised
-):
-    """AC 5, and the negative half of AC 3.
-
-    The two messages this defect actually produces are recognised, and the two
-    the schema produces are not -- a classifier that could not tell them apart
-    would reconnect on a constraint violation, which is a write the database
-    correctly refused.
-    """
-    assert database._is_dead_stream(message) is recognised
-
-
-def test_a_constraint_violation_does_not_discard_the_client(
-    temp_db, _restore_client_cache
-):
-    """AC 3, against the real driver rather than a stand-in.
-
-    A duplicate `user_id` is the constraint this schema actually violates, so
-    the message is the driver's own and not a literal this file composed.
-    """
-    insert_user(User(user_id="ana", role="user", token_hash="h-ana"))
-    before = database._shared_client()
+def test_a_refused_statement_does_not_cost_the_connection(temp_db):
+    insert_user(User(user_id="ana", role="user", token_hash="h"))
+    pid = _backend_pid()
 
     with pytest.raises(IntegrityError):
-        insert_user(User(user_id="ana", role="user", token_hash="h-otro"))
-
-    assert database._client is before
-
-
-def test_a_missing_table_does_not_discard_the_client(
-    temp_db, monkeypatch, _restore_client_cache
-):
-    """AC 3's other half. `no such table` is a schema fault, not a dead stream."""
-    before = database._shared_client()
-
-    class _NoSuchTable:
-        def __init__(self, conn):
-            self._conn = conn
-
-        def __enter__(self):
-            self._conn.__enter__()
-            return self
-
-        def __exit__(self, *exc_info):
-            return self._conn.__exit__(*exc_info)
-
-        def execute(self, *args, **kwargs):
-            raise _driver_error("no such table: audit_logs")
-
-    _install(monkeypatch, _NoSuchTable)
-
+        insert_user(User(user_id="ana", role="user", token_hash="h2"))
+    with get_connection() as conn:
+        conn.execute("DROP TABLE audit_logs")
     with pytest.raises(MissingRelationError):
         count_audit_logs()
 
-    assert database._client is before
+    assert _backend_pid() == pid
 
 
-def test_a_dead_stream_mid_statement_invalidates_without_retrying(
-    temp_db, monkeypatch, _restore_client_cache
-):
-    """AC 6, which is the constraint the whole design is shaped around.
-
-    A stream can die after the probe has passed -- inside the transaction
-    `_session()` has already opened. `_translated()` may therefore *invalidate*
-    but must never *retry*: the caller's body has run, and replaying half a
-    transaction is a worse defect than the one this story fixes. So the count of
-    executes must be exactly one, the caller must still see a `StorageError`,
-    and the recovery must be deferred to the next call, which finds no cached
-    client and builds one.
-    """
-    executes: list = []
-
-    class _DyingStream:
-        def __init__(self, conn):
-            self._conn = conn
-
-        def __enter__(self):
-            self._conn.__enter__()
-            return self
-
-        def __exit__(self, *exc_info):
-            return self._conn.__exit__(*exc_info)
-
-        def execute(self, sql, *parameters):
-            executes.append(sql)
-            raise ValueError(_STREAM_EXPIRED_TEXT)
-
-    _install(monkeypatch, _DyingStream)
-
-    # PRD-018 D1: the no-retry contract belongs to `_translated()` / `_session()`,
-    # and that is what this pins, so it drives them directly. The public read now
-    # retries one level up, in `_unit_of_work`, which
-    # `tests/test_db_resilience_retry.py` covers.
-    with pytest.raises(StorageError):
-        with database._session() as conn:
-            conn.execute("SELECT COUNT(*) AS n FROM audit_logs")
-
-    assert executes == ["SELECT COUNT(*) AS n FROM audit_logs"]
-    assert database._client is None
-
-
-def test_many_threads_finding_the_stream_dead_together_build_one_client(
-    temp_db, monkeypatch, _restore_client_cache
-):
-    """The recovery must not undo STORY-006's central measurement.
-
-    Eight threads writing through a client *per thread* lost 169 of 200 writes
-    to `TRANSACTION_TIMEOUT`; one shared client lost none. A recovery that let
-    every thread that discovered the dead stream build its own replacement would
-    reconstruct that configuration at exactly the worst moment -- the first
-    burst of traffic after a quiet period, which is when the whole rebuild
-    happens. So the probe and the rebuild both run under `_client_lock`, and the
-    proof is arithmetic: eight threads, **one** construction.
-    """
-    real = database._shared_client()
-    stand_in = _StandInClient(real, _STREAM_EXPIRED_TEXT)
-    database._client = stand_in
-    database._client_used_at = 0.0
-    built = _counting_connect(monkeypatch, stand_in)
-
-    failures = _run_concurrently(8, count_audit_logs)
-
-    assert failures == []
-    assert len(built) == 1
-
-
-def test_a_busy_client_is_not_probed(temp_db, _restore_client_cache):
-    """The cost bound, made falsifiable.
-
-    The probe is gated on idle time precisely so an active process never pays
-    for it. Two reads issued back to back must put two statements on the wire
-    and nothing else -- if the gate were ever removed, or the threshold set to
-    zero, this test is what fails.
-    """
-    real = database._shared_client()
-    recorder = _StandInClient(real, _STREAM_EXPIRED_TEXT, failures=0)
-    database._client = recorder
-    database._client_used_at = time.monotonic()
-
+def test_a_busy_connection_is_not_probed(faulty_db):
+    """The probe is for a pause. On a busy path it would double the round trips."""
     count_audit_logs()
     count_audit_logs()
+    assert not [sql for op, sql in faulty_db.calls if sql == "SELECT 1" and op == "execute"][1:]
 
-    assert "SELECT 1" not in recorder.statements
-    assert len(recorder.statements) == 2
+
+def test_a_statement_that_runs_too_long_is_ended_by_the_server(temp_db, monkeypatch):
+    monkeypatch.setattr(settings, "DB_STATEMENT_TIMEOUT_SECONDS", 0.2)
+    pid = _backend_pid()
+    started = time.monotonic()
+
+    with pytest.raises(StorageError, match="57014") as raised:
+        with get_connection() as conn:
+            conn.execute("SELECT pg_sleep(5)")
+
+    assert time.monotonic() - started < 1.0
+    assert database._failure_of(raised.value) is database.FailureClass.ROLLED_BACK
+    assert _backend_pid() == pid  # and the connection survives it
+
+
+def test_a_full_pool_refuses_after_the_connect_timeout_and_names_the_setting(
+    temp_db, monkeypatch
+):
+    monkeypatch.setattr(settings, "DB_POOL_MAX_SIZE", 2)
+    monkeypatch.setattr(settings, "DB_CONNECT_TIMEOUT_SECONDS", 1)
+    with get_connection() as one, get_connection() as two:
+        one.execute("SELECT 1")
+        two.execute("SELECT 1")
+        with pytest.raises(StorageUnavailableError, match="DB_POOL_MAX_SIZE"):
+            count_audit_logs()
+    assert count_audit_logs() == 0
 
 
 # PRD-007 STORY-007: concurrent init_db()
 # ---------------------------------------------------------------------------
 #
 # The race is the read-then-ALTER pair in `_add_missing_columns()`: two
-# instances can both read a column as missing, and the loser's ALTER fails with
-# `duplicate column name`. Because init_db() runs at import time, the loser is a
+# instances could both read a column as missing, and the loser's ALTER would fail.
+# `init_db()` holds an advisory lock across the pair. Because init_db() runs at import time, the loser is a
 # container that will not boot.
 #
 # Four of the six tests below are *deterministic* -- they reproduce the loser's
@@ -4667,9 +4386,7 @@ def test_a_busy_client_is_not_probed(temp_db, _restore_client_cache):
 class _DelegatingConnection:
     """Base for the connection proxies below: passes everything through.
 
-    Same idiom as `_RecordingConnection` and `_LockedConnection` above, which
-    STORY-006 introduced because the libSQL connection has no
-    `set_trace_callback` equivalent to hook instead.
+    Same idiom as `_RecordingConnection` above.
     """
 
     def __init__(self, conn):
@@ -4685,6 +4402,9 @@ class _DelegatingConnection:
     def execute(self, sql, *parameters):
         return self._conn.execute(sql, *parameters)
 
+    def allow(self, seconds):
+        self._conn.allow(seconds)
+
 
 class _StaleReadConnection(_DelegatingConnection):
     """Reports `audit_logs` as having no columns; everything else is real."""
@@ -4696,19 +4416,28 @@ class _StaleReadConnection(_DelegatingConnection):
 
 
 class _GatedConnection(_DelegatingConnection):
-    """Holds the caller at `gate` once its PRAGMA table_info has returned."""
+    """Holds the first `init_db()` right after it read the columns, before it ALTERs,
+    until the other one is seen waiting for the schema lock."""
 
-    def __init__(self, conn, gate):
+    def __init__(self, conn, waited):
         super().__init__(conn)
-        self._gate = gate
+        self._waited = waited
 
     def execute(self, sql, *parameters):
         result = self._conn.execute(sql, *parameters)
-        if _is_table_info(sql):
-            # Materialise before waiting: the caller must already hold its stale
-            # view, and no cursor may stay open across the barrier.
-            result = result.fetchall()
-            self._gate.wait()
+        if _is_table_info(sql) and not self._waited.is_set():
+            deadline = time.monotonic() + 4
+            with psycopg.connect(settings.DATABASE_URL, autocommit=True) as watcher:
+                while time.monotonic() < deadline:
+                    blocked = watcher.execute(
+                        "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database"
+                        " WHERE d.datname = current_database()"
+                        "   AND l.locktype = 'advisory' AND NOT l.granted"
+                    ).fetchone()[0]
+                    if blocked:
+                        self._waited.set()
+                        break
+                    time.sleep(0.02)
         return result
 
 
@@ -4721,12 +4450,12 @@ class _FailingAlterConnection(_DelegatingConnection):
 
     def execute(self, sql, *parameters):
         if _is_add_column(sql):
-            raise _driver_error(self._message)
+            raise StorageError(self._message)
         return self._conn.execute(sql, *parameters)
 
 
 def _is_table_info(sql: str) -> bool:
-    return sql.strip().upper().startswith("PRAGMA TABLE_INFO")
+    return "FROM PG_ATTRIBUTE" in sql.upper()
 
 
 def _is_add_column(sql: str) -> bool:
@@ -4741,20 +4470,6 @@ def _install(monkeypatch, make_proxy) -> None:
     )
 
 
-def _driver_error(message: str) -> ValueError:
-    """The driver's real failure shape, captured from the live endpoint.
-
-    libSQL raises a bare `builtins.ValueError` whose message is Hrana-wrapped,
-    and `_translated()` recognises it by that wrapper rather than by an
-    exception type there is none of (STORY-001 3.5).
-    """
-    return ValueError(
-        'Hrana: `stream error: `Error { message: "SQLite error: '
-        + message
-        + '", code: "SQLITE_UNKNOWN" }`'
-    )
-
-
 def _run_concurrently(count, work):
     """Runs `work` in `count` threads released together, and returns failures.
 
@@ -4762,9 +4477,7 @@ def _run_concurrently(count, work):
     after another and the interleave under test would never occur.
 
     The workers reach the database through `database.get_connection()` like
-    everything else. STORY-006 measured a client per thread losing 169 of 200
-    writes to TRANSACTION_TIMEOUT, so a test that built its own client would be
-    testing a configuration the application does not use.
+    everything else.
     """
     start = threading.Barrier(count, timeout=30)
     failures: list = []
@@ -4794,16 +4507,16 @@ def test_add_missing_columns_treats_an_existing_column_as_success(
 
     This is the deterministic half of AC7. `temp_db` leaves the schema current,
     and the proxy reports `audit_logs` as having no columns at all -- the stale
-    read a loser gets when another instance ALTERs between its PRAGMA and its
-    own ALTER. All five ADD COLUMNs therefore fire against a table that already
-    has them, and every one of them fails. init_db() must still return.
+    read a loser would get if something else ALTERed between its read and its
+    own ALTER. Every ADD COLUMN therefore fires against a table that already
+    has it. init_db() must still return.
 
     The users-table assertion is not incidental: it proves the statements
-    *after* the swallowed failures still landed, i.e. that a converging instance
+    *after* them still landed, i.e. that a converging instance
     finishes its migration rather than committing a half-built schema.
 
     Since PRD-010 STORY-010 this covers **both** tables that migrate columns.
-    The proxy blanks every `PRAGMA table_info`, and `init_db()` now runs a pass
+    The proxy blanks every read of the columns, and `init_db()` now runs a pass
     over `chat_messages` too, so that ALTER also fires against a table that
     already has the column and must converge the same way.
     """
@@ -4813,11 +4526,9 @@ def test_add_missing_columns_treats_an_existing_column_as_success(
 
     monkeypatch.undo()
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
         chat_columns = _column_names(conn, "chat_messages")
-        users = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
-        ).fetchone()
+        users = "users" in table_names(conn)
 
     for name in AUDIT_LOGS_ADDED_COLUMNS:
         assert columns.count(name) == 1, f"{name} present {columns.count(name)} times"
@@ -4825,7 +4536,7 @@ def test_add_missing_columns_treats_an_existing_column_as_success(
         assert chat_columns.count(name) == 1, (
             f"{name} present {chat_columns.count(name)} times"
         )
-    assert users is not None, "the statements after the swallowed failures were lost"
+    assert users, "the statements after them were lost"
 
 
 def test_two_init_db_calls_interleaved_between_read_and_alter_both_succeed(
@@ -4833,28 +4544,24 @@ def test_two_init_db_calls_interleaved_between_read_and_alter_both_succeed(
 ):
     """The race itself, forced rather than hoped for -- the other half of AC7.
 
-    Both threads are held at a barrier *after* their PRAGMA returns and before
-    either ALTERs, so both are guaranteed to act on the same stale view. That is
-    precisely the interleave PRAGMA(A) -> PRAGMA(B) -> ALTER(A) -> ALTER(B) that
-    Section 6 Pattern 5 describes, and here it happens on every run.
+    One thread is held *after* it read the columns and before it ALTERs, until the
+    other is seen waiting for the lock. That is precisely where Section 6 Pattern 5's
+    interleave would happen, and here the second reads only after the first committed.
 
-    Two details that keep this safe. The barrier is released only after
-    `execute()` has returned, so no thread blocks while the driver holds
-    anything -- `_client_lock` guards client *construction*, never execution.
-    And the barrier carries a timeout, so a deadlock fails the test instead of
-    hanging the suite.
+    The wait is bounded, so a broken lock fails the test instead of hanging the suite.
     """
     _create_pre_pii_database(db_connect, uninitialized_db)
-    gate = threading.Barrier(2, timeout=30)
-    _install(monkeypatch, lambda conn: _GatedConnection(conn, gate))
+    waited = threading.Event()
+    _install(monkeypatch, lambda conn: _GatedConnection(conn, waited))
 
     failures = _run_concurrently(2, init_db)
 
     assert not failures, f"a concurrent init_db() raised: {failures}"
+    assert waited.is_set(), "the two calls never met"
 
     monkeypatch.undo()
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
 
     assert set(AUDIT_LOGS_ADDED_COLUMNS) <= set(columns)
     assert len(columns) == len(set(columns)), "a column was added twice"
@@ -4876,10 +4583,8 @@ def test_two_init_db_calls_racing_on_session_id_both_converge(
     columns would still be racing.
 
     Here it is the **only** column in flight: the fixture is `main`'s current
-    19-column shape, so both threads read a stale PRAGMA missing exactly one
-    column and both attempt `ADD COLUMN session_id`. One wins, one gets
-    `duplicate column name`, and `_is_duplicate_column()` is what turns the
-    loser's failure into convergence.
+    19-column shape, missing exactly one column, and
+    the second thread finds it there.
 
     `_add_missing_columns()` is unmodified by this story. This is evidence for
     an existing guarantee carrying a new column, not for new code -- which is
@@ -4890,16 +4595,17 @@ def test_two_init_db_calls_racing_on_session_id_both_converge(
     `test_two_init_db_calls_racing_on_dedup_key_both_converge` isolates the other.
     """
     _create_pre_chat_sessions_database(db_connect, uninitialized_db)
-    gate = threading.Barrier(2, timeout=30)
-    _install(monkeypatch, lambda conn: _GatedConnection(conn, gate))
+    waited = threading.Event()
+    _install(monkeypatch, lambda conn: _GatedConnection(conn, waited))
 
     failures = _run_concurrently(2, init_db)
 
     assert not failures, f"a concurrent init_db() raised: {failures}"
+    assert waited.is_set(), "the two calls never met"
 
     monkeypatch.undo()
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
 
     assert columns.count("session_id") == 1, columns
     assert set(AUDIT_LOGS_ADDED_COLUMNS) <= set(columns)
@@ -4915,25 +4621,23 @@ def test_two_init_db_calls_racing_on_dedup_key_both_converge(
     """PRD-009 STORY-002 AC 3, asserted the way the session_id race above is.
 
     The fixture is the pre-PRD-009 20-column shape, so `dedup_key` is the
-    **only** column in flight: both threads read a stale PRAGMA, both attempt
-    `ADD COLUMN dedup_key`, and `_is_duplicate_column()` turns the loser's
-    failure into convergence. Both then run `CREATE INDEX IF NOT EXISTS`, so the
-    single index afterwards shows that statement is race-safe too.
+    **only** column in flight, with its index.
 
     `_add_missing_columns()` is unmodified by this story -- evidence for an
     existing guarantee carrying a new column, not for new code.
     """
     _create_pre_dedup_key_database(db_connect, uninitialized_db)
-    gate = threading.Barrier(2, timeout=30)
-    _install(monkeypatch, lambda conn: _GatedConnection(conn, gate))
+    waited = threading.Event()
+    _install(monkeypatch, lambda conn: _GatedConnection(conn, waited))
 
     failures = _run_concurrently(2, init_db)
 
     assert not failures, f"a concurrent init_db() raised: {failures}"
+    assert waited.is_set(), "the two calls never met"
 
     monkeypatch.undo()
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
         index_rows = _dedup_index_rows(conn)
 
     assert columns.count("dedup_key") == 1, columns
@@ -4952,24 +4656,16 @@ def test_two_init_db_calls_racing_on_history_trimmed_both_converge(
 
     The fixture's chat_messages is the pre-PRD-010 15-column shape and its
     audit_logs is current, so `history_trimmed` is the **only** column in
-    flight: both threads read a stale PRAGMA, both attempt
-    `ADD COLUMN history_trimmed`, and `_is_duplicate_column()` turns the loser's
-    failure into convergence rather than a container that will not boot.
-
-    Each thread now crosses the reusable barrier three times, once per table,
-    because `_GatedConnection` gates on every `PRAGMA table_info` and
-    `init_db()` reads three (`users` joined in PRD-013 STORY-008). Both threads
-    run the identical path, so the cycles match; an asymmetric
-    one would raise `BrokenBarrierError` inside the 30 s timeout and fail this
-    test rather than hang the suite.
+    flight.
     """
     _create_pre_history_trimmed_database(db_connect, uninitialized_db)
-    gate = threading.Barrier(2, timeout=30)
-    _install(monkeypatch, lambda conn: _GatedConnection(conn, gate))
+    waited = threading.Event()
+    _install(monkeypatch, lambda conn: _GatedConnection(conn, waited))
 
     failures = _run_concurrently(2, init_db)
 
     assert not failures, f"a concurrent init_db() raised: {failures}"
+    assert waited.is_set(), "the two calls never met"
 
     monkeypatch.undo()
     with get_connection() as conn:
@@ -5010,12 +4706,10 @@ def test_add_missing_columns_propagates_a_failure_that_is_not_a_duplicate_column
 def test_add_missing_columns_propagates_a_duplicate_naming_a_different_column(
     uninitialized_db, db_connect, monkeypatch
 ):
-    """The predicate checks the column name, not merely the phrase.
+    """No failure of an ALTER is read as "somebody else added it".
 
-    A duplicate reported for a column we did not ask for means the statement
-    that failed was not the one we think it was. That is why
-    `_is_duplicate_column()` takes `name` at all, and this is the test that
-    keeps it from decaying into a substring match on "duplicate column name".
+    `IF NOT EXISTS` is what makes a present column fine; a duplicate that is reported
+    anyway means the statement that failed was not the one we think it was.
     """
     _create_pre_pii_database(db_connect, uninitialized_db)
     _install(
@@ -5034,15 +4728,9 @@ def test_add_missing_columns_propagates_a_duplicate_naming_a_different_column(
 def test_concurrent_init_db_on_an_empty_database_converges(database_url):
     """AC1: N instances booting together on an empty database all return.
 
-    Honest about what it proves, and measured rather than guessed: run against
-    the pre-STORY-007 `_add_missing_columns()` this test still passes. On an
-    *empty* database `CREATE TABLE IF NOT EXISTS` builds the current schema
-    outright, so no ALTER is ever needed and there is no race to lose. It is
-    therefore realism, not evidence -- which is the standard AC7 sets. The
-    deterministic proof is
-    `test_add_missing_columns_treats_an_existing_column_as_success` and
-    `test_two_init_db_calls_interleaved_between_read_and_alter_both_succeed`
-    above. This one is here because "the whole of init_db(), under real
+    Without the schema lock this fails: `CREATE TABLE IF NOT EXISTS` is not safe
+    against itself in PostgreSQL, and the losers die on a duplicate key in
+    `pg_type`. It is also here because "the whole of init_db(), under real
     concurrency, end to end" is a different claim from either of those, and it
     is the claim the PRD's Risk 3 mitigation names.
     """
@@ -5051,19 +4739,14 @@ def test_concurrent_init_db_on_an_empty_database_converges(database_url):
     assert not failures, f"a concurrent init_db() raised: {failures}"
 
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
-        users = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
-        ).fetchone()
-        index = conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='index' AND name='idx_users_token_hash'"
-        ).fetchone()
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
+        users = "users" in table_names(conn)
+        index = "idx_users_token_hash" in index_names(conn)
 
     assert set(AUDIT_LOGS_ADDED_COLUMNS) <= set(columns)
     assert len(columns) == len(set(columns)), "a column was added twice"
-    assert users is not None
-    assert index is not None
+    assert users
+    assert index
 
 
 def test_concurrent_init_db_on_a_partially_migrated_database_converges(
@@ -5084,7 +4767,7 @@ def test_concurrent_init_db_on_a_partially_migrated_database_converges(
     assert not failures, f"a concurrent init_db() raised: {failures}"
 
     with get_connection() as conn:
-        columns = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        columns = [row["name"] for row in table_info(conn, "audit_logs")]
 
     assert set(AUDIT_LOGS_ADDED_COLUMNS) <= set(columns)
     assert len(columns) == len(set(columns)), "a column was added twice"
@@ -5101,41 +4784,25 @@ def test_concurrent_init_db_on_a_partially_migrated_database_converges(
 #: A closed port on loopback. No DNS lookup and no route to wait on -- the
 #: connection is refused immediately, which is the unreachable case the guard is
 #: written against, at the lowest wall-clock cost available.
-_UNREACHABLE_URL = "http://127.0.0.1:1"
+_UNREACHABLE_URL = "postgresql://u:p@127.0.0.1:1/x"
 
 #: Stands in for a real credential the way `tests/test_config.py`'s sentinel
 #: does. If it ever reaches a failure message, PRD Section 9 has been broken.
-_TOKEN_SENTINEL = "s3cret-turso-token-value"
+_TOKEN_SENTINEL = "s3cret-database-password"
 
-#: The unreachable message the driver actually produces, recorded verbatim by
-#: STORY-006 (report, error-surface table). Note the absent `code:` field, which
-#: is why the classifier reads message text and not a code.
+#: What psycopg says when nobody listens.
 _REAL_UNREACHABLE_TEXT = (
-    "Hrana: `http error: error sending request for url "
-    "(http://127.0.0.1:1/v2/pipeline): client error (Connect): "
-    "tcp connect error: Connection refused (os error 111)`"
+    'connection failed: connection to server at "127.0.0.1", port 1 failed: Connection refused\n'
+    "\tIs the server running on that host and accepting TCP/IP connections?"
 )
-
-
-@pytest.fixture
-def _restore_shared_client():
-    """Drops the process-wide client after a test repoints DATABASE_URL.
-
-    `_shared_client()` keys on `(URL, token)` and rebuilds when either changes,
-    so this is belt and braces -- but a test that deliberately points the module
-    at a dead endpoint is the last place to rely on a cache invalidating itself.
-    """
-    yield
-    database._client = None
-    database._client_key = None
 
 
 @pytest.mark.parametrize(
     "url, must_not_contain",
     [
-        (f"libsql://db-org.turso.io?authToken={_TOKEN_SENTINEL}", _TOKEN_SENTINEL),
-        ("https://user:pw@db-org.turso.io/some/path", "pw"),
-        ("http://127.0.0.1:8080", "@"),
+        (f"postgresql://db.example.com/x?password={_TOKEN_SENTINEL}", _TOKEN_SENTINEL),
+        ("postgresql://user:pw@db.example.com/some_db", "pw"),
+        ("postgresql://127.0.0.1:5432", "@"),
     ],
 )
 def test_safe_endpoint_drops_query_userinfo_and_path(url, must_not_contain):
@@ -5144,50 +4811,67 @@ def test_safe_endpoint_drops_query_userinfo_and_path(url, must_not_contain):
 
     assert must_not_contain not in safe
     assert "?" not in safe and "@" not in safe
-    assert "db-org.turso.io" in safe or "127.0.0.1" in safe
+    assert "db.example.com" in safe or "127.0.0.1" in safe
 
 
 def test_safe_endpoint_keeps_the_port_so_the_message_identifies_the_database():
     """AC1 wants the endpoint named. A scheme alone would not tell two apart."""
-    assert database._safe_endpoint("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+    assert database._safe_endpoint("postgresql://127.0.0.1:5432/x") == "postgresql://127.0.0.1:5432"
 
 
 def test_safe_endpoint_degrades_rather_than_echoing_an_unparseable_url():
     assert "not a url at all" not in database._safe_endpoint("not a url at all")
 
 
-def test_redacted_removes_a_token_carried_in_driver_text(monkeypatch):
-    """Both forms: the query-string parameter and the configured value itself."""
-    monkeypatch.setattr(settings, "TURSO_AUTH_TOKEN", _TOKEN_SENTINEL)
-    message = (
-        f"Hrana: `http error: url (libsql://db.turso.io?authToken={_TOKEN_SENTINEL}) "
-        f"rejected the credential {_TOKEN_SENTINEL}`"
-    )
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"postgresql://u:{_TOKEN_SENTINEL}@db.example.com/x",
+        f"postgresql://u@db.example.com/x?password={_TOKEN_SENTINEL}",
+    ],
+)
+def test_redacted_removes_the_password_carried_in_driver_text(monkeypatch, url):
+    """Wherever the URL holds it: the user part or the query string."""
+    monkeypatch.setattr(settings, "DATABASE_URL", url)
 
-    scrubbed = database._redacted(message)
+    scrubbed = database._redacted(f"cannot use {url}: rejected {_TOKEN_SENTINEL}")
 
     assert _TOKEN_SENTINEL not in scrubbed
-    assert "authToken=***" in scrubbed
+    assert "***" in scrubbed
 
 
 @pytest.mark.parametrize(
-    "marker",
-    ["401", "Unauthorized", "authentication failed", "invalid token", "expired token"],
+    "text",
+    [
+        'FATAL:  password authentication failed for user "harness"',
+        "fe_sendauth: no password supplied",
+        'FATAL:  no pg_hba.conf entry for host "10.0.0.9", user "harness", no encryption',
+        'FATAL:  role "harness" is not permitted to log in',
+    ],
 )
-def test_classify_names_the_token_setting_for_an_auth_failure(marker):
+def test_classify_names_the_credential_for_an_auth_failure(text):
     """AC2: an operator sent to the credential, not to the network."""
-    error = database._classify_startup_failure(
-        ValueError(f"Hrana: `api error: {marker}`"), "libsql://db-org.turso.io"
-    )
+    error = database._classify_startup_failure(StorageError(text), "postgresql://db.example.com")
 
     assert isinstance(error, DatabaseAuthError)
-    assert "TURSO_AUTH_TOKEN" in str(error)
-    assert error.endpoint == "libsql://db-org.turso.io"
+    assert "user or password in DATABASE_URL" in str(error)
+    assert error.endpoint == "postgresql://db.example.com"
+
+
+def test_a_wrong_password_is_an_auth_failure_from_a_real_server(temp_db, monkeypatch):
+    parts = urlsplit(temp_db)
+    wrong = parts._replace(netloc=f"{parts.username}:{_TOKEN_SENTINEL}@{parts.hostname}:{parts.port}")
+    monkeypatch.setattr(settings, "DATABASE_URL", wrong.geturl())
+
+    with pytest.raises(DatabaseAuthError) as raised:
+        check_database_reachable()
+
+    assert _TOKEN_SENTINEL not in str(raised.value)
 
 
 @pytest.mark.parametrize(
     "message",
-    [_REAL_UNREACHABLE_TEXT, "Hrana: `something nobody has seen before`"],
+    [_REAL_UNREACHABLE_TEXT, "something nobody has seen before"],
 )
 def test_classify_falls_back_to_unreachable(message):
     """The real driver text, and an unrecognized failure.
@@ -5195,41 +4879,37 @@ def test_classify_falls_back_to_unreachable(message):
     The fallback direction is the assertion: an unclassifiable failure must not
     accuse a credential that may be perfectly good.
     """
-    error = database._classify_startup_failure(ValueError(message), "http://127.0.0.1:1")
+    error = database._classify_startup_failure(StorageError(message), "postgresql://127.0.0.1:1")
 
     assert isinstance(error, DatabaseUnreachableError)
     assert "DATABASE_URL" in str(error)
-    assert "http://127.0.0.1:1" in str(error)
+    assert "postgresql://127.0.0.1:1" in str(error)
 
 
-@pytest.mark.parametrize("marker", ["401 Unauthorized", "Connection refused"])
-def test_no_guard_message_ever_echoes_the_token(marker, monkeypatch):
-    """AC3 on both branches, with the token in all three places it can hide: the
-    setting, the URL the driver quotes back, and the driver's own text."""
-    monkeypatch.setattr(settings, "TURSO_AUTH_TOKEN", _TOKEN_SENTINEL)
-    url = f"libsql://db-org.turso.io?authToken={_TOKEN_SENTINEL}"
-    driver_text = f"Hrana: `http error: url ({url}) {marker} for {_TOKEN_SENTINEL}`"
+@pytest.mark.parametrize("marker", ["password authentication failed", "Connection refused"])
+def test_no_guard_message_ever_echoes_the_password(marker, monkeypatch):
+    """AC3 on both branches, with the password in the URL the driver quotes back and in
+    the driver's own text."""
+    url = f"postgresql://u:{_TOKEN_SENTINEL}@db.example.com/x"
+    monkeypatch.setattr(settings, "DATABASE_URL", url)
 
     error = database._classify_startup_failure(
-        ValueError(driver_text), database._safe_endpoint(url)
+        StorageError(f"connection to {url} failed: {marker} for {_TOKEN_SENTINEL}"),
+        database._safe_endpoint(url),
     )
 
     assert _TOKEN_SENTINEL not in str(error)
     assert _TOKEN_SENTINEL not in error.endpoint
 
 
-def test_init_db_fails_fast_against_an_unreachable_endpoint(
-    monkeypatch, _restore_shared_client
-):
+def test_init_db_fails_fast_against_an_unreachable_endpoint(monkeypatch):
     """AC1: the boot path raises rather than returning and failing later.
 
-    `http://` passes STORY-005's validator (it is the local-dev scheme), so what
+    The URL passes the configuration check, so what
     fails here is this story's guard and not the configuration check -- the
     exception type is the proof.
     """
     monkeypatch.setattr(settings, "DATABASE_URL", _UNREACHABLE_URL)
-    database._client = None
-    database._client_key = None
 
     with pytest.raises(DatabaseUnreachableError) as exc_info:
         init_db()
@@ -5299,9 +4979,7 @@ def test_guard_does_not_run_outside_init_db(temp_db, monkeypatch):
     assert count_audit_logs() == 1
 
 
-def test_bootstrap_disabled_skips_the_guard_and_the_schema(
-    monkeypatch, _restore_shared_client
-):
+def test_bootstrap_disabled_skips_the_guard_and_the_schema(monkeypatch):
     """The Docker builder stage's case: import the app with no database at all.
 
     PRD Section 11 requires the build to succeed without a reachable database,
@@ -5309,8 +4987,6 @@ def test_bootstrap_disabled_skips_the_guard_and_the_schema(
     """
     monkeypatch.setattr(settings, "DATABASE_URL", _UNREACHABLE_URL)
     monkeypatch.setattr(settings, "DB_BOOTSTRAP_ENABLED", False)
-    database._client = None
-    database._client_key = None
 
     init_db()  # must not raise, and must not have reached the network
 
@@ -5323,11 +4999,11 @@ def test_bootstrap_disabled_skips_the_guard_and_the_schema(
 #: literal, not read from AUDIT_LOGS_ADDED_COLUMNS: it is what that is checked
 #: against.
 _PRD020_COLUMNS = {
-    "provider": "TEXT",
-    "upstream_model": "TEXT",
-    "provider_trust": "TEXT",
-    "pii_input_relaxed": "INTEGER NOT NULL DEFAULT 0",
-    "usage_estimated": "INTEGER NOT NULL DEFAULT 0",
+    "provider": 'TEXT COLLATE "C"',
+    "upstream_model": 'TEXT COLLATE "C"',
+    "provider_trust": 'TEXT COLLATE "C"',
+    "pii_input_relaxed": "BIGINT NOT NULL DEFAULT 0",
+    "usage_estimated": "BIGINT NOT NULL DEFAULT 0",
 }
 _PRD020_FLAGS = ("pii_input_relaxed", "usage_estimated")
 _PRD020_ROW_A = {
@@ -5379,7 +5055,7 @@ def test_the_prd020_columns_are_declared_last_and_in_order():
 @pytest.mark.parametrize("name", list(_PRD020_COLUMNS))
 def test_init_db_creates_each_prd020_column_with_its_shape(temp_db, name):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info[name]["type"] == _PRD020_COLUMNS[name].split()[0]
     if name in _PRD020_FLAGS:
@@ -5404,7 +5080,7 @@ def test_init_db_converges_an_older_database_to_the_prd020_columns(
     # PRD-022 STORY-003 (D10): seven ALTERs follow the four, so [-9:-4] -> [-16:-11].
     # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-16:-11] -> [-19:-14].
     assert [s for s in statements if "ADD COLUMN" in s.upper()][-19:-14] == [
-        f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
+        f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD020_COLUMNS.items()
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
@@ -5484,10 +5160,10 @@ def test_prd020_fields_round_trip_on_both_read_shapes(temp_db):
 #: literal, like _PRD020_COLUMNS: it is what AUDIT_LOGS_ADDED_COLUMNS is
 #: checked against.
 _PRD021_COLUMNS = {
-    "streamed_realtime": "INTEGER NOT NULL DEFAULT 0",
-    "reasoning_shown": "INTEGER NOT NULL DEFAULT 0",
-    "stream_redaction_divergence": "INTEGER NOT NULL DEFAULT 0",
-    "completion_id": "TEXT",
+    "streamed_realtime": "BIGINT NOT NULL DEFAULT 0",
+    "reasoning_shown": "BIGINT NOT NULL DEFAULT 0",
+    "stream_redaction_divergence": "BIGINT NOT NULL DEFAULT 0",
+    "completion_id": 'TEXT COLLATE "C"',
 }
 _PRD021_FLAGS = ("streamed_realtime", "reasoning_shown", "stream_redaction_divergence")
 _PRD021_ROW_A = {
@@ -5537,7 +5213,7 @@ def test_the_prd021_columns_are_declared_last_and_in_order():
 @pytest.mark.parametrize("name", list(_PRD021_COLUMNS))
 def test_init_db_creates_each_prd021_column_with_its_shape(temp_db, name):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
     assert info[name]["type"] == _PRD021_COLUMNS[name].split()[0]
     if name in _PRD021_FLAGS:
@@ -5562,7 +5238,7 @@ def test_init_db_converges_an_older_database_to_the_prd021_columns(
     # PRD-022 STORY-003 (D10): seven ALTERs follow these four; [-4:] -> [-11:-7].
     # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-11:-7] -> [-14:-10].
     assert [s for s in statements if "ADD COLUMN" in s.upper()][-14:-10] == [
-        f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
+        f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD021_COLUMNS.items()
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
@@ -5597,7 +5273,7 @@ def test_a_fresh_database_has_the_prd021_columns_without_any_alter(
 
     assert not any("ADD COLUMN" in s.upper() for s in statements), statements
     with get_connection() as conn:
-        names = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        names = [row["name"] for row in table_info(conn, "audit_logs")]
     assert set(_PRD021_COLUMNS) <= set(names)
 
 
@@ -5658,13 +5334,13 @@ def test_prd021_fields_round_trip_on_both_read_shapes(temp_db):
 #: name -> DDL, in the order the mapping ALTERs and the CREATE declares. A
 #: literal, like _PRD021_COLUMNS. All nullable, no default clause.
 _PRD022_COLUMNS = {
-    "request_id": "TEXT",
-    "attempt": "INTEGER",
-    "route_model": "TEXT",
-    "fallback_reason": "TEXT",
-    "skipped_providers": "TEXT",
-    "cache_read_tokens": "INTEGER",
-    "cache_write_tokens": "INTEGER",
+    "request_id": 'TEXT COLLATE "C"',
+    "attempt": "BIGINT",
+    "route_model": 'TEXT COLLATE "C"',
+    "fallback_reason": 'TEXT COLLATE "C"',
+    "skipped_providers": 'TEXT COLLATE "C"',
+    "cache_read_tokens": "BIGINT",
+    "cache_write_tokens": "BIGINT",
 }
 _PRD022_ROW_A = {
     "request_id": "7b1f0c9e-5a3d-4e21-9c44-0a1b2c3d4e5f",
@@ -5717,9 +5393,9 @@ def test_the_prd022_columns_are_declared_last_and_in_order():
 @pytest.mark.parametrize("name", list(_PRD022_COLUMNS))
 def test_init_db_creates_each_prd022_column_with_its_shape(temp_db, name):
     with get_connection() as conn:
-        info = {row["name"]: row for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        info = {row["name"]: row for row in table_info(conn, "audit_logs")}
 
-    assert info[name]["type"] == _PRD022_COLUMNS[name]
+    assert info[name]["type"] == _PRD022_COLUMNS[name].split()[0]
     assert info[name]["notnull"] == 0
     assert info[name]["dflt_value"] is None
 
@@ -5737,7 +5413,7 @@ def test_init_db_converges_an_older_database_to_the_prd022_columns(
 
     # PRD-024 STORY-004 (D4): three semantic_* ALTERs follow, [-7:] -> [-10:-3].
     assert [s for s in statements if "ADD COLUMN" in s.upper()][-10:-3] == [
-        f"ALTER TABLE audit_logs ADD COLUMN {name} {ddl}"
+        f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {name} {ddl}"
         for name, ddl in _PRD022_COLUMNS.items()
     ]
     # PRD-024 STORY-005 (D5): init_db ends with the dedup_embeddings retention
@@ -5772,7 +5448,7 @@ def test_a_fresh_database_has_the_prd022_columns_without_any_alter(
 
     assert not any("ADD COLUMN" in s.upper() for s in statements), statements
     with get_connection() as conn:
-        names = [row["name"] for row in conn.execute("PRAGMA table_info(audit_logs)")]
+        names = [row["name"] for row in table_info(conn, "audit_logs")]
     assert set(_PRD022_COLUMNS) <= set(names)
 
 

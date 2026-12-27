@@ -12,10 +12,10 @@ Usage:
     python scripts/semantic_shadow_report.py --since 2026-12-01 --until 2026-12-15
     python scripts/semantic_shadow_report.py --threshold 0.97
     python scripts/semantic_shadow_report.py --csv --out report.csv
-    python scripts/semantic_shadow_report.py --database-url http://127.0.0.1:8080
+    python scripts/semantic_shadow_report.py --database-url postgresql://postgres:harness@127.0.0.1:5433/harness_test
 
 It reads the database directly through the app's DB layer (the same
-DATABASE_URL / TURSO_AUTH_TOKEN the app uses); it never calls the HTTP API.
+DATABASE_URL the app uses); it never calls the HTTP API.
 Exit codes: 0 ok (also with no rows), 1 the database is unreachable, 2 bad
 arguments.
 
@@ -229,7 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", help="write to this file (UTF-8) instead of stdout")
     parser.add_argument(
         "--database-url",
-        help="libSQL endpoint; read before argparse runs (default: $DATABASE_URL)",
+        help="PostgreSQL URL; read before argparse runs (default: $DATABASE_URL)",
     )
     return parser
 
@@ -241,7 +241,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except StorageError as exc:
         print(
             "semantic_shadow_report: cannot read the database at DATABASE_URL "
-            f"({type(exc).__name__}). Check DATABASE_URL / TURSO_AUTH_TOKEN and "
+            f"({type(exc).__name__}). Check DATABASE_URL and "
             "that the server is up.",
             file=sys.stderr,
         )

@@ -1,39 +1,34 @@
 """The one place a test database is provisioned, and the one place a URL is spelled.
 
 **This file is the seam.** PRD-007 replaced the local SQLite file with a remote
-libSQL endpoint; STORY-006 changed this file's private helpers and left the 19
-consumers alone. Before it existed the idiom
+endpoint and PostgreSQL replaced that; both times this file's private helpers changed
+and its consumers did not. Before it existed the idiom
 `monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path}/test.db")`
-was copy-pasted across 29 sites in 19 files, and the swap would have meant
-editing all 19 while the suite was red.
+was copy-pasted across 29 sites in 19 files.
 
 **Why every fixture returns a `str` URL and never a `Path`.** A `Path` return
-would have baked "the database is a file" into all 19 consumers, which is
-precisely the assumption the migration removed -- a libSQL endpoint has no path
-to join, no parent directory, and no `.exists()`. The two tests that genuinely
-need a connection rather than a URL (the pre-migration schema builders in
+would have baked "the database is a file" into every consumer. The two tests that
+genuinely need a connection rather than a URL (the pre-migration schema builders in
 `test_db.py`) get one from `db_connect`, so the URL-to-connection translation
 also stays here rather than spreading.
 
-**Where isolation comes from now.** It used to come from `tmp_path`: a distinct
-file per test. One libSQL server serves one database, so isolation is now a
-**reset** rather than a fresh name, and since PRD-014 only the tests that need
-storage get one:
+**Where isolation comes from.** One database per pytest process, and a **reset**
+before each test that needs storage (PRD-014):
 
 - **The `db` marker.** `pytest_collection_modifyitems` marks a test `db` when its
   fixture closure meets `_STORAGE_FIXTURES` or its nodeid is in `_DB_NODEIDS`,
   so no test file has to declare it (`@pytest.mark.db` also works).
 - **The reset.** The autouse `_storage_policy` runs `_reset_database()`, which
-  drops every table and index, before each `db` test, so each one starts empty.
-- **The guard.** Every other test has `database._shared_client` and
-  `libsql.connect` replaced by `_refuse()`. Reaching storage fails the test with
+  drops every table, before each `db` test, so each one starts empty.
+- **The guard.** Every other test has `database._shared_pool` and psycopg's
+  `connect` replaced by `_refuse()`. Reaching storage fails the test with
   a message that names the fix, and an access something swallowed fails it at
   teardown. A test that cannot reach storage can neither see rows nor leave
   them.
-- **The lazy endpoint.** `_libsql_endpoint` is probed only when a `db` test or a
+- **The lazy endpoint.** `_database_endpoint` is probed only when a `db` test or a
   storage fixture asks for it, so `pytest -m "not db"` runs without the server.
-- **The faulty driver.** `faulty_db` (PRD-018 STORY-003) is `temp_db` with the
-  driver wrapped by a `tests/db_faults.py` `FaultScript`, for tests that need a
+- **The faulty driver.** `faulty_db` (PRD-018 STORY-003) is `temp_db` with its
+  connections wrapped by a `tests/db_faults.py` `FaultScript`, for tests that need a
   storage call to fail on cue. It is a `db` test by fixture closure.
 
 - **The breaker.** The autouse `_fresh_storage_breaker` gives every test, `db` or
@@ -46,20 +41,21 @@ storage get one:
   only when a journal opens) and fails any test that leaves a journal open or the
   drainer thread running, or a non-`db` test that meets that thread.
 
-A failing `db` test also gets a `libsql diagnostics` section ending in
-`libsql verdict: ...` (see `pytest_runtest_makereport`). The promise the old
-docstring made -- no test reaches another test's rows, or anyone's real
-database -- is unchanged; only the mechanism behind it moved. What did not
-survive is distinct URLs per test: see `database_url_factory`.
+A failing `db` test also gets a `storage diagnostics` section ending in
+`storage verdict: ...` (see `pytest_runtest_makereport`).
 
-Running the `db` tests needs the local libSQL dev server from STORY-001's
-decision record (`-m "not db"` needs nothing). It is offline, takes no token,
-and cannot reach production:
+Running the `db` tests needs a throwaway PostgreSQL (`-m "not db"` needs nothing). It
+is offline and cannot reach production; `fsync=off` because losing this data in a power
+cut costs nothing, and it halves the time of the `db` tests:
 
-    docker run -d --name harness-libsql-dev -p 8080:8080 -e SQLD_NODE=primary \\
-      ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
+    docker run -d --name harness-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=harness \\
+      -e POSTGRES_DB=harness_test \\
+      postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f \\
+      -c fsync=off
 
-Point the suite somewhere else with `HARNESS_TEST_LIBSQL_URL`.
+Point the suite somewhere else with `HARNESS_TEST_DATABASE_URL`. **Every table in that
+database is dropped**, so the suite refuses one whose name does not contain `test`. Two
+pytest processes need two databases.
 """
 
 import itertools
@@ -70,12 +66,14 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NoReturn, Optional
+from urllib.parse import urlsplit
 
 import pytest
 
-#: The libSQL endpoint every test runs against. `http://` is the local dev
-#: server, which `app/config.py` accepts without a token (STORY-005).
-_ENDPOINT = os.environ.get("HARNESS_TEST_LIBSQL_URL", "http://127.0.0.1:8080")
+#: The database every test runs against.
+_ENDPOINT = os.environ.get(
+    "HARNESS_TEST_DATABASE_URL", "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
+)
 
 # STORY-005 removed DATABASE_URL's default, and `app/config.py` constructs
 # Settings() at import -- so a value has to exist before the `from app.config`
@@ -92,11 +90,12 @@ os.environ.setdefault("DATABASE_URL", _ENDPOINT)
 os.environ.setdefault("OPENROUTER_API_KEY", "test-key")
 os.environ.setdefault("ADMIN_TOKEN", "test-token")
 
-import libsql  # noqa: E402  -- after the bootstrap, for symmetry with the rest
+import psycopg  # noqa: E402  -- after the bootstrap, for symmetry with the rest
 
 from app.config import settings  # noqa: E402  -- must follow the bootstrap above
 from app.db import audit_journal, database, journal_drainer  # noqa: E402
 from app.db.database import get_connection, init_db  # noqa: E402
+from app.db.errors import StorageError  # noqa: E402
 from app.services import action_config  # noqa: E402
 from app.db import storage_counters  # noqa: E402
 from app.services.circuit_breaker import CircuitBreaker  # noqa: E402
@@ -112,7 +111,7 @@ _BENCHMARK_MARKER = "benchmark"
 #: The marker on live-client E2E tests (PRD-015 STORY-015).
 _E2E_MARKER = "e2e"
 
-#: The marker on real-fault tests that restart the shared libSQL dev server (PRD-018 STORY-013).
+#: The marker on real-fault tests that restart the test PostgreSQL server (PRD-018 STORY-013).
 _CHAOS_MARKER = "chaos"
 
 #: The marker on the real-model precision eval (PRD-024 STORY-012); opt-in by `-m semantic_eval` or the flag.
@@ -155,6 +154,8 @@ _DB_NODEIDS: tuple[str, ...] = (
     # app's lifespan and audit rows through both ingresses.
     "tests/test_measure_v1_latency.py::test_a_short_run_reports_every_arm_and_deactivates_the_bench_user",
     "tests/test_measure_v1_latency.py::test_a_blocked_request_ends_the_run_without_a_report",
+    # A child process that creates, uses and drops a database of its own on the server.
+    "tests/test_measure_mcp_latency.py::test_a_short_run_reports_both_arms_and_at_most_three_units",
 )
 
 
@@ -180,13 +181,13 @@ def pytest_addoption(parser) -> None:
         "--run-e2e",
         action="store_true",
         default=False,
-        help="run @pytest.mark.e2e live-client tests; needs HARNESS_E2E_LIBSQL_URL (PRD-015 STORY-015)",
+        help="run @pytest.mark.e2e live-client tests; needs HARNESS_E2E_DATABASE_URL (PRD-015 STORY-015)",
     )
     parser.addoption(
         "--run-chaos",
         action="store_true",
         default=False,
-        help="run @pytest.mark.chaos real-fault tests; they restart the shared libSQL dev server (PRD-018 STORY-013)",
+        help="run @pytest.mark.chaos real-fault tests; they restart the test PostgreSQL server (PRD-018 STORY-013)",
     )
     parser.addoption(
         "--run-semantic-eval",
@@ -199,7 +200,7 @@ def pytest_addoption(parser) -> None:
 def pytest_configure(config) -> None:
     config.addinivalue_line("markers", f"{_BENCHMARK_MARKER}: latency-budget assertion; skipped unless --run-benchmark")
     config.addinivalue_line("markers", f"{_E2E_MARKER}: live client E2E against a subprocess harness and stub; skipped unless --run-e2e")
-    config.addinivalue_line("markers", f"{_CHAOS_MARKER}: real-fault test that restarts or blackholes the libSQL dev server; skipped unless --run-chaos")
+    config.addinivalue_line("markers", f"{_CHAOS_MARKER}: real-fault test that restarts or pauses the test PostgreSQL server; skipped unless --run-chaos")
     config.addinivalue_line("markers", f"{_SEMANTIC_EVAL_MARKER}: real-model precision eval of the semantic duplicate tier; skipped unless -m semantic_eval or --run-semantic-eval")
     config.addinivalue_line("markers", f"{_DB_MARKER}: reaches storage (a storage fixture, or listed in _DB_NODEIDS); applied at collection")
 
@@ -227,12 +228,12 @@ def pytest_collection_modifyitems(config, items) -> None:
     `@pytest.mark.e2e` (PRD-015 STORY-015) is skipped the same way unless
     `--run-e2e` is given, and each option un-skips only its own marker. The E2E
     tests start the harness and the stub as subprocesses against their own
-    libSQL endpoint (see `tests/e2e/test_openai_sdk.py`):
+    database (see `tests/e2e/test_openai_sdk.py`):
 
-        HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 pytest tests/e2e -m e2e --run-e2e -v
+        HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:5433/harness_e2e_test pytest tests/e2e -m e2e --run-e2e -v
 
     `@pytest.mark.chaos` (PRD-018 STORY-013) is skipped unless `--run-chaos` is given.
-    Those tests restart the shared `harness-libsql-dev` container, so they never run
+    Those tests restart the `harness-pg-test` container, so they never run
     by default or in CI, and must not run beside another pytest process:
 
         pytest tests/test_db_resilience_chaos.py -m chaos --run-chaos -v -s
@@ -261,7 +262,7 @@ def pytest_collection_modifyitems(config, items) -> None:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item, call):
-    """Notes guard failures, and adds `libsql diagnostics` to failing `db` tests.
+    """Notes guard failures, and adds `storage diagnostics` to failing `db` tests.
 
     `_storage_policy` fails a test at teardown when its guard recorded an
     access, which catches an access something swallowed. When nothing did, the
@@ -269,13 +270,13 @@ def pytest_runtest_makereport(item, call):
     teardown would turn one undeclared test into "1 failed, 1 error".
 
     **The diagnostics section (PRD-014 STORY-005).** A `db` test whose setup,
-    call or teardown failed gets a `libsql diagnostics` section built from the
-    driver calls recorded so far. It ends in a line starting `libsql verdict: `,
-    so `grep "libsql verdict"` over a run's output classifies every failure. A
+    call or teardown failed gets a `storage diagnostics` section built from the
+    driver calls recorded so far. It ends in a line starting `storage verdict: `,
+    so `grep "storage verdict"` over a run's output classifies every failure. A
     passing test gets no section. The section **may be partial**:
     `monkeypatch.undo()` (seven sites in `tests/test_db.py`) removes the wrapper
-    for the rest of that test, and a client built while it is gone is never
-    recorded. The session probe in `_libsql_endpoint` runs before the wrapper
+    for the rest of that test, and a connection opened while it is gone is never
+    recorded. The session probe in `_database_endpoint` runs before the wrapper
     exists, and its failure exits the run with its own message.
     """
     report = yield
@@ -288,7 +289,7 @@ def pytest_runtest_makereport(item, call):
     ):
         item.stash[_REFUSED] = True
     if report.failed and item.get_closest_marker(_DB_MARKER) is not None:
-        report.sections.append(("libsql diagnostics", _diagnostics(item.stash.get(_RECORDS, []))))
+        report.sections.append(("storage diagnostics", _diagnostics(item.stash.get(_RECORDS, []))))
     return report
 
 
@@ -299,98 +300,61 @@ def child_db_env(url: str) -> dict:
     function- and module-scoped fixtures, and a helper sidesteps the
     `ScopeMismatch` that `database_url_factory` below already exists to dodge.
 
-    It used to return two variables. A child constructs its own `Settings()`,
-    where `monkeypatch` cannot reach and STORY-005's validator *does* fire, so
-    while the fixtures still minted `sqlite:///` URLs the real one had to travel
-    beside a second value that validated. Now that the fixtures hand out a real
-    endpoint, `DATABASE_URL` carries it directly and the workaround is gone.
+    A child constructs its own `Settings()`, where `monkeypatch` cannot reach, so the
+    URL travels in its environment.
     """
     return {"DATABASE_URL": url}
 
 
 def _reset_database() -> None:
-    """Drops every table and index, leaving an empty database.
+    """Drops every table (and with it its indexes), leaving an empty database.
 
-    Indexes first: dropping a table takes its indexes with it, and asking for a
-    dropped index by name afterwards is an error.
+    Through `app.db.database`'s own pool, so a connection the previous test left with a
+    transaction open shows up here as a lock timeout instead of as a mystery later.
 
-    **Through `app.db.database`'s own connection, deliberately, and not a second
-    client of its own.** A fixture that opened its own client would be the one
-    pattern STORY-006 measured and found dangerous: two independent clients
-    writing to one libSQL database contend for its single writer, and the loser
-    gets `TRANSACTION_TIMEOUT` after the driver's five-second default rather
-    than waiting its turn. One client per process is the property that makes
-    both the application and this suite predictable, so the fixtures hold to it
-    too. The coupling costs nothing here -- these are `DROP` statements, and
-    nothing about them depends on the module under test behaving correctly.
-
-    **One retry on a dead stream, and only on that.** The shared client's idle
-    probe (PRD-008 STORY-024) is a floor, not a guarantee: the app's own design
-    accepts that a stream can die between probe and statement, and recovers by
-    dropping the client so the *next* call rebuilds it. This fixture is the first
-    statement of every test, so without that second call the loss landed as a
-    setup ERROR on whichever unrelated test came next -- seen on
-    `test_summary.py` and `test_manage_users_cli.py` in full runs, as
-    `STREAM_EXPIRED`, never in isolation. Replaying is safe because every
-    statement here is idempotent (`DROP ... IF EXISTS`). Any other failure, and a
-    second dead stream in a row, still fails the test: a genuinely unreachable
-    server must stay loud.
+    **One retry on a lost connection, and only on that.** A test may restart the server,
+    or end a connection the pool still holds. Every statement here is safe to repeat.
     """
     try:
-        _drop_every_table_and_index()
-    except ValueError as exc:
-        # __exit__'s rollback on a dead client may raise in turn; the expiry is
-        # then the context of what reaches us, not its message.
-        messages = (str(exc), str(exc.__context__ or ""))
-        if not any(database._is_dead_stream(message) for message in messages):
+        _drop_every_table()
+    except StorageError as exc:
+        if database._failure_of(exc) is not database.FailureClass.DEAD_STREAM:
             raise
-        database._invalidate_client()
-        _drop_every_table_and_index()
+        _drop_every_table()
 
 
-def _drop_every_table_and_index() -> None:
+def _drop_every_table() -> None:
     with get_connection() as conn:
-        objects = conn.execute(
-            "SELECT name, type FROM sqlite_master "
-            "WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()
-        for name, kind in sorted(objects, key=lambda row: row[1], reverse=True):
-            conn.execute(f'DROP {kind.upper()} IF EXISTS "{name}"')
+        names = [
+            f'"{row["tablename"]}"'
+            for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        ]
+        if names:
+            conn.execute(f"DROP TABLE {', '.join(names)} CASCADE")
 
 
 # --- The driver recorder (PRD-014 STORY-005, Section 6.6) ---------------------
 
-#: A call this slow is a stall whether or not it raised. The brief's stalls took
-#: 15-21 s, and no healthy call against the local server measured near 10 s.
-_STALL_SECONDS = 10.0
-
-#: Driver text that means "the infrastructure failed", not "the statement did".
-#: `stream_expired` comes first so the live expiry message, which carries both
-#: the prose and the code, is labelled by its code.
-_INFRA_MARKERS = (
-    "stream_expired",
-    *(marker for marker in database._DEAD_STREAM if marker != "stream_expired"),
-    "tcp connect error",
-    "os error 10060",
-)
-
+#: A call this slow is a stall whether or not it raised: no healthy statement of this
+#: application comes near it, and the default statement timeout is not far above.
+_STALL_SECONDS = 4.0
 
 @dataclass(frozen=True)
 class _Call:
-    """One driver call: `connect`, or a method on a recorded client."""
+    """One driver call: `connect`, or a method on a recorded connection."""
 
     op: str
     seconds: float
-    client: Optional[int]  # None for a `connect` that failed
-    idle: Optional[float]  # seconds the client sat unused before it; None for `connect`
-    error: Optional[str]  # the matched `_INFRA_MARKERS` label, if the call raised one
+    client: Optional[int]  # the connection's number; None for a `connect` that failed
+    idle: Optional[float]  # seconds the connection sat unused before it; None for `connect`
+    error: Optional[str]  # the `_infra_error()` label, if the call raised one
 
 
 #: What the driver did during one test, across setup, call and teardown.
 _RECORDS = pytest.StashKey[list[_Call]]()
 
-#: The test that calls record into. Not the test that built the client:
-#: `_shared_client()` caches one across tests.
+#: The test that calls record into. Not the test that opened the connection:
+#: the pool keeps them across tests.
 _current: Optional[pytest.Item] = None
 
 _client_numbers = itertools.count(1)
@@ -413,42 +377,45 @@ def _record(call: _Call) -> None:
         _current.stash.setdefault(_RECORDS, []).append(call)
 
 
-def _infra_error(message: str) -> Optional[str]:
-    """The infrastructure marker in `message`, as it is spelled there, or None.
+def _infra_error(exc: Exception, op: str) -> Optional[str]:
+    """What to call `exc` if the infrastructure failed, or None if the statement did.
 
-    Only the marker, cut from `database._redacted()` output, ever reaches a
-    report: a whole driver message can quote SQL (`near "...": syntax error`),
-    and PRD Section 9.2 allows neither SQL nor a credential in the section.
+    The exception's type and SQLSTATE only: a driver message can quote SQL and values,
+    and PRD Section 9.2 allows neither, nor a credential, in the section.
     """
-    text = database._redacted(message)
-    haystack = text.lower()
-    for marker in _INFRA_MARKERS:
-        at = haystack.find(marker)
-        if at >= 0:
-            return text[at : at + len(marker)]
-    return None
+    if not isinstance(exc, psycopg.Error):
+        return None
+    phase = op if op in ("connect", "commit") else "execute"
+    if database._classify(exc, phase) is database.FailureClass.STATEMENT:
+        return None
+    name = type(exc).__name__.lstrip("_")
+    return f"{name} {exc.sqlstate}" if exc.sqlstate else name
 
 
-class _RecordedClient:
-    """Forwards every attribute to the real client, timing each method call.
+class _RecordedConnection:
+    """Forwards every attribute to the real connection, timing each method call.
 
-    **The original exception, re-raised.** `_translated()` and
-    `_is_dead_stream()` classify driver errors by their message, so a wrapped
-    or replaced exception would change what the application does (PRD R4).
+    **The original exception, re-raised.** `_storage_error()` classifies driver errors
+    by type and SQLSTATE, so a wrapped or replaced exception would change what the
+    application does (PRD R4).
 
-    **Idle time per client.** The time since this client was last used, taken
-    before each call. It is what showed the brief's failures were *not* idle
-    streams dying (0-0.45 s before every one).
-
-    Records go to whichever test is running (`_current`), so a client built by
-    one test and lent to the next by `_shared_client()` reports in the second.
-    Nothing assigns to a client in `app/`, so there is no `__setattr__` to forward.
+    Records go to whichever test is running (`_current`), so a connection opened by
+    one test and lent to the next by the pool reports in the second. Assignments are
+    forwarded too: the pool sets `deadline` and `generation` on what it lends.
     """
+
+    _OWN = ("_real", "_number", "_last_used")
 
     def __init__(self, real) -> None:
         self._real = real
         self._number = next(_client_numbers)
         self._last_used = time.monotonic()
+
+    def __setattr__(self, name, value) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._real, name, value)
 
     def __getattr__(self, name):
         attr = getattr(self._real, name)
@@ -462,7 +429,7 @@ class _RecordedClient:
             try:
                 return attr(*args, **kwargs)
             except Exception as exc:
-                error = _infra_error(str(exc))
+                error = _infra_error(exc, name)
                 raise
             finally:
                 self._last_used = time.monotonic()
@@ -471,22 +438,18 @@ class _RecordedClient:
         return timed
 
 
-def _recorded_connect(real) -> Callable[..., _RecordedClient]:
-    """`libsql.connect`, timed, handing back a `_RecordedClient`.
+def _recorded_connect(real) -> Callable[..., _RecordedConnection]:
+    """`database._open_connection`, timed, handing back a `_RecordedConnection`."""
 
-    `connect` is recorded too: the 21 s `tcp connect error` in the brief's
-    evidence happened at construction, during a test's setup.
-    """
-
-    def connect(*args, **kwargs) -> _RecordedClient:
+    def connect(*args, **kwargs) -> _RecordedConnection:
         started = time.monotonic()
         try:
-            client = _RecordedClient(real(*args, **kwargs))
+            connection = _RecordedConnection(real(*args, **kwargs))
         except Exception as exc:
-            _record(_Call("connect", time.monotonic() - started, None, None, _infra_error(str(exc))))
+            _record(_Call("connect", time.monotonic() - started, None, None, _infra_error(exc, "connect")))
             raise
-        _record(_Call("connect", time.monotonic() - started, client._number, None, None))
-        return client
+        _record(_Call("connect", time.monotonic() - started, connection._number, None, None))
+        return connection
 
     return connect
 
@@ -506,20 +469,20 @@ def _verdict(records: list[_Call]) -> str:
 
 
 def _diagnostics(records: list[_Call]) -> str:
-    """The `libsql diagnostics` section's text. Its last line starts `libsql verdict: `.
+    """The `storage diagnostics` section's text. Its last line starts `storage verdict: `.
 
-    Method names, durations, idle times and marker labels only, never SQL text,
+    Method names, durations, idle times and error labels only, never SQL text,
     parameters or whole driver messages (PRD Section 9.2). **ASCII only**, as
     `_UNDECLARED` is: piped or `tee`d output on Windows is cp1252, and a reader
     decoding it as UTF-8 (pytester, a log parser) fails on `—`, `×` or `→`.
     """
-    verdict = f"libsql verdict: {_verdict(records)}"
+    verdict = f"storage verdict: {_verdict(records)}"
     if not records:
         return f"calls: 0\n{verdict}"
     clients = len({call.client for call in records if call.client is not None})
     connects = sum(call.op == "connect" for call in records)
     slowest = max(records, key=lambda call: call.seconds)
-    idle = f" (client idle {slowest.idle:.2f} s before)" if slowest.idle is not None else ""
+    idle = f" (connection idle {slowest.idle:.2f} s before)" if slowest.idle is not None else ""
     ended = f" -> {slowest.error}" if slowest.error is not None else ""
     stalls = ", ".join(f"{call.op} {call.seconds:.3f} s" for call in records if call.seconds >= _STALL_SECONDS)
     errors: dict[str, int] = {}
@@ -528,7 +491,7 @@ def _diagnostics(records: list[_Call]) -> str:
             errors[call.error] = errors.get(call.error, 0) + 1
     return "\n".join(
         (
-            f"calls: {len(records)} on {clients} client{'s' if clients != 1 else ''}, "
+            f"calls: {len(records)} on {clients} connection{'s' if clients != 1 else ''}, "
             f"{connects} connect{'s' if connects != 1 else ''}",
             f"slowest: {slowest.op} {slowest.seconds:.3f} s{idle}{ended}",
             f"over {_STALL_SECONDS:g} s: {stalls or 'none'}",
@@ -569,7 +532,7 @@ def _first_app_frame(test_path: Optional[Path] = None) -> str:
     """The innermost frame of application code on the current stack, e.g.
     `app/db/database.py:get_connection`.
 
-    Failing that -- a test that calls `libsql.connect` itself -- the innermost
+    Failing that -- a test that calls `psycopg.connect` itself -- the innermost
     frame in the test's own file, and failing that the innermost frame outside
     this one, so the message always names somewhere to look.
     """
@@ -589,7 +552,7 @@ def _first_app_frame(test_path: Optional[Path] = None) -> str:
 
 
 def _refuse(item, sink: list[str]) -> Callable[..., NoReturn]:
-    """What `database._shared_client` and `libsql.connect` become in a test that is not `db`.
+    """What `database._shared_pool` and `psycopg.connect` become in a test that is not `db`.
 
     **`pytest.fail`, which raises a `BaseException`.** Routers and services turn
     `Exception` into status codes (`StorageError` into a `503`, for one), so an
@@ -615,8 +578,8 @@ def _refuse(item, sink: list[str]) -> Callable[..., NoReturn]:
 
 
 @pytest.fixture(scope="session")
-def _libsql_endpoint() -> str:
-    """Proves the endpoint is reachable once, and says how to start it if not.
+def _database_endpoint() -> str:
+    """Proves the database is reachable once, and says how to start it if not.
 
     A hard failure rather than a skip: a suite that quietly stops exercising
     storage still reports green, which is worse than a red one.
@@ -624,22 +587,26 @@ def _libsql_endpoint() -> str:
     **Since PRD-014 STORY-004 it is not autouse.** Only `_storage_policy`'s `db`
     branch and the storage fixtures (`database_url`, `database_url_factory`)
     instantiate it, so a `-m "not db"` session never probes and runs with
-    Docker stopped. The price is where a full run with Docker stopped ends: at
-    the *first `db` test*, not before the first test. The tests that ran before
-    it have already reported and the rest never run, so it is still a hard
-    exit, and it still names the fix.
+    Docker stopped. A full run with Docker stopped ends at the *first `db` test*.
     """
-    try:
-        libsql.connect(_ENDPOINT).execute("SELECT 1").fetchone()
-    except Exception as exc:  # noqa: BLE001 -- any failure means "no database"
+    parts = urlsplit(_ENDPOINT)
+    where = f"{parts.hostname}:{parts.port or 5432}{parts.path}"
+    if "test" not in parts.path:
         pytest.exit(
-            f"The libSQL dev server at {_ENDPOINT} is unreachable ({exc}).\n"
+            f"The suite drops every table of its database, and {where} is not named as a test\n"
+            "database. Point HARNESS_TEST_DATABASE_URL at one whose name contains 'test'.",
+            returncode=1,
+        )
+    try:
+        psycopg.connect(_ENDPOINT, connect_timeout=5).close()
+    except psycopg.Error as exc:
+        pytest.exit(
+            f"The test database at {where} is unreachable ({exc}).\n"
             "Start it with:\n"
-            "  docker run -d --name harness-libsql-dev -p 8080:8080 "
-            "-e SQLD_NODE=primary \\\n"
-            "    ghcr.io/tursodatabase/libsql-server@sha256:"
-            "6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67\n"
-            "or point HARNESS_TEST_LIBSQL_URL at another one.",
+            "  docker run -d --name harness-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=harness \\\n"
+            "    -e POSTGRES_DB=harness_test postgres:17.11@sha256:"
+            "ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f -c fsync=off\n"
+            "or point HARNESS_TEST_DATABASE_URL at another one.",
             returncode=1,
         )
     return _ENDPOINT
@@ -654,45 +621,23 @@ _REFUSED = pytest.StashKey[bool]()
 def _storage_policy(request, monkeypatch):
     """A `db` test starts on an empty database; any other test cannot reach one.
 
-    Until PRD-014 STORY-003 this fixture was `_never_the_configured_database`,
-    and it reset the database before every test, whether it asked for one or
-    not. The history that shaped it still holds:
-
-    Until STORY-005, `DATABASE_URL` defaulted to `sqlite:///harness_ai.db`, so a
-    test that reached storage without requesting a fixture quietly opened the
-    repo-root database -- the very file PRD-007 deletes -- and passed on what it
-    found there. Six tests were doing exactly that, in `tests/test_main.py` and
-    `tests/test_admin_auth.py`, and two of them said so in a comment ("the real
-    dev DATABASE_URL these tests run against"). Once the placeholder endpoint
-    replaced that default they began to fail, which is the honest signal: the
-    dependency was always there and was never declared.
-
-    Fixing it here rather than in those files is deliberate. `test_admin_auth.py`
-    is one of the suites PRD-006 pinned byte-for-byte (`test_untouched_app.py`,
-    `test_pii_redaction_integration.py`), so the isolation it needs cannot be
-    written into it. This fixture is also the stronger statement: the promise in
-    this module's docstring -- that no test can reach another test's rows, or
-    anyone's real database -- now holds for every test, not only for the ones
-    that remember to ask.
-
-    Since STORY-006 it carries the isolation itself. One endpoint serves one
-    database, so "an isolated database" means "a database nothing else has left
-    anything in", and the reset is what makes that true. Explicit fixtures still
-    win: `database_url` below patches the same setting afterwards, and pytest
-    instantiates autouse fixtures first.
+    Until STORY-005, `DATABASE_URL` had a default, so a test that reached storage
+    without requesting a fixture quietly opened a real database and passed on what it
+    found there. The isolation lives here rather than in the tests because some of
+    those files are pinned (`test_untouched_app.py`) and because this way it holds for
+    every test, not only for the ones that remember to ask. Explicit fixtures still win:
+    `database_url` below patches the same setting afterwards, and pytest instantiates
+    autouse fixtures first.
 
     **Since PRD-014 STORY-003 only `db` tests are reset** (the marker from
     `pytest_collection_modifyitems`), and every other test is refused storage
-    outright. Two thirds of the suite never needed a database, yet each paid a
-    reset and each was exposed to the libSQL stalls that made full runs red at
-    random. A test that is not `db` gets `DATABASE_URL` set to the endpoint --
-    code that only *reads* the setting behaves as before -- and two patch points
-    replaced by `_refuse()`: `database._shared_client`, which every
-    `get_connection()` goes through and which also stops a client cached by an
-    earlier `db` test from being lent, and `libsql.connect`, which catches direct
-    construction. Isolation still holds without the reset: a test that cannot
-    reach storage can neither see rows nor leave them. Declared first among the
-    function-scoped autouse fixtures, so nothing it guards runs before it.
+    outright. A test that is not `db` gets `DATABASE_URL` set to the endpoint --
+    code that only *reads* the setting behaves as before -- and its patch points
+    replaced by `_refuse()`: `database._shared_pool`, which every
+    `get_connection()` goes through and which also stops a connection opened by an
+    earlier `db` test from being lent, and psycopg's `connect`, which catches direct
+    construction. Declared first among the function-scoped autouse fixtures, so
+    nothing it guards runs before it.
 
     The guard rides on the test's own `monkeypatch`, so a test that patches
     either point itself is restored in the right order. The one way round it is
@@ -700,17 +645,18 @@ def _storage_policy(request, monkeypatch):
     `tests/test_db.py` are all in `db` tests.
 
     **Since PRD-014 STORY-005 a `db` test's driver calls are recorded.**
-    `libsql.connect` is wrapped by `_recorded_connect()` after the session probe,
-    which is not recorded, and `_current` points at this test from before the
+    `database._open_connection` is wrapped by `_recorded_connect()`, and `_current` points at this test from before the
     reset until this fixture's teardown. That teardown runs after the test's own
     fixtures have torn down, so their calls are recorded too. The `finally` clears
-    the pointer even when the reset fails. A test that patches `libsql.connect`
-    itself layers over the wrapper and sees its own fake, unrecorded.
+    the pointer even when the reset fails. A test that patches
+    `_open_connection` itself layers over the wrapper and sees its own fake, unrecorded.
     """
     item = request.node
     if item.get_closest_marker(_DB_MARKER) is not None:
-        monkeypatch.setattr(settings, "DATABASE_URL", request.getfixturevalue("_libsql_endpoint"))
-        monkeypatch.setattr(libsql, "connect", _recorded_connect(libsql.connect))
+        monkeypatch.setattr(settings, "DATABASE_URL", request.getfixturevalue("_database_endpoint"))
+        monkeypatch.setattr(
+            database, "_open_connection", _recorded_connect(database._open_connection)
+        )
         _begin(item)
         try:
             _reset_database()
@@ -721,8 +667,9 @@ def _storage_policy(request, monkeypatch):
     monkeypatch.setattr(settings, "DATABASE_URL", _ENDPOINT)
     sink: list[str] = []
     refused = _refuse(item, sink)
-    monkeypatch.setattr(database, "_shared_client", refused)
-    monkeypatch.setattr(libsql, "connect", refused)
+    monkeypatch.setattr(database, "_shared_pool", refused)
+    monkeypatch.setattr(psycopg, "connect", refused)
+    monkeypatch.setattr(psycopg.Connection, "connect", refused)
     yield
     if sink and not item.stash.get(_REFUSED, False):
         pytest.fail(_UNDECLARED.format(nodeid=item.nodeid, where=sink[0]), pytrace=False)
@@ -871,13 +818,13 @@ def _default_action_policy(monkeypatch):
 
 
 @pytest.fixture
-def database_url(_libsql_endpoint, monkeypatch) -> str:
+def database_url(_database_endpoint, monkeypatch) -> str:
     """An isolated, empty database with `settings.DATABASE_URL` patched at it.
 
     No schema: `init_db()` has not run. Use `temp_db` for an initialized one.
     """
-    monkeypatch.setattr(settings, "DATABASE_URL", _libsql_endpoint)
-    return _libsql_endpoint
+    monkeypatch.setattr(settings, "DATABASE_URL", _database_endpoint)
+    return _database_endpoint
 
 
 @pytest.fixture
@@ -897,9 +844,9 @@ def faulty_db(temp_db, monkeypatch):
 
     Yields the script: `script.add(Fault(...))` arms a failure, `script.forwarded()`
     and `script.connects` say what reached the real driver. The wrapper sits over
-    whatever `libsql.connect` is at install time, so PRD-014's recorder still sees
-    every forwarded call. The cached client is dropped at install (or the unfaulty
-    one built by `temp_db` would be lent) and at teardown (or the next test would
+    whatever `database._open_connection` is at install time, so PRD-014's recorder still sees
+    every forwarded call. The pooled connections are dropped at install (or the unfaulty
+    one opened by `temp_db` would be lent) and at teardown (or the next test would
     inherit a faulty proxy). Real backoff sleeps run, at most 0.25 s per operation.
     """
     # Lazy: `tests/test_db_isolation_harness.py` copies this file into child pytest
@@ -924,7 +871,7 @@ def uninitialized_db(database_url) -> str:
 
 
 @pytest.fixture(scope="session")
-def database_url_factory(_libsql_endpoint) -> Callable[[str], str]:
+def database_url_factory(_database_endpoint) -> Callable[[str], str]:
     """Session-scoped URL minting for tests that hand the URL to a subprocess.
 
     Two reasons this exists alongside `database_url` rather than being folded
@@ -934,18 +881,18 @@ def database_url_factory(_libsql_endpoint) -> Callable[[str], str]:
     pass the URL through the *child's* environment, so patching this process's
     `settings` would be a lie about what the fixture does.
 
-    **It no longer mints a distinct URL per call, and cannot.** One libSQL server
-    serves one database; distinct URLs would mean a namespace per probe, which
-    the client addresses by hostname (`<ns>.localhost`) and which does not
-    resolve inside a container -- a suite that passes on one machine and fails on
-    another. What replaces the guarantee: every probe is created inside a test,
-    after `_storage_policy` has emptied the database, so each one
-    still starts from nothing. `name` is kept because it documents the call site.
-    (Requesting this fixture makes the test `db`, which is what gets it reset.)
+    **It does not mint a distinct URL per call.** A call from inside a test finds the
+    database `_storage_policy` emptied for it. A module-scoped probe is built before
+    that, so there the database is emptied here; it would otherwise start on what the
+    previous file left. `name` is kept because it documents the call site.
     """
 
     def make(name: str) -> str:
-        return _libsql_endpoint
+        if _current is None:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(settings, "DATABASE_URL", _database_endpoint)
+                _reset_database()
+        return _database_endpoint
 
     return make
 
@@ -958,8 +905,7 @@ def db_connect() -> Callable[[str], object]:
     need a connection rather than the URL. "Raw" means the SQL is theirs and
     `init_db()` never ran -- the point of those tests is a table shape
     `init_db()` would not produce -- not that the connection bypasses the
-    module: it comes from `get_connection()` for the same one-client-per-process
-    reason `_reset_database()` does.
+    module.
     """
 
     def connect(url: str):

@@ -210,7 +210,7 @@ def test_duplicate_prompt_blocked_before_openrouter_call(temp_db, monkeypatch):
 
 def test_duplicate_check_storage_failure_returns_500(temp_db, monkeypatch):
     """PRD-007 STORY-002 characterization test, pinning the consequence of the
-    `except sqlite3.Error` arm at app/services/duplicate_checker.py:32.
+    `except StorageError` arm at app/services/duplicate_checker.py.
 
     NOTE -- the story's AC2 and PRD-007 Section 6 Pattern 6 both claim a
     storage failure "degrades the duplicate check without failing the query".
@@ -220,8 +220,7 @@ def test_duplicate_check_storage_failure_returns_500(temp_db, monkeypatch):
     must preserve the 500, and the two documents need their wording corrected.
 
     The failure is induced by dropping the table the duplicate check reads --
-    a real storage failure -- rather than by monkeypatching a raise of
-    sqlite3.Error. That keeps the driver's exception types out of the test's
+    a real storage failure -- rather than by monkeypatching a raise. That keeps the driver's exception types out of the test's
     setup as well as its assertions, so the driver swap leaves this untouched.
     The `users` table survives the drop, so authentication still succeeds and
     the 500 is attributable to the duplicate lookup alone.

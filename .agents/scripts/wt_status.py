@@ -12,7 +12,7 @@ worktree, a branch or a container -- that is `wt_up.py` / `wt_down.py`.
 "active" = a story `in-progress` (a plan exists / work underway).
 
 It also lists the live isolation state so orphans are visible after a crash:
-the `wt/...` git worktrees and the `harness-libsql-wt-*` containers. Both are
+the `wt/...` git worktrees and the `harness-pg-wt-*` containers. Both are
 best-effort: if `git` or `docker` is absent the section is left empty, never an error.
 
 Deterministic, like gen_index.py. Exit code is always 0 (it reports, it does not gate).
@@ -71,7 +71,7 @@ def live_worktrees():
 
 
 def live_containers():
-    out = _run(["docker", "ps", "-a", "--filter", "name=harness-libsql-wt-",
+    out = _run(["docker", "ps", "-a", "--filter", "name=harness-pg-wt-",
                 "--format", "{{.Names}}\t{{.Ports}}\t{{.State}}"])
     rows = []
     for line in out.splitlines():
@@ -144,7 +144,7 @@ def main() -> int:
     print(f"live worktrees (wt/*): {len(report['worktrees'])}")
     for t in report["worktrees"]:
         print(f"  {t.get('branch')}  ->  {t.get('dir')}")
-    print(f"live containers (harness-libsql-wt-*): {len(report['containers'])}")
+    print(f"live containers (harness-pg-wt-*): {len(report['containers'])}")
     for ct in report["containers"]:
         print(f"  {ct['name']}  {ct['state']}  {ct['ports']}")
     # A width hint: how parallel this PRD *can* go right now.

@@ -81,7 +81,7 @@ if str(REPO_ROOT) not in sys.path:
 # never opens a connection or calls upstream, so dummies are enough -- but they
 # must be in the environment before the first `app.` import
 # (scripts/measure_history_latency.py:69-98 has the same constraint).
-os.environ.setdefault("DATABASE_URL", "http://127.0.0.1:8080")
+os.environ.setdefault("DATABASE_URL", "postgresql://postgres:harness@127.0.0.1:5433/harness_test")
 os.environ.setdefault("OPENROUTER_API_KEY", "measurement-stub-key")
 os.environ.setdefault("ADMIN_TOKEN", "measurement-admin-token")
 

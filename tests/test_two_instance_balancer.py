@@ -279,7 +279,7 @@ def _fresh_rate_window() -> None:
     def second() -> int:
         with get_connection() as conn:
             return conn.execute(
-                "SELECT CAST(strftime('%s','now') AS INTEGER) % 60 AS s"
+                "SELECT floor(extract(epoch FROM now()))::bigint % 60 AS s"
             ).fetchone()["s"]
 
     now = second()

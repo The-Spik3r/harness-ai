@@ -53,7 +53,7 @@ def _image_cmd() -> str:
 
 def test_overlay_parses_and_names_the_services():
     services = _overlay()["services"]
-    assert set(services) == {"libsql", *_INSTANCES, "lb"}
+    assert set(services) == {*_INSTANCES, "lb"}
 
 
 def test_instances_share_the_local_image_and_never_build_or_pull():
@@ -66,7 +66,7 @@ def test_instances_share_the_local_image_and_never_build_or_pull():
         assert spec["build"] == ("!reset", "null"), name  # scalars load as text
         # A developer's .env must not reach the test.
         assert spec["env_file"] == ("!reset", []), name
-        assert "libsql" in spec["depends_on"], name
+        assert "depends_on" not in spec, name  # the shipped one: postgres, healthy
     assert services["harness-a"]["command"] == services["harness-b"]["command"]
 
 
@@ -87,8 +87,8 @@ def test_instance_command_ends_with_the_image_cmd():
 def test_instances_use_loopback_stub_and_a_throwaway_database():
     env = _overlay()["services"]["harness-a"]["environment"]
     assert env["OPENROUTER_BASE_URL"] == "http://127.0.0.1:9100/v1"
-    assert env["DATABASE_URL"] == "http://libsql:8080"
-    assert env["TURSO_AUTH_TOKEN"] == ""
+    # The shipped `postgres` service, on this project's own volume.
+    assert env["DATABASE_URL"] == "postgresql://harness:${POSTGRES_PASSWORD}@postgres:5432/harness"
     # The admin token is required from the caller, never a literal.
     assert env["ADMIN_TOKEN"].startswith("${HARNESS_LB_E2E_ADMIN_TOKEN:?")
 
@@ -104,8 +104,10 @@ def test_only_the_host_side_of_the_balancer_port_is_remapped():
 
 def test_shipped_lb_file_carries_no_test_only_keys():
     text = _SHIPPED.read_text(encoding="utf-8")
-    for needle in ("harness-lb-e2e", "HARNESS_LB_E2E", "stub_openrouter", "pull_policy", "libsql", "!reset", "!override"):
+    for needle in ("harness-lb-e2e", "HARNESS_LB_E2E", "stub_openrouter", "pull_policy", "!reset", "!override"):
         assert needle not in text, f"docker-compose.lb.yml must stay free of test-only {needle!r}"
     shipped = yaml.safe_load(text)["services"]
     assert shipped["lb"]["image"].startswith("caddy:")
     assert "build" in shipped["harness-a"] and "build" in shipped["harness-b"]
+    for name in _INSTANCES:
+        assert shipped[name]["depends_on"] == {"postgres": {"condition": "service_healthy"}}, name

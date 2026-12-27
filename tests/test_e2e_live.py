@@ -246,20 +246,20 @@ def test_the_recorder_forwards_the_device_header_and_records_only_its_presence(r
 
 
 def test_the_guard_fails_without_an_e2e_url(monkeypatch):
-    monkeypatch.delenv("HARNESS_E2E_LIBSQL_URL", raising=False)
-    with pytest.raises(pytest.fail.Exception, match="is not set. Start a throwaway libSQL: RECIPE"):
+    monkeypatch.delenv("HARNESS_E2E_DATABASE_URL", raising=False)
+    with pytest.raises(pytest.fail.Exception, match="is not set. Start a throwaway PostgreSQL: RECIPE"):
         _live.resolve_e2e_db_url("RECIPE")
 
 
 def test_the_guard_refuses_a_non_loopback_url(monkeypatch):
-    monkeypatch.setenv("HARNESS_E2E_LIBSQL_URL", "http://db.example.com:8080")
+    monkeypatch.setenv("HARNESS_E2E_DATABASE_URL", "postgresql://u:p@db.example.com/x")
     with pytest.raises(pytest.fail.Exception, match="must be a loopback endpoint, got host 'db.example.com'"):
         _live.resolve_e2e_db_url("RECIPE")
 
 
 def test_the_guard_returns_a_loopback_url(monkeypatch):
-    monkeypatch.setenv("HARNESS_E2E_LIBSQL_URL", " http://127.0.0.1:8088 ")
-    assert _live.resolve_e2e_db_url("RECIPE") == "http://127.0.0.1:8088"
+    monkeypatch.setenv("HARNESS_E2E_DATABASE_URL", " postgresql://u:p@127.0.0.1:8088/x ")
+    assert _live.resolve_e2e_db_url("RECIPE") == "postgresql://u:p@127.0.0.1:8088/x"
 
 
 def test_port_closed_within_tells_open_from_closed():

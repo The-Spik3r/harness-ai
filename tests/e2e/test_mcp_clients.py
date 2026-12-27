@@ -23,9 +23,8 @@ Both clients are given the harness as a streamable-HTTP MCP server with a static
 `Authorization` header (STORY-002). If a client cannot do that it is documented as unsupported
 (PRD risk R2); nothing here weakens authentication, origin checks or `/mcp`.
 
-**Database.** With `HARNESS_E2E_LIBSQL_URL` set (a throwaway libSQL, the recipe of
-`test_opencode.py`) every child uses it. Without it the module needs no Docker: an embedded
-libSQL file in a temporary directory, reached by every child through `tests/e2e/_embedded_db.py`.
+**Database.** Every child uses `HARNESS_E2E_DATABASE_URL`, a throwaway PostgreSQL (the recipe of
+`test_opencode.py`).
 
 **Isolation.** As `test_opencode.py` / `test_cline.py`: every home redirected, no provider
 variable inherited, closed stdin, every process stopped as a tree in a `finally`. The token is
@@ -55,18 +54,13 @@ pytestmark = pytest.mark.e2e
 
 NONCE = secrets.token_hex(4)
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e023-020 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 "
-    "(or leave it unset to use the embedded file)"
+    "docker run -d --name harness-pg-e2e023-020 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 _OPENCODE_RECIPE = (
     "npm's global @opencode/cli, 2.3.2, then "
     "HARNESS_E2E_OPENCODE=C:/Users/<you>/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe"
 )
-#: Never connected to: `Settings` only needs a valid URL, the launcher assigns the file.
-_PLACEHOLDER_URL = "http://127.0.0.1:8080"
-_LAUNCHER = Path(__file__).with_name("_embedded_db.py")
-
 _LABELS = ("opencode-allow", "opencode-drop", "cline-allow", "cline-drop")
 #: Row fields copied into mcp-e2e-run.json. Never an argument, a preview or a result.
 _ACTION_FIELDS = (
@@ -110,26 +104,17 @@ def work(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def database(work):
-    """`(env entries, argv prefix)` for every child: the E2E server if set, else an embedded file."""
-    if os.environ.get("HARNESS_E2E_LIBSQL_URL", "").strip():
-        return _live.child_env(_live.resolve_e2e_db_url(_RECIPE)), (), None
-    file = work / "mcp-e2e.db"
-    return _live.child_env(_PLACEHOLDER_URL, HARNESS_E2E_DB_FILE=str(file)), (str(_LAUNCHER),), _LAUNCHER
-
-
-@pytest.fixture(scope="module")
-def child_env(database):
+def child_env():
     def build(**extra) -> dict:
-        return {**database[0], **extra}
+        return _live.child_env(_live.resolve_e2e_db_url(_RECIPE), **extra)
 
     return build
 
 
 @pytest.fixture(scope="module")
-def run_child(work, child_env, database):
+def run_child(work, child_env):
     def run(*args: str):
-        return _live.run_child(work, child_env(), *database[1], *args)
+        return _live.run_child(work, child_env(), *args)
 
     return run
 
@@ -179,7 +164,7 @@ def recorders(model_stub):
 
 
 @pytest.fixture(scope="module")
-def harness(users, mcp_stub, model_stub, work, child_env, database):
+def harness(users, mcp_stub, model_stub, work, child_env):
     """`uvicorn app.main:app` on a free port with `/mcp` on. After `users`: startup refuses an empty users table."""
     (work / "mcp.yaml").write_text(_mcp.mcp_config_yaml(mcp_stub.url), encoding="utf-8")
     (work / "action_policy.yaml").write_text(_mcp.policy_yaml(), encoding="utf-8")
@@ -194,7 +179,7 @@ def harness(users, mcp_stub, model_stub, work, child_env, database):
         OPENROUTER_API_KEY="e2e-unused-key",
         USAGE_REQUESTS_PER_MINUTE="*=unlimited",
     )
-    with _live.start_harness(work, env, launcher=database[2]) as running:
+    with _live.start_harness(work, env) as running:
         yield running
 
 

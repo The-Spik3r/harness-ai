@@ -74,10 +74,10 @@ gh run view {id} --log-failed
 
 Its failures (if any) are the **pre-existing failures**: list them in the brief so no subagent tries to "fix" them, and use them to tell carried-over errors from old ones. If its `headSha` is not the commit the epic branch starts from, or no run exists, note it; the first CI run on the draft PR (Phase 1) is then the effective baseline for anything the stories commit has not touched.
 
-**Fallback (CI unavailable):** run the suite locally in the background and never at the same time as any other pytest — every DB test shares the one libSQL dev server, and two concurrent runs fail each other:
+**Fallback (CI unavailable):** run the suite locally in the background and never at the same time as any other pytest — every DB test shares the one PostgreSQL test database, and two concurrent runs fail each other:
 
 ```bash
-docker restart harness-libsql-dev >/dev/null && PYTHONUTF8=1 .venv/Scripts/python -m pytest -q -p no:cacheprovider > "{scratchpad}/baseline_suite.log" 2>&1
+docker restart harness-pg-test >/dev/null && PYTHONUTF8=1 .venv/Scripts/python -m pytest -q -p no:cacheprovider > "{scratchpad}/baseline_suite.log" 2>&1
 ```
 
 ---
@@ -134,10 +134,10 @@ You are one subagent in an orchestrated run. An orchestrator verifies your outpu
   - Validation for this repo: there is no `frontend/` and no npm lint. Use:
     - `.venv/Scripts/python -c "from app.main import app; print('OK')"`
     - Only if you touched `chat_ui/`: the probe form from `tests/test_chat_ui_startup_guard.py` (cwd `chat_ui/`, `PYTHONPATH="<repo>/chat_ui;<repo>"`, env `DATABASE_URL`, `OPENROUTER_API_KEY`, `ADMIN_TOKEN` set, then `import chat_ui.chat_ui`). Running that test file is usually enough.
-  - **Do NOT run the full suite** (user decision: it runs in GitHub CI on every push; the orchestrator reads it). Wherever implement.md or the plan says "full suite", this rule wins. **Never run two pytest processes at once**: every DB test shares the one libSQL server, and concurrent runs fail each other with `no such table`. Leave no background process or timer behind when you finish. Run instead, in one pytest call: every new or modified test file, the existing `tests/test_<module>.py` of every pre-existing module you changed, the tests the plan names, and the guard tests (`test_pii_redaction_integration.py` when you rename or remove a test; `test_untouched_app.py` when you touch app files). Do not add every file that merely imports a changed module. Aim for under ~10 minutes. Record the exact pass/fail/skip counts. In the report write "Full suite: GitHub CI on push (user decision)".
+  - **Do NOT run the full suite** (user decision: it runs in GitHub CI on every push; the orchestrator reads it). Wherever implement.md or the plan says "full suite", this rule wins. **Never run two pytest processes at once**: every DB test shares the one PostgreSQL server, and concurrent runs fail each other with `no such table`. Leave no background process or timer behind when you finish. Run instead, in one pytest call: every new or modified test file, the existing `tests/test_<module>.py` of every pre-existing module you changed, the tests the plan names, and the guard tests (`test_pii_redaction_integration.py` when you rename or remove a test; `test_untouched_app.py` when you touch app files). Do not add every file that merely imports a changed module. Aim for under ~10 minutes. Record the exact pass/fail/skip counts. In the report write "Full suite: GitHub CI on push (user decision)".
   - Renaming or removing a pre-existing test function: register the old name in `_DELIBERATELY_SUPERSEDED_TESTS` in `tests/test_pii_redaction_integration.py`.
 - **Always prefix pytest with `PYTHONUTF8=1`** (the Spanish Windows locale breaks `test_db_isolation_harness.py` otherwise).
-- DB tests need the libSQL dev server `harness-libsql-dev` on :8080. If many `db` tests error at fixture setup, run `docker restart harness-libsql-dev` and rerun before suspecting the code. Do not start a second one.
+- DB tests need the PostgreSQL test server `harness-pg-test` on :5433. If many `db` tests error at fixture setup, run `docker restart harness-pg-test` and rerun before suspecting the code. Do not start a second one.
 - Pre-existing failures (from the orchestrator's baseline; ignore them, do not fix them): {list from baseline_suite.log, or "none"}.
 
 ## Commits (implement subagent)
@@ -292,7 +292,7 @@ gh run watch {id} --exit-status > "{scratchpad}/ci_watch.log" 2>&1   # in the ba
 
 Check that the run's `headSha` is the epic branch's HEAD; if it is not (a push did not trigger, or a later one is queued), wait for the right one. If the user asks how it is going, `gh run view {id}` shows the step and its time.
 
-**Fallback (CI unavailable):** run the suite locally in the background, with nothing else using the libSQL server, as in 0.3's fallback, logging to `{scratchpad}/full_suite.log`.
+**Fallback (CI unavailable):** run the suite locally in the background, with nothing else using the PostgreSQL server, as in 0.3's fallback, logging to `{scratchpad}/full_suite.log`.
 
 Triage every failure against the baseline:
 
@@ -357,7 +357,7 @@ Review and merge the PR when approved.
 
 - Never merge. Push the epic branch from Phase 1 on, after each verified story and each fix; subagents never push. After Phase 0, never switch branches.
 - Stage files explicitly. Never `--no-verify`, never amend, never force.
-- One subagent at a time. Never two pytest processes at once (they share one libSQL server).
+- One subagent at a time. Never two pytest processes at once (they share one PostgreSQL server).
 - Nobody runs the full suite locally: CI runs it on every push. The local suite is only the fallback when CI is unavailable.
 - Talk to the user in their language; command files, code and commits stay in English, matching the repo.
 - Ask only for genuine ambiguity (Golden Rule). Report everything else in the Phase 6 output.

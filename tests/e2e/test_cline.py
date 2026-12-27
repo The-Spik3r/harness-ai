@@ -39,16 +39,16 @@ What it took to run Cline headless (STORY-001 found it possible, the planning pr
 `OPENAI_*`, `OPENROUTER_*`, `ANTHROPIC_*`, `OPENCODE_*`, `AIDER_*` or `CLINE_*` variable
 is inherited. Cline contacts its own service for feature flags at startup (no request
 content goes there, and no switch was found): recorded in the report. Storage is
-reached only by children, against `HARNESS_E2E_LIBSQL_URL`. The token is never printed.
+reached only by children, against `HARNESS_E2E_DATABASE_URL`. The token is never printed.
 Every process the module starts is stopped as a tree, in a `finally`.
 
 Run (skipped without `--run-e2e`):
 
     npm install --prefix tests/e2e/.clients/cline --save-exact --no-audit --no-fund cline@3.0.74
-    docker run -d --name harness-libsql-e2e017-017 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 \\
+    docker run -d --name harness-pg-e2e017-017 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres \\
         PYTHONUTF8=1 python -m pytest tests/e2e/test_cline.py -m e2e --run-e2e -v
-    docker rm -f harness-libsql-e2e017-017
+    docker rm -f harness-pg-e2e017-017
 
 `HARNESS_E2E_CLINE=<path to cline.exe>` overrides the local install.
 """
@@ -89,9 +89,9 @@ pytestmark = pytest.mark.e2e
 
 NONCE = secrets.token_hex(4)
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e017-017 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e017-017 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 
 #: Row fields copied into rows.json. Never the token, the prompt or the answer.

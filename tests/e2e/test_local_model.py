@@ -13,7 +13,7 @@ keyless, internal `local` provider, and talks to a model server on this machine
           `action_decisions` row (allow, fs.read) joined to the audit row
     AC 4  skipped, never failed, when the server is unreachable or the model is
           not served; the reason names what is missing. A missing
-          HARNESS_E2E_LIBSQL_URL stays the harness-environment failure it is in
+          HARNESS_E2E_DATABASE_URL stays the harness-environment failure it is in
           every E2E module
     AC 5  `local-model-run.json` records the server facts the server exposes and
           whether `usage` was real or estimated per path
@@ -27,9 +27,9 @@ never reaches storage and is not a `db` test.
 
 Run (skipped without `--run-e2e`; needs `pip install -r requirements-e2e.txt`):
 
-    docker run -d --name harness-libsql-e2e020-014 -p 8088:8080 -e SQLD_NODE=primary ghcr.io/tursodatabase/libsql-server:latest
-    HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088 python -m pytest tests/e2e/test_local_model.py --run-e2e -v -s
-    docker rm -f harness-libsql-e2e020-014
+    docker run -d --name harness-pg-e2e020-014 -p 8088:5432 -e POSTGRES_PASSWORD=harness postgres:17.11
+    HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres python -m pytest tests/e2e/test_local_model.py --run-e2e -v -s
+    docker rm -f harness-pg-e2e020-014
 """
 
 import json
@@ -46,9 +46,9 @@ pytestmark = pytest.mark.e2e
 
 REPO_ROOT = _live.REPO_ROOT
 _RECIPE = (
-    "docker run -d --name harness-libsql-e2e020-014 -p 8088:8080 -e SQLD_NODE=primary "
-    "ghcr.io/tursodatabase/libsql-server:latest, then "
-    "HARNESS_E2E_LIBSQL_URL=http://127.0.0.1:8088"
+    "docker run -d --name harness-pg-e2e020-014 -p 8088:5432 -e POSTGRES_PASSWORD=harness "
+    "postgres:17.11, then "
+    "HARNESS_E2E_DATABASE_URL=postgresql://postgres:harness@127.0.0.1:8088/postgres"
 )
 _CLIENT_TIMEOUT = 300  # the first request may load the model
 

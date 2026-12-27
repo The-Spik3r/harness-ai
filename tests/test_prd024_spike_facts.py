@@ -38,7 +38,7 @@ def test_pins_are_exact_and_installed():
     assert importlib.metadata.version("onnxruntime") == "1.32.0"
     assert importlib.metadata.version("tokenizers") == "0.23.3"
     # The pins this story must not have moved.
-    assert re.search(r"(?m)^libsql==0\.1\.11\s*$", text)
+    assert re.search(r"(?m)^psycopg\[binary\]==3\.3\.11\s*$", text)
     assert re.search(r"(?m)^spacy==3\.8\.16\s*$", text)
 
 

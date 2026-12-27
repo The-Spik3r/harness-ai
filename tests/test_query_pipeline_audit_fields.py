@@ -25,7 +25,7 @@ so the writer and the mapper are both covered (the characterization rule). No
 model is loaded: `_shipped_settings`, imported below, stubs
 `query_pipeline.redact` for every test here.
 
-Per the libSQL dev-server note: mass fixture errors here mean restart the
+Per the test-database note: mass fixture errors here mean restart the
 dev container, not bisect code.
 """
 

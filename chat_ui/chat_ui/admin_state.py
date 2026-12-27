@@ -1565,11 +1565,9 @@ class AdminState(rx.State):
         boundary exists at all. Until STORY-012 there were ten hops because
         there were ten reads; there is now one statement returning all ten
         figures (STORY-010), so one hop covers it. Reaching the database from a
-        worker thread is safe: STORY-006 measured the shared libSQL client
-        against eight concurrent writers and lost nothing, where a client per
-        thread lost most of its writes to transaction contention. Against a
-        remote endpoint this is the whole point of the story — one round trip
-        per page load where there were ten (PRD-007 Section 6 Pattern 3).
+        worker thread is safe: each call takes its own connection from the pool.
+        Against a remote endpoint this is the whole point of the story — one
+        round trip per page load where there were ten (PRD-007 Section 6 Pattern 3).
 
         Per-figure attribution is the thing batching would otherwise cost, and
         it is bought back by name. `summary_snapshot()` returns a partition:

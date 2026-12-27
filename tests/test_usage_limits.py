@@ -442,7 +442,7 @@ def test_retry_after_takes_the_clock_from_the_caller():
 def _row(user_id: str, day: str):
     with get_connection() as conn:
         return conn.execute(
-            "SELECT * FROM usage_daily WHERE user_id = ? AND day = ?", (user_id, day)
+            "SELECT * FROM usage_daily WHERE user_id = %s AND day = %s", (user_id, day)
         ).fetchone()
 
 
@@ -453,7 +453,9 @@ def test_admit_and_charge_against_the_real_statements(temp_db, monkeypatch):
     _limits(monkeypatch, rpm="*=1000", budget="*=16")
     identity = Identity("real-user", "user")
     with get_connection() as conn:
-        (db_day,) = conn.execute("SELECT date('now')").fetchone()
+        (db_day,) = conn.execute(
+            "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+        ).fetchone()
 
     first = admit(identity, charges_budget=True)
     assert first.admitted
@@ -483,7 +485,7 @@ def test_charge_logs_driver_text_only_through_the_redaction(monkeypatch, caplog)
         raise StorageError("boom echoed SECRET-TOKEN-123")
 
     monkeypatch.setattr(usage_limits, "charge_usage", failing)
-    monkeypatch.setattr(settings, "TURSO_AUTH_TOKEN", "SECRET-TOKEN-123")
+    monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://u:SECRET-TOKEN-123@db/x")
 
     with caplog.at_level(logging.DEBUG, logger=_LOGGER):
         assert charge("u1", _DAY, 10, 20, 30) is None

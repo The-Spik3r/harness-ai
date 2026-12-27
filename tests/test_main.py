@@ -108,7 +108,7 @@ def test_ready_bodies_leak_no_endpoint_or_error_text(ready_env, check):
     _drain, set_check, _calls = ready_env
     set_check(check)
     body = client.get("/ready").text
-    for needle in ("://", "libsql", "Traceback"):
+    for needle in ("://", "postgres", "Traceback"):
         assert needle not in body
 
 
@@ -279,19 +279,11 @@ def test_lifespan_fails_when_the_database_is_unreachable(monkeypatch):
     port and failing on the first POST /query -- the "boots, accepts queries,
     drops audit rows" outcome the story was written against.
     """
-    monkeypatch.setattr(settings, "DATABASE_URL", "http://127.0.0.1:1")
-    database._client = None
-    database._client_key = None
+    monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://u:p@127.0.0.1:1/x")
 
-    try:
-        with pytest.raises(DatabaseUnreachableError):
-            with TestClient(app):
-                pass
-    finally:
-        # The module-level `client` above shares this process's client; leaving
-        # it pointed at a dead endpoint would leak into every later test.
-        database._client = None
-        database._client_key = None
+    with pytest.raises(DatabaseUnreachableError):
+        with TestClient(app):
+            pass
 
 
 # --------------------------------------------------------------------------
