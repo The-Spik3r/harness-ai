@@ -508,13 +508,14 @@ def test_a_sink_closed_mid_stream_still_closes_the_row(raw):
     assert _states(before) == [(1, True, "closed")]
 
 
-def test_an_unexpected_error_after_the_release_leaves_the_row_open(raw):
+def test_an_unexpected_error_after_the_release_closes_the_row(raw):
     before = _last_audit_id()
 
     with pytest.raises(RuntimeError):
         _run(_Streams({"b/m": ([TextDelta("partial ")], RuntimeError("bug"))}), model="b/m")
 
-    assert _states(before) == [(1, False, "open")]
+    # PRD-025 D8 (STORY-007): the last-resort arm closes the row STORY-006 left open.
+    assert _states(before) == [(1, False, "closed")]
 
 
 # --- AC6: nothing new when the row is not asked for ---------------------------------------

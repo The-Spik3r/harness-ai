@@ -547,6 +547,11 @@ _DELIBERATELY_SUPERSEDED_TESTS = {
         "test_streamed_request_on_chained_model_stays_single_candidate",
     },
     "tests/test_summary.py": {"test_the_three_blocks_are_headed"},
+    # PRD-025 D8 (STORY-007): an unexpected error now closes the open row; replaced by
+    # test_an_unexpected_error_after_the_release_closes_the_row.
+    "tests/test_query_pipeline_write_ahead.py": {
+        "test_an_unexpected_error_after_the_release_leaves_the_row_open",
+    },
     "tests/test_openrouter_client.py": {
         "test_null_content_with_tool_calls_names_prd_016",
         "test_null_content_without_tool_calls_omits_prd_016_note",
