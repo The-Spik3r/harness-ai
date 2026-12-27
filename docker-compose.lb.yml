@@ -17,12 +17,13 @@ x-harness-instance: &harness-instance
     context: .
     args:
       PORT: ${PORT:-8000}
-  # DATABASE_URL and TURSO_AUTH_TOKEN come from .env (PRD-007 Section 9). The
+  # DATABASE_URL comes from .env (PRD-007 Section 9) and normally names the
+  # `postgres` service below. Each instance has its own connection pool. The
   # audit journal (PRD-018) is shared by both instances: each process locks its
   # own journal file, and a journal left by a killed instance is adopted by its
   # sibling or replacement (PRD-018 Section 6.8). `docker compose down -v`
-  # destroys undrained entries, so check `GET /storage/status` shows
-  # journal.entries == 0 first.
+  # DELETES the database and any undrained entries: back up first
+  # (docs/deployment.md).
   env_file:
     - .env
   # `environment` wins over `env_file`, so a stray AUDIT_BUFFER_DIR or PORT in
@@ -32,12 +33,37 @@ x-harness-instance: &harness-instance
     - PORT=${PORT:-8000}
   volumes:
     - harness-audit-buffer:/var/lib/harness/audit-buffer
+  depends_on:
+    postgres:
+      condition: service_healthy
 
 services:
   harness-a:
     <<: *harness-instance
   harness-b:
     <<: *harness-instance
+  postgres:
+    # The database. It publishes no port: only this project's network reaches it. For a
+    # shell, `docker compose exec postgres psql -U harness`.
+    image: postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
+    environment:
+      - POSTGRES_USER=harness
+      - POSTGRES_DB=harness
+      # Read once, when the volume is empty. Changing it later needs ALTER ROLE too.
+      - "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD, for example from openssl rand -hex 32, and use it in DATABASE_URL}"
+    volumes:
+      - harness-postgres:/var/lib/postgresql/data
+    # Over TCP on purpose: while the image initialises an empty volume it runs a
+    # temporary server on the unix socket only, which would pass and then go away.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "harness", "-d", "harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    # PostgreSQL's fast shutdown; compose's 10 s default can cut a checkpoint short.
+    stop_grace_period: 60s
   lb:
     # Same Caddy version as the CI balancer tests (STORY-004), pinned by digest.
     image: caddy:2.11.7@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e
@@ -59,3 +85,4 @@ services:
 
 volumes:
   harness-audit-buffer:
+  harness-postgres:

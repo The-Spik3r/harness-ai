@@ -13,10 +13,9 @@ COPY . .
 # required-field validation. Real secrets come from docker-compose's env_file
 # at runtime; none of these ENV values are present in the final stage below.
 #
-# DATABASE_URL is the local-dev-server scheme rather than a libsql:// URL on
-# purpose: app/config.py's _require_token_for_remote_endpoint would demand a
-# TURSO_AUTH_TOKEN beside a remote endpoint, and a fake credential baked into an
-# image layer is worse than a placeholder host. Nothing ever dials it.
+# DATABASE_URL names loopback on purpose: app/config.py demands a password and TLS
+# for a remote host, and a fake credential baked into an image layer is worse than
+# a placeholder host. Nothing ever dials it.
 #
 # DB_BOOTSTRAP_ENABLED=false is what makes that true, and it is the only
 # sanctioned use of the flag (app/config.py:45-58, STORY-008). `reflex export`
@@ -26,7 +25,7 @@ COPY . .
 # guard and the schema migration on.
 ENV OPENROUTER_API_KEY=build-placeholder \
     ADMIN_TOKEN=build-placeholder \
-    DATABASE_URL=http://127.0.0.1:8080 \
+    DATABASE_URL=postgresql://127.0.0.1/build \
     DB_BOOTSTRAP_ENABLED=false
 
 WORKDIR /app/chat_ui

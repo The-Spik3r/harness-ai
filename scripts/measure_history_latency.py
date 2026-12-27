@@ -9,7 +9,7 @@ pass/fail would be a flaky test on a loaded machine, and the figure that carries
 meaning here is the ratio between the history path and the single-turn path,
 not any absolute millisecond count.
 
-Four arms are timed, each over `--sends` iterations, against the local libSQL
+Four arms are timed, each over `--sends` iterations, against the local PostgreSQL
 dev server with real Presidio and a stub upstream:
 
     (a) assemble   -- chat_history.assemble + fit: one live `messages_for` read
@@ -40,13 +40,13 @@ Usage:
 
     python scripts/measure_history_latency.py
     python scripts/measure_history_latency.py --exchanges 20 --sends 30
-    python scripts/measure_history_latency.py --database-url http://127.0.0.1:8080
+    python scripts/measure_history_latency.py --database-url postgresql://postgres:harness@127.0.0.1:5433/harness_test
     python scripts/measure_history_latency.py --show-corpus
 
 The dev server is the one the suite uses (tests/conftest.py):
 
-    docker run -d --name harness-libsql-dev -p 8080:8080 -e SQLD_NODE=primary \
-      ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
+    docker run -d --name harness-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=harness \
+      -e POSTGRES_DB=harness_test postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f -c fsync=off
 """
 
 import argparse
@@ -71,18 +71,18 @@ if str(REPO_ROOT) not in sys.path:
 # *before* the first `app.` import, not after argparse has run.
 # tests/conftest.py:42-57 solves it the same way. Hence this small peek at argv
 # ahead of the real parser: do not "tidy" the imports back above it.
-_DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
+_DEFAULT_ENDPOINT = "postgresql://postgres:harness@127.0.0.1:5433/harness_test"
 
 
 def _database_url(argv: Optional[Sequence[str]]) -> str:
-    """--database-url, else HARNESS_TEST_LIBSQL_URL, else the dev server."""
+    """--database-url, else HARNESS_TEST_DATABASE_URL, else the dev server."""
     args = list(sys.argv[1:] if argv is None else argv)
     for index, item in enumerate(args):
         if item == "--database-url" and index + 1 < len(args):
             return args[index + 1]
         if item.startswith("--database-url="):
             return item.split("=", 1)[1]
-    return os.environ.get("HARNESS_TEST_LIBSQL_URL") or _DEFAULT_ENDPOINT
+    return os.environ.get("HARNESS_TEST_DATABASE_URL") or _DEFAULT_ENDPOINT
 
 
 def _bootstrap_environment(argv: Optional[Sequence[str]] = None) -> str:
@@ -265,7 +265,7 @@ def _unique_question(index: int, nonce: str, arm: str) -> str:
 class Recording:
     """A connection proxy that records the SQL issued through it.
 
-    `__enter__`/`__exit__` are not decoration: `database._session()` does
+    `__enter__`/`__exit__` are not decoration: `database._unit_of_work()` does
     `with conn:`, so a proxy without them turns every write into an
     AttributeError instead of a measurement.
     """
@@ -353,9 +353,9 @@ def _guard_local(endpoint: str, allow_remote: bool) -> None:
     if host in _LOCAL_HOSTS:
         return
     raise SystemExit(
-        f"Refusing to seed a non-local database: {endpoint}\n"
+        f"Refusing to seed a non-local database: host {host!r}\n"
         "This script writes a user, a chat session, its transcript and one audit "
-        "row per send. Point --database-url at the local libSQL dev server, or "
+        "row per send. Point --database-url at the local PostgreSQL test server, or "
         "pass --allow-remote-database if you are certain."
     )
 
@@ -489,7 +489,7 @@ def _measure(
     }
 
     # The first redact() in a process loads the spaCy model, and the first
-    # libSQL round trip opens the stream. Neither is latency.
+    # database round trip opens the connection. Neither is latency.
     pii_redactor.load()
     warm_history = chat_history.assemble(identity, session_id)
     _redact_all(warm_history)
@@ -628,7 +628,7 @@ def _report(
         "",
         "--- STORY-015 history latency (PRD-010 Section 11, Risk 3) ---",
         "",
-        f"  endpoint             : {endpoint} (same host)",
+        f"  endpoint             : {database._safe_endpoint(endpoint)} (same host)",
         f"  python               : {platform.python_version()} on {platform.system()}",
         f"  exchanges seeded     : {exchanges}",
         f"  sends per arm        : {sends} (plus one discarded warm iteration)",
@@ -762,8 +762,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--database-url",
         default=_ENDPOINT,
         help=(
-            "libSQL endpoint to measure against; read before argparse runs "
-            "(default: $HARNESS_TEST_LIBSQL_URL or " + _DEFAULT_ENDPOINT + ")"
+            "PostgreSQL URL to measure against; read before argparse runs "
+            "(default: $HARNESS_TEST_DATABASE_URL or " + _DEFAULT_ENDPOINT + ")"
         ),
     )
     parser.add_argument(

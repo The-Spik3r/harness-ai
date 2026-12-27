@@ -17,36 +17,31 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
-    # The suite talks to a real libSQL server (PRD-007 STORY-006): there is no
-    # file fallback any more, so without this every storage test fails. Pinned by
-    # digest rather than a tag -- this is the image every result in STORY-001's
-    # driver decision record was measured against. No volume is mounted, so the
-    # database starts empty and dies with the job.
+    # The suite talks to a real PostgreSQL server: there is no file fallback, so
+    # without this every storage test fails. The image is the one docker-compose.yml
+    # ships (tests/test_postgres_pin.py). No volume is mounted, so the database
+    # starts empty and dies with the job.
     services:
-      libsql:
-        image: ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
+      postgres:
+        image: postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
         env:
-          SQLD_NODE: primary
+          POSTGRES_PASSWORD: harness
+          POSTGRES_DB: harness_test
         ports:
-          - 8080:8080
-        # The probe is a bash TCP connect, not `curl`: this image ships no
-        # curl and no wget (only /bin/bash and /bin/sh), so a curl health-cmd
-        # fails with "command not found" on every retry and the job aborts
-        # before pytest ever runs. sqld binds 8080 only once its HTTP server is
-        # serving, so a successful connect means ready. The endpoint itself is
-        # verified a second time, and far more loudly, by the session fixture in
-        # tests/conftest.py.
+          - 5432:5432
+        # Over TCP: the temporary server of the image's first start listens on the
+        # unix socket only and would answer too early.
         options: >-
-          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d harness_test"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 12
 
     env:
-      # A local primary takes no token, and app/config.py accepts plain http://
-      # for exactly this case (STORY-005).
-      DATABASE_URL: http://127.0.0.1:8080
-      HARNESS_TEST_LIBSQL_URL: http://127.0.0.1:8080
+      # Loopback, so app/config.py asks for no TLS. The suite drops every table of
+      # the database HARNESS_TEST_DATABASE_URL names.
+      DATABASE_URL: postgresql://postgres:harness@127.0.0.1:5432/harness_test
+      HARNESS_TEST_DATABASE_URL: postgresql://postgres:harness@127.0.0.1:5432/harness_test
       OPENROUTER_API_KEY: test-key
       ADMIN_TOKEN: test-token
 
@@ -55,10 +50,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          # 3.11 is load-bearing, not incidental: `libsql` is a compiled
-          # extension with no pure-Python fallback, and 0.1.11 publishes no
-          # wheel for every newer interpreter (STORY-001 §5). A version bump
-          # here needs the wheel matrix checked first.
+          # The version the image runs (Dockerfile).
           python-version: "3.11"
           cache: "pip"
 

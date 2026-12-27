@@ -24,7 +24,7 @@ It drops and creates tables, so it refuses any host that is not this machine.
     docker run -d --name harness-libsql-bench -p 8130:8080 -e SQLD_NODE=primary \\
       -v harness-libsql-bench-data:/var/lib/sqld ghcr.io/tursodatabase/libsql-server@sha256:6dd3...3a67
     docker run -d --name harness-pg-bench -p 5433:5432 -e POSTGRES_PASSWORD=bench \\
-      -v harness-pg-bench-data:/var/lib/postgresql/data postgres:17.11@sha256:ff87...3b4f
+      -v harness-pg-bench-data:/var/lib/postgresql/data postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
 
     python scripts/bench_storage.py --mode raw --out raw.json
     git archive 9d5f4dd | tar -x -C <dir>   # the last libSQL version
@@ -568,7 +568,7 @@ def app_worker(part: str, container: str, seconds: float, rows: int) -> dict:
     """One part, in a process of its own that imports the tree in the working directory."""
     sys.path.insert(0, os.getcwd())
     from app.db import database
-    from app.db.models import AuditLog, User
+    from app.db.models import AuditLog
 
     def entry(n: int, user: str = "bench-user") -> Any:
         values = dict(zip((name for name, _ in AUDIT_COLUMNS), audit_values(n, user)))
@@ -629,15 +629,8 @@ def app_worker(part: str, container: str, seconds: float, rows: int) -> dict:
 
     if part == "seed":
         reset()
-        for first in range(0, rows, 1000):
-            batch = [entry(n, f"user-{n % 200}") for n in range(first, first + 1000)]
-            unit("bench_seed", kinds.IDEMPOTENT,
-                 lambda conn, batch=batch: [database._insert_audit_row(conn, e) for e in batch] and None)
-        for n in range(200):
-            database.insert_user(User(user_id=f"user-{n}", role="user", token_hash=f"hash-{n}"))
-        if "postgresql" in os.environ["DATABASE_URL"]:
-            with database.get_connection() as conn:
-                conn.execute("ANALYZE")
+        # Seeding is not measured, so it goes through the raw driver.
+        raw_seed(Postgres() if "postgresql" in os.environ["DATABASE_URL"] else Libsql(), rows)
         return {"rows": database.count_audit_logs()}
 
     reads = {
