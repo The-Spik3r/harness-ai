@@ -1,9 +1,9 @@
 ---
-description: Take one PRD end-to-end with PARALLEL stories — isolated worktrees + per-worktree libSQL, fan-out plan+implement, serial fan-in verify+merge+CI, PR marked ready
+description: Take one PRD end-to-end with PARALLEL stories — isolated worktrees + per-worktree PostgreSQL, fan-out plan+implement, serial fan-in verify+merge+CI, PR marked ready
 argument-hint: <PRD-ID | path/to/PRD.md> [--max-parallel N]
 ---
 
-# Orchestrate a PRD in parallel (isolated worktree + libSQL per story)
+# Orchestrate a PRD in parallel (isolated worktree + PostgreSQL per story)
 
 **PRD**: $ARGUMENTS
 
@@ -11,7 +11,7 @@ argument-hint: <PRD-ID | path/to/PRD.md> [--max-parallel N]
 
 Deliver a whole PRD on its epic branch, running several stories **at the same time**
 without losing a single quality gate. You are the **orchestrator**: you create the
-stories, then run them through isolated sandboxes — one git worktree and one libSQL
+stories, then run them through isolated sandboxes — one git worktree and one PostgreSQL
 container per story — so their plan and implement subagents never share a working tree
 or a database. You keep the two things that make the serial run trustworthy: **you verify
 every story yourself**, and **CI runs the full suite on every push**.
@@ -20,10 +20,10 @@ every story yourself**, and **CI runs the full suite on every push**.
 
 ```
    plan + implement (expensive, isolated)        verify + merge + CI (cheap, serial)
-   ┌─ slot 0: STORY-A  worktree A · libSQL :8100 ─┐
-   ├─ slot 1: STORY-B  worktree B · libSQL :8101 ─┤──►  orchestrator verifies ONE at a time,
-   ├─ slot 2: STORY-C  worktree C · libSQL :8102 ─┤     merges its branch → epic, regens index,
-   └─ slot 3: STORY-D  worktree D · libSQL :8103 ─┘     pushes, reads CI, frees the slot
+   ┌─ slot 0: STORY-A  worktree A · PostgreSQL :8100 ─┐
+   ├─ slot 1: STORY-B  worktree B · PostgreSQL :8101 ─┤──►  orchestrator verifies ONE at a time,
+   ├─ slot 2: STORY-C  worktree C · PostgreSQL :8102 ─┤     merges its branch → epic, regens index,
+   └─ slot 3: STORY-D  worktree D · PostgreSQL :8103 ─┘     pushes, reads CI, frees the slot
 ```
 
 The heavy work (explore, plan, code, targeted tests) happens in parallel in sandboxes.
@@ -42,12 +42,12 @@ progress. Stop and ask the user (AskUserQuestion) **only** for a genuine ambigui
 the code and a sensible default cannot resolve and where a wrong guess means redoing work.
 Everything else: decide, record it, continue.
 
-**Concurrency (`--max-parallel`, default 4).** Each slot costs one worktree, one libSQL
+**Concurrency (`--max-parallel`, default 4).** Each slot costs one worktree, one PostgreSQL
 container, one subagent, and burns usage limits in parallel. On an 8-core / 40 GB dev box
 4 is comfortable and 6 is the ceiling. **Lower it for GPU/embedder-heavy stories** (e.g.
 PRD-024's in-process embedder): several worktrees each loading an embedding model contend
 for the single GPU's VRAM — run those stories at `--max-parallel 1–2` or let them land in
-their own wave. The everyday `harness-libsql-dev` on :8080 is never touched; parallel
+their own wave. The everyday `harness-pg-test` on :5433 is never touched; parallel
 containers start at :8100 (`--base-port`).
 
 **Model split** (Agent tool `model` param):
@@ -99,7 +99,7 @@ git worktree list
 | Epic branch missing | `git checkout {base_branch} && git pull --ff-only && git checkout -b {epic_branch}` |
 | Epic branch exists, not current | `git checkout {epic_branch}` |
 | Already on epic branch | Proceed |
-| `docker` not usable | STOP: this command needs Docker for per-worktree libSQL |
+| `docker` not usable | STOP: this command needs Docker for per-worktree PostgreSQL |
 
 The **main checkout stays on the epic branch for the whole run** and is where YOU merge,
 regen the index, and push. Subagents never touch it — each works in its own worktree.
@@ -110,7 +110,7 @@ A previous run may have left worktrees or containers behind. Clear them before s
 
 ```bash
 PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_status.py {PRD-ID}   # shows live worktrees + containers
-PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_down.py --all         # removes wt/* worktrees + harness-libsql-wt-* containers (keeps unmerged branches)
+PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_down.py --all         # removes wt/* worktrees + harness-pg-wt-* containers (keeps unmerged branches)
 ```
 
 `wt_down.py --all` keeps any unmerged branch (nothing is lost); it only clears checkouts and
@@ -173,12 +173,12 @@ then merges your branch. Report only what you actually did and saw.
   read, write and run is under WT_DIR. Never `cd` into the main checkout or another worktree.
 - You are on branch **WT_BRANCH**, already checked out in WT_DIR. **Never** switch, create,
   rebase, merge, push, amend or force any branch. Commit on WT_BRANCH, in WT_DIR, only.
-- Your database is **your own** libSQL container. Run every test with the env the orchestrator
-  gave you: `HARNESS_TEST_LIBSQL_URL` and `DATABASE_URL` point at YOUR port, `TURSO_AUTH_TOKEN`
-  empty. Never target another slot's URL or the shared `harness-libsql-dev` on :8080.
+- Your database is **your own** PostgreSQL container. Run every test with the env the orchestrator
+  gave you: `HARNESS_TEST_DATABASE_URL` and `DATABASE_URL` point at YOUR port.
+  Never target another slot's URL or the shared `harness-pg-test` on :5433.
 - Run Python with **WT_PYTHON** (the main checkout's venv), with **cwd = WT_DIR**, so you
   import your worktree's code against the shared dependencies. Example targeted run:
-  `cd "$WT_DIR" && HARNESS_TEST_LIBSQL_URL=$URL DATABASE_URL=$URL TURSO_AUTH_TOKEN= PYTHONUTF8=1 "$WT_PYTHON" -m pytest -q -p no:cacheprovider <files>`
+  `cd "$WT_DIR" && HARNESS_TEST_DATABASE_URL=$URL DATABASE_URL=$URL PYTHONUTF8=1 "$WT_PYTHON" -m pytest -q -p no:cacheprovider <files>`
 
 ## Commands you follow
 - PLAN subagent: follow `.agents/commands/plan.md` phase by phase (SCAN SKILLS and UPDATE STORY
@@ -187,13 +187,13 @@ then merges your branch. Report only what you actually did and saw.
   orchestrator names. Design points in your prompt are binding. Keep the plan under ~12 KB.
 - IMPLEMENT subagent: follow `.agents/commands/implement.md` phase by phase.
   - **Do NOT run the full suite** — CI runs it on every push. Run, in ONE pytest call against
-    YOUR libSQL: the new/changed test files, the `tests/test_<module>.py` of each module you
+    YOUR PostgreSQL: the new/changed test files, the `tests/test_<module>.py` of each module you
     changed, the tests the plan names, and the guard tests that apply (`test_pii_redaction_integration.py`
     when you rename/remove a test; `test_untouched_app.py` when you touch `app/`). Aim under ~10 min.
     Record exact pass/fail/skip counts. In the report write "Full suite: GitHub CI on push (user decision)".
   - Because your DB is your own, you may run pytest freely — but still never start a second
-    pytest **inside your own worktree** at the same time (one libSQL server, one writer).
-  - Chaos (`--run-chaos`) and e2e (`--run-e2e`) tests restart the libSQL container. They are
+    pytest **inside your own worktree** at the same time (one PostgreSQL server, one writer).
+  - Chaos (`--run-chaos`) and e2e (`--run-e2e`) tests restart the PostgreSQL container. They are
     skipped by default; run them only if your story is about them — they restart YOUR container
     only, which is safe, but never point them at :8080.
   - Renaming/removing a pre-existing test: register the old name in `_DELIBERATELY_SUPERSEDED_TESTS`.
@@ -261,7 +261,7 @@ Bring the sandbox up, then launch the plan subagent in the background:
 PYTHONIOENCODING=utf-8 .venv/Scripts/python .agents/scripts/wt_up.py {STORY-ID} --prd {PRD-ID} --slot {N}
 ```
 
-It prints the slot's env block (WT_DIR, WT_BRANCH, WT_PYTHON, HARNESS_TEST_LIBSQL_URL,
+It prints the slot's env block (WT_DIR, WT_BRANCH, WT_PYTHON, HARNESS_TEST_DATABASE_URL,
 DATABASE_URL, WT_CONTAINER, WT_PORT). Launch the plan subagent (Agent tool, `model: sonnet`,
 **run in background** so other slots proceed), pasting that env block into its prompt:
 
@@ -319,7 +319,7 @@ once. In the slot's worktree first:
       targeted-test counts and every AC marked with its proving test (grep, don't read whole)
 - [ ] Read the core of the diff (`git -C {WT_DIR} show {sha} -- <2–3 AC-carrying files>`): it implements
       the ACs and the brief's conventions; `--stat` is enough for the rest
-- [ ] **Spot-check** one key behaviour with a small script in the scratchpad against the slot's libSQL
+- [ ] **Spot-check** one key behaviour with a small script in the scratchpad against the slot's PostgreSQL
 
 If wrong: resume the same agent with SendMessage listing the exact defects, or fix it yourself in
 WT_DIR and commit `fix({PRD-ID}): {STORY-ID} <what>`. Only when the story is truly done, **merge it
@@ -388,7 +388,7 @@ explicit staging) on the epic before launching the next subagent, so worktrees f
 | Subagent hit the usage limit mid-work | Resume with SendMessage ("continue from where you stopped") |
 | Subagent hit the limit before writing | Relaunch fresh, same prompt, same slot |
 | Subagent stopped on "dirty working tree" for its own story's files | Resume it: those files belong to the story |
-| A libSQL container died / tests error at fixture setup in one slot | `wt_down.py --slot {N}` then `wt_up.py {STORY-ID} --prd {PRD-ID} --slot {N}`, resume the agent |
+| A PostgreSQL container died / tests error at fixture setup in one slot | `wt_down.py --slot {N}` then `wt_up.py {STORY-ID} --prd {PRD-ID} --slot {N}`, resume the agent |
 | Merge conflict you cannot resolve safely | Keep the branch, mark the story `blocked`, finish the other slots, raise it in Phase 6 |
 | A change appears in a worktree that the agent does not claim | Back it up to the scratchpad, diff vs HEAD, then restore; report in Phase 6 |
 
@@ -471,7 +471,7 @@ Review and merge the PR when approved.
 - **Parallel work, serial gates.** Plan and implement run in parallel in isolated worktrees. Plan
   verification, implementation verification, the merge into the epic, and CI reading are **one story
   at a time**, by you. Never two merges at once.
-- **One worktree + one libSQL container + one port per slot.** Subagents never leave their worktree,
+- **One worktree + one PostgreSQL container + one port per slot.** Subagents never leave their worktree,
   never touch :8080, never push or merge. The main checkout stays on the epic for the whole run.
 - A story is **ready** only when all its `depends_on` are merged (`done`). That gating keeps dependent
   stories forking from an epic that already contains their deps — correctness does not rely on timing.
