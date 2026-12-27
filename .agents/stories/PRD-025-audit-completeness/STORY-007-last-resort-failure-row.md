@@ -7,17 +7,17 @@ type: feature
 priority: high
 complexity: medium
 phase: "3 - The pipeline"
-status: todo
+status: done
 labels: [backend, pipeline, audit]
 epic_branch: epic/PRD-025-audit-completeness
-plan: null
-report: null
-commit: null
+plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-007-last-resort-failure-row.plan.md
+report: .agents/reports/PRD-025-audit-completeness/STORY-007-last-resort-failure-row.report.md
+commit: b0d6da0
 depends_on: [STORY-006]
 blocks: [STORY-013]
 skills: []
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # STORY-007: Every exit after the upstream call writes a row

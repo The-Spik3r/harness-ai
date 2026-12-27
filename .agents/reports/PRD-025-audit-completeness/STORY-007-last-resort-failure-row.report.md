@@ -3,7 +3,7 @@ story: STORY-007
 prd: PRD-025
 plan: .agents/plans/PRD-025-audit-completeness/completed/STORY-007-last-resort-failure-row.plan.md
 epic_branch: epic/PRD-025-audit-completeness
-commit: pending
+commit: b0d6da0
 status: COMPLETE
 completed: 2026-12-27
 ---
@@ -12,7 +12,7 @@ completed: 2026-12-27
 
 **Plan**: `.agents/plans/PRD-025-audit-completeness/completed/STORY-007-last-resort-failure-row.plan.md`
 **Epic Branch**: `epic/PRD-025-audit-completeness` (committed on `wt/PRD-025/STORY-007`)
-**Commit**: pending
+**Commit**: `b0d6da0`
 
 ## Summary
 
