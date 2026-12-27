@@ -16,12 +16,11 @@ caller runs it. That exclusivity is kept -- the caller that finds the open
 window elapsed flips the state to `half_open` and sets `_probing` while it holds
 `_lock`, and every other caller sees the claim and is refused -- but the probe
 itself runs after `_lock` is released, for two reasons. First, a probe is a
-network call that may stall for the driver's whole connect time (there is no read
-timeout); holding the lock across it would make every other caller, and
+network call that may stall until its connect or statement timeout; holding the lock across it would make every other caller, and
 `status()` (which `/ready` calls), block behind it instead of being refused at
-once. Second, the probe takes the storage module's `_client_lock`. Because this
-breaker never holds its own lock while it runs the probe, and nothing holding
-`_client_lock` ever calls the breaker, **no thread holds both locks**, so a
+once. Second, the probe takes the locks of the storage module's connection
+pool. Because this breaker never holds its own lock while it runs the probe, and
+nothing inside the pool ever calls the breaker, **no thread holds both**, so a
 lock-order deadlock cannot exist.
 
 **`probe=None`** is for a breaker whose half-open trial is a real request (PRD-022
