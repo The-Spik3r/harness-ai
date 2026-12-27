@@ -6,7 +6,7 @@
 
 ## Progress
 
-11/15 stories done — 73%
+13/15 stories done — 87%
 
 ## Stories
 
@@ -26,7 +26,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 | STORY-010 | Discovery rows for tools/list and prompts/get | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-010-mcp-discovery-rows.plan.md) | `2413115` |
 | STORY-011 | GET /audit/discovery | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-011-audit-discovery-endpoint.plan.md) | `c62e9cf` |
 | STORY-012 | Stream state in GET /audit and the Register | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-012-audit-visibility.plan.md) | `bc7153c` |
-| STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ⬜ todo | medium | — | — |
+| STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-013-completeness-proof-suite.plan.md) | `a348d86` |
 | STORY-014 | Measure the first-token cost of write-ahead | technical | ⬜ todo | small | — | — |
 | STORY-015 | Docs, deployment notes and roadmap | technical | ⬜ todo | small | — | — |
 
