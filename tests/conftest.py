@@ -156,6 +156,8 @@ _DB_NODEIDS: tuple[str, ...] = (
     "tests/test_measure_v1_latency.py::test_a_blocked_request_ends_the_run_without_a_report",
     # A child process that creates, uses and drops a database of its own on the server.
     "tests/test_measure_mcp_latency.py::test_a_short_run_reports_both_arms_and_at_most_three_units",
+    # The same, for the write-ahead measurement (PRD-025 STORY-014).
+    "tests/test_measure_write_ahead_latency.py::test_a_short_run_reports_the_three_arms_and_drops_its_database",
 )
 
 

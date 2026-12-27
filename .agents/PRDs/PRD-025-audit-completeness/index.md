@@ -6,7 +6,7 @@
 
 ## Progress
 
-13/15 stories done — 87%
+14/15 stories done — 93%
 
 ## Stories
 
@@ -27,7 +27,7 @@ All stories commit on the epic branch `epic/PRD-025-audit-completeness`. No per-
 | STORY-011 | GET /audit/discovery | feature | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-011-audit-discovery-endpoint.plan.md) | `c62e9cf` |
 | STORY-012 | Stream state in GET /audit and the Register | feature | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-012-audit-visibility.plan.md) | `bc7153c` |
 | STORY-013 | Off-is-today replay, kill-mid-stream e2e and the T4 window | technical | ✅ done | medium | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-013-completeness-proof-suite.plan.md) | `a348d86` |
-| STORY-014 | Measure the first-token cost of write-ahead | technical | ⬜ todo | small | — | — |
+| STORY-014 | Measure the first-token cost of write-ahead | technical | ✅ done | small | [plan](../../plans/PRD-025-audit-completeness/completed/STORY-014-write-ahead-latency.plan.md) | `528d926` |
 | STORY-015 | Docs, deployment notes and roadmap | technical | ⬜ todo | small | — | — |
 
 ## Status Icons
