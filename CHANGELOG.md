@@ -6,11 +6,19 @@ Versions 0.2.0 to 0.5.0 were tagged after the fact, on 2026-12-19, at the merge 
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-27
+
 ### Changed — action required
 - **Storage moved from libSQL / Turso to PostgreSQL.** `DATABASE_URL` now takes `postgresql://`; the old value stops startup. The compose stacks bring a `postgres` service and need `POSTGRES_PASSWORD`. Copy the data with `scripts/migrate_to_postgres.py`, and set up backups: see [Moving from libSQL / Turso](docs/deployment.md#moving-from-libsql--turso) and [Backup and restore](docs/deployment.md#backup-and-restore). Why, with the benefits and the costs: [Architecture decisions](docs/decisions.md#2-postgresql-replaces-libsql--turso).
 - `scripts/migrate_to_turso.py` is gone; the new script also reads its source, a SQLite file.
 
 ### Added
+- **Audit completeness** ([PRD-025](.agents/PRDs/PRD-025-audit-completeness/PRD.md)): three switches, all off by default, for cases where a request could leave no audit row. See [Turn on audit completeness](docs/deployment.md#turn-on-audit-completeness).
+  - `AUDIT_STREAM_WRITE_AHEAD` records a real-time stream before its first content leaves; a stream cut by a crash is later marked `incomplete`, after `AUDIT_STREAM_STALE_SECONDS`.
+  - `AUDIT_WRITE_DEADLINE_SECONDS` (2 recommended) journals an audit write held up by a stalled database, and releases the answer.
+  - `MCP_AUDIT_DISCOVERY` writes a row for each `tools/list` and resolved `prompts/get`, served by the new `GET /audit/discovery`.
+- Always on, with no switch: a failure row when an unexpected error follows the model call, and the hash and length of delivered reasoning, never its text.
+- `GET /audit` returns the stream state and filters by `?stream_state=`; the Register marks `OPEN` and `INCOMPLETE` rows; `GET /storage/status` has four new counters.
 - `DB_POOL_MAX_SIZE`, `DB_CONNECT_TIMEOUT_SECONDS`, `DB_STATEMENT_TIMEOUT_SECONDS`.
 - Failure class `rolled_back` in `GET /storage/status` and the logs: a deadlock or timeout the server undid.
 - [Architecture decisions](docs/decisions.md): why each architecture change was made.
@@ -18,6 +26,13 @@ Versions 0.2.0 to 0.5.0 were tagged after the fact, on 2026-12-19, at the merge 
 ### Fixed
 - One thread's rollback no longer discards another's audit row that was then reported as saved.
 - A slow or silent database no longer freezes the whole process, only the calls that wait for it, and those end after a timeout.
+
+### Known limitations
+- With the default settings, four audit gaps stay open until their switch is on. All eleven known gaps, with reasons: [What is still not covered](docs/deployment.md#what-is-still-not-covered).
+- Write-ahead adds one durable commit before the first content, about 30 ms median on the one machine measured.
+- A stream longer than `AUDIT_STREAM_STALE_SECONDS` reads `incomplete` until it closes.
+- Rows written to PostgreSQL are not copied back if you return to 0.6.0. Drain the audit journal before going back: see [Going back to a build without PRD-025](docs/deployment.md#going-back-to-a-build-without-prd-025).
+- Not verified: a remote PostgreSQL over TLS, and hours of continuous load.
 
 ## [0.6.0] — 2026-12-26
 
@@ -86,6 +101,7 @@ Versions 0.2.0 to 0.5.0 were tagged after the fact, on 2026-12-19, at the merge 
 - The harness MVP ([PRD-001](.agents/PRDs/PRD-001-harness-ia/PRD.md)): `POST /query` with exact-match duplicate detection (24 h), prompt-injection blocking from a pattern list, and full audit logging.
 - A Reflex chat UI ([PRD-002](.agents/PRDs/PRD-002-reflex-chat-ui/PRD.md)).
 
+[0.7.0]: https://github.com/The-Spik3r/harness-ai/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/The-Spik3r/harness-ai/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/The-Spik3r/harness-ai/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/The-Spik3r/harness-ai/compare/v0.3.0...v0.4.0
