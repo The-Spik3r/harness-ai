@@ -268,9 +268,18 @@ def test_init_db_adds_action_decisions_to_a_pre_prd_database_and_alters_nothing(
         ("table", "dedup_embeddings"),
         ("index", "idx_dedup_embeddings_scope"),
         ("index", "idx_dedup_embeddings_ts"),
+        # PRD-025 STORY-003: the stream-state index. As with write_id, the
+        # legacy audit_logs already has the columns, so only the index is new.
+        ("index", "idx_audit_logs_stream_state"),
         # PostgreSQL indexes a primary key under a name of its own.
         ("index", "action_decisions_pkey"),
         ("index", "dedup_embeddings_pkey"),
+        # PRD-025 D11 (STORY-010): the MCP discovery table and its two indexes,
+        # created whatever the switch says; nothing pre-existing is ALTERed.
+        ("table", "mcp_discovery"),
+        ("index", "idx_mcp_discovery_user_ts"),
+        ("index", "idx_mcp_discovery_write_id"),
+        ("index", "mcp_discovery_pkey"),
     }
     assert {key: after[key] for key in before} == before  # byte-identical
     assert get_user("dana").role == "user"

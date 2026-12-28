@@ -109,6 +109,12 @@ COLUMN_ATTEMPT_TITLE = "Which upstream attempt of the request this row records"
 # hover/assistive text so it is not only a caps word.
 LIVE_LABEL = "LIVE"
 LIVE_TITLE = "Delivered in real time"
+# PRD-025 F8: the marks beside LIVE on a real-time row that has not finished,
+# or never did.
+STREAM_OPEN_LABEL = "OPEN"
+STREAM_OPEN_TITLE = "Released to the client, not finished yet"
+STREAM_INCOMPLETE_LABEL = "INCOMPLETE"
+STREAM_INCOMPLETE_TITLE = "Released to the client, never finished"
 COLUMN_TOKENS = "Tokens"
 # PRD-013 (STORY-015): the head keeps its one word, and this states the order
 # of the "2,140 / 312" cell once, on hover, rather than on every row. A head
@@ -621,6 +627,10 @@ STORAGE_LABEL_BREAKER_OPENS = "Times the circuit opened"
 STORAGE_LABEL_APPENDED = "Entries journaled"
 STORAGE_LABEL_DRAINED = "Entries drained"
 STORAGE_LABEL_TORN = "Torn entries discarded"
+STORAGE_LABEL_STREAM_OPENED = "Stream rows opened"
+STORAGE_LABEL_STREAM_CLOSED = "Stream rows closed"
+STORAGE_LABEL_STREAM_SWEPT = "Stream rows marked incomplete"
+STORAGE_LABEL_STALLED = "Audit writes stalled"
 STORAGE_SIZE_TEMPLATE = "{used} of {limit} bytes"
 STORAGE_YES = "yes"
 STORAGE_NO = "no"

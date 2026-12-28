@@ -44,8 +44,11 @@ Decisions recorded with the orchestrator (plan "Deviations"):
 - `oldest_timestamp()` is the oldest pending entry's `appended_at`.
 - The journal never mints a `write_id`: an audit entry uses `audit.write_id`, a
   decisions-only entry uses the caller's `write_id`: the audit row's own
-  (STORY-010), unique among pending entries because that row committed rather
-  than journaled.
+  (STORY-010). That row committed, so the only entry that can be pending under
+  the key is its write-ahead `open` one, which this entry supersedes.
+- One pending entry per `write_id`, final wins (PRD-025 D2, D6): a `closed`
+  entry, or a decisions-only one, supersedes a pending `open` entry, on append
+  and on adoption. Any other duplicate is refused. The file format is unchanged.
 - `AuditUnavailableError` is also the startup error for an unwritable directory,
   raised at open, never at import.
 - This module imports no settings; `app/config.py` imports
@@ -184,6 +187,19 @@ def _decode(line: bytes) -> tuple[Optional[JournalEntry], Optional[str], Optiona
         return None, write_id, "undecodable"
 
 
+def _supersedes(new: JournalEntry, old: JournalEntry) -> bool:
+    """True when `new` retires `old`, both under one `write_id` (PRD-025 D2, D6).
+
+    Only a pending `open` row can be retired, and only by its `closed` row or by
+    a decisions-only entry. The latter carries the `audit_id` of a row already
+    committed under this key, so the `open` insert it retires could only have
+    been a `DO NOTHING` no-op.
+    """
+    if old.audit is None or old.audit.stream_state != "open":
+        return False
+    return new.audit is None or new.audit.stream_state == "closed"
+
+
 def _try_lock(fd: int) -> bool:
     """Take the exclusive lock on `fd`; False when someone else holds it."""
     try:
@@ -244,7 +260,8 @@ class AuditJournal:
         self._max_bytes = max_bytes
         self._workers = pipeline_max_workers
         self._mutex = threading.Lock()
-        self._pending: "OrderedDict[str, tuple[JournalEntry, _JournalFile]]" = OrderedDict()
+        # write_id -> (entry, its file, its record in that file's `records`).
+        self._pending: "OrderedDict[str, tuple[JournalEntry, _JournalFile, list]]" = OrderedDict()
         self._by_key: dict[tuple[str, str], dict[str, AuditLog]] = {}
         self._adopted: list[_JournalFile] = []
         self._torn_tail_discarded = 0
@@ -309,6 +326,11 @@ class AuditJournal:
         `AuditUnavailableError` when the journal is closed or broken, the line
         would pass AUDIT_BUFFER_MAX_BYTES (nothing written), or the write fails
         (rolled back by truncation).
+
+        A pending `open` entry under the same `write_id` is retired when
+        `_supersedes` says so (PRD-025 D6), only after the new line is fsynced:
+        a failed or refused append leaves `open` pending. Any other duplicate
+        is a ValueError.
         """
         decisions = tuple(decisions)
         entry_write_id = self._validate(audit, decisions, audit_id, write_id)
@@ -320,7 +342,8 @@ class AuditJournal:
                 raise AuditUnavailableError("audit journal is closed")
             if self._broken:
                 raise AuditUnavailableError("audit journal is unusable after a failed write")
-            if entry_write_id in self._pending:
+            held = self._pending.get(entry_write_id)
+            if held is not None and not _supersedes(entry, held[0]):
                 raise ValueError(f"write_id {entry_write_id!r} is already pending in the journal")
             if self._bytes_locked() + len(line) > self._max_bytes:
                 raise AuditUnavailableError(
@@ -343,8 +366,14 @@ class AuditJournal:
                     self._broken = True
                 raise AuditUnavailableError("audit journal write failed") from exc
             own.size = previous + len(line)
-            own.records.append([entry_write_id, own.size, False])
-            self._index(entry, own)
+            record = [entry_write_id, own.size, False]
+            own.records.append(record)
+            # Retired only now that the new line is durable and recorded: the
+            # other order could compact away the file that holds it.
+            retired = self._retire(entry_write_id) if held is not None else None
+            self._index(entry, own, record)
+            if retired is not None:
+                self._advance(retired)
             storage_counters.journal_appended()  # after fsync + index: a refused append counts nothing
             logger.info(
                 "journal append write_id=%s user_id=%s decisions=%d bytes=%d",
@@ -364,6 +393,10 @@ class AuditJournal:
             if write_id is not None and write_id != audit.write_id:
                 raise ValueError("write_id must equal audit.write_id")
             entry_write_id = audit.write_id
+            # An open row is written before any decision is recorded, so
+            # superseding it never has decisions to merge or drop (PRD-025 D6).
+            if audit.stream_state == "open" and decisions:
+                raise ValueError("an open audit row carries no decisions")
         else:
             if not isinstance(audit_id, int) or isinstance(audit_id, bool):
                 raise ValueError("a decisions-only entry needs the audit_id of its audit row")
@@ -379,14 +412,14 @@ class AuditJournal:
                 raise ValueError("a journaled decision has no database id yet")
         return entry_write_id
 
-    def _index(self, entry: JournalEntry, jfile: _JournalFile) -> None:
-        self._pending[entry.write_id] = (entry, jfile)
+    def _index(self, entry: JournalEntry, jfile: _JournalFile, record: list) -> None:
+        self._pending[entry.write_id] = (entry, jfile, record)
         audit = entry.audit
         if audit is not None and audit.dedup_key is not None:
             self._by_key.setdefault((audit.user_id, audit.dedup_key), {})[entry.write_id] = audit
 
     def _unindex(self, write_id: str) -> None:
-        entry, _ = self._pending.pop(write_id)
+        entry, _, _ = self._pending.pop(write_id)
         audit = entry.audit
         if audit is not None and audit.dedup_key is not None:
             key = (audit.user_id, audit.dedup_key)
@@ -395,33 +428,50 @@ class AuditJournal:
             if not bucket:
                 self._by_key.pop(key, None)
 
+    def _retire(self, write_id: str) -> _JournalFile:
+        """Drop a pending entry and flag its own line drained; return its file.
+
+        By the held record, never by the first line with this id: an `open` and
+        its `closed` share a `write_id` and usually a file (PRD-025 D6).
+        """
+        _, jfile, record = self._pending[write_id]
+        self._unindex(write_id)
+        record[2] = True
+        return jfile
+
+    def _advance(self, jfile: _JournalFile) -> None:
+        """Move `jfile`'s checkpoint past its drained head; compact when none is left."""
+        advanced = False
+        while jfile.records and jfile.records[0][2]:
+            jfile.checkpoint = jfile.records.pop(0)[1]
+            advanced = True
+        if not jfile.records:
+            self._compact(jfile)
+        elif advanced:
+            self._write_checkpoint(jfile)
+
     # -- drain side ------------------------------------------------------
 
     def pending(self) -> list[JournalEntry]:
         """Snapshot of undrained entries, oldest first."""
         with self._mutex:
-            return [entry for entry, _ in self._pending.values()]
+            return [entry for entry, _, _ in self._pending.values()]
 
-    def mark_drained(self, write_id: str) -> None:
-        """Record that `write_id` reached the database; advance the checkpoint
-        and compact a fully drained file. KeyError for an unknown id."""
+    def mark_drained(self, drained: "str | JournalEntry") -> None:
+        """Record that an entry reached the database; advance the checkpoint
+        and compact a fully drained file. KeyError for an unknown id.
+
+        Given the entry itself (the drainer), one superseded while it was being
+        drained is left alone: what is pending under its id is the newer entry
+        (PRD-025 D6). Given a `write_id`, whatever is pending under it.
+        """
+        write_id = drained if isinstance(drained, str) else drained.write_id
         with self._mutex:
             if write_id not in self._pending:
                 raise KeyError(write_id)
-            _, jfile = self._pending[write_id]
-            self._unindex(write_id)
-            for record in jfile.records:
-                if record[0] == write_id:
-                    record[2] = True
-                    break
-            advanced = False
-            while jfile.records and jfile.records[0][2]:
-                jfile.checkpoint = jfile.records.pop(0)[1]
-                advanced = True
-            if not jfile.records:
-                self._compact(jfile)
-            elif advanced:
-                self._write_checkpoint(jfile)
+            if not isinstance(drained, str) and self._pending[write_id][0] is not drained:
+                return
+            self._advance(self._retire(write_id))
             storage_counters.journal_drained()  # not on KeyError: only a real drain counts
 
     def _write_checkpoint(self, jfile: _JournalFile) -> None:
@@ -499,7 +549,7 @@ class AuditJournal:
             return self._oldest_locked()
 
     def _oldest_locked(self) -> Optional[str]:
-        return min((e.appended_at for e, _ in self._pending.values()), default=None)
+        return min((e.appended_at for e, _, _ in self._pending.values()), default=None)
 
     def adopted_files(self) -> int:
         with self._mutex:
@@ -569,11 +619,19 @@ class AuditJournal:
         if discarded > 0:
             storage_counters.torn_tail_discarded(discarded)
         for entry, end in entries:
-            if entry.write_id in self._pending:
-                jfile.records.append([entry.write_id, end, True])  # replayed copy, already queued
-                continue
-            jfile.records.append([entry.write_id, end, False])
-            self._index(entry, jfile)
+            record = [entry.write_id, end, False]
+            jfile.records.append(record)
+            held = self._pending.get(entry.write_id)
+            if held is not None:
+                # Files load by name, not by age, so the rule works both ways
+                # round: the superseding entry stays whichever came first.
+                if not _supersedes(entry, held[0]):
+                    record[2] = True  # replayed or superseded copy
+                    continue
+                retired = self._retire(entry.write_id)
+                if retired is not jfile:  # this file's head is advanced below
+                    self._advance(retired)
+            self._index(entry, jfile, record)
         while jfile.records and jfile.records[0][2]:
             jfile.checkpoint = jfile.records.pop(0)[1]
         logger.info("journal adopted file=%s entries=%d discarded=%d", path.name, len(entries), discarded)

@@ -588,10 +588,11 @@ def test_every_direct_log_query_call_passes_the_three_fields():
     from 11 to 12; the three-field requirement below is unchanged and covers it.
     PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce),
     so it went from 12 to 13.
+    PRD-025 D3 added the write-ahead `open` row (STORY-006): 14.
     """
     sites = _scan().log_query
 
-    assert len(sites) == 13, [f"{path}:{lineno}" for path, _, _, lineno in sites]
+    assert len(sites) == 14, [f"{path}:{lineno}" for path, _, _, lineno in sites]
     required = {"ingress", "message_count", "conversation_key"}
     missing = [
         f"{path}:{lineno} lacks {sorted(required - keywords)}"
@@ -606,10 +607,11 @@ def test_every_log_query_call_passes_the_two_delivery_fields():
     and `reasoning_shown`, so the sites cannot omit them at run time either;
     this scan pins the twelve (eleven in the pipeline, one in the router) so a
     new arm that spreads `**kwargs` over them cannot hide a forgotten value.
-    Thirteen since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce)."""
+    Thirteen since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
+    Fourteen since PRD-025 D3 added the write-ahead `open` row (STORY-006)."""
     sites = _scan().log_query
 
-    assert len(sites) == 13, [f"{path}:{lineno}" for path, _, _, lineno in sites]
+    assert len(sites) == 14, [f"{path}:{lineno}" for path, _, _, lineno in sites]
     required = {"streamed_realtime", "reasoning_shown"}
     missing = [
         f"{path}:{lineno} lacks {sorted(required - keywords)}"
@@ -628,7 +630,8 @@ def test_every_pipeline_log_query_call_passes_ignored_params():
     elsewhere = [site for site in sites if site[0] != "app/services/query_pipeline.py"]
 
     # Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
-    assert len(pipeline) == 12, [f"{path}:{lineno}" for path, _, _, lineno in pipeline]
+    # Thirteen since PRD-025 D3 added the write-ahead `open` row (STORY-006).
+    assert len(pipeline) == 13, [f"{path}:{lineno}" for path, _, _, lineno in pipeline]
     missing = [
         f"{path}:{lineno}" for path, _, keywords, lineno in pipeline
         if "ignored_params" not in keywords
@@ -647,7 +650,8 @@ def test_every_pipeline_log_query_call_passes_request_id():
     pipeline = [site for site in sites if site[0] == "app/services/query_pipeline.py"]
 
     # Twelve since PRD-024 STORY-009 added the semantic enforce-hold arm (step 4b, D-enforce).
-    assert len(pipeline) == 12, [f"{path}:{lineno}" for path, _, _, lineno in pipeline]
+    # Thirteen since PRD-025 D3 added the write-ahead `open` row (STORY-006).
+    assert len(pipeline) == 13, [f"{path}:{lineno}" for path, _, _, lineno in pipeline]
     missing = [
         f"{path}:{lineno}" for path, _, keywords, lineno in pipeline
         if "request_id" not in keywords

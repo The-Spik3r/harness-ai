@@ -39,6 +39,8 @@ EXPECTED_MATCHER = (
     "/audit",
     # PRD-016 F11 (STORY-016): GET /audit/actions; /audit is an exact token.
     "/audit/actions",
+    # PRD-025 F8 (STORY-011): GET /audit/discovery; exact token too.
+    "/audit/discovery",
     "/stats",
     "/health",
     # PRD-018 STORY-012 (F8): GET /storage/status; exact token, so a near-miss

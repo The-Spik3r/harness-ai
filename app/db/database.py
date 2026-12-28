@@ -3,7 +3,6 @@ import logging
 import os
 import random
 import re
-import socket
 import threading
 import time
 import uuid
@@ -49,6 +48,7 @@ from app.db.models import (
     CREATE_ACTION_DECISIONS_USER_TS_INDEX,
     CREATE_ACTION_DECISIONS_WRITE_ID_INDEX,
     CREATE_AUDIT_LOGS_DEDUP_INDEX,
+    CREATE_AUDIT_LOGS_STREAM_STATE_INDEX,
     CREATE_AUDIT_LOGS_TABLE,
     CREATE_AUDIT_LOGS_WRITE_ID_INDEX,
     CREATE_CHAT_MESSAGES_SESSION_INDEX,
@@ -58,6 +58,9 @@ from app.db.models import (
     CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
     CREATE_DEDUP_EMBEDDINGS_TABLE,
     CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
+    CREATE_MCP_DISCOVERY_TABLE,
+    CREATE_MCP_DISCOVERY_USER_TS_INDEX,
+    CREATE_MCP_DISCOVERY_WRITE_ID_INDEX,
     CREATE_USAGE_DAILY_TABLE,
     CREATE_USERS_TABLE,
     CREATE_USERS_TOKEN_HASH_INDEX,
@@ -66,6 +69,7 @@ from app.db.models import (
     AuditLog,
     Candidate,
     ChatSession,
+    McpDiscoveryRow,
     SemanticShadowRow,
     StoredMessage,
     UsageAdmission,
@@ -710,6 +714,7 @@ _CONSTRAINT_COLUMNS = {
     "dedup_embeddings_pkey": "dedup_embeddings.audit_id",
     "idx_audit_logs_write_id": "audit_logs.write_id",
     "idx_action_decisions_write_id": "action_decisions.write_id",
+    "idx_mcp_discovery_write_id": "mcp_discovery.write_id",
 }
 
 _MISSING_TABLE = "42P01"
@@ -1216,7 +1221,7 @@ def storage_status() -> StorageStatus:
             held_back_files=snap.held_back_files,
         )
     return StorageStatus(
-        instance=f"{socket.gethostname()}:{os.getpid()}",
+        instance=storage_counters.instance_id(),
         breaker=breaker,
         journal=view,
         counters=storage_counters.snapshot(),
@@ -1237,6 +1242,7 @@ _SCHEMA: tuple[tuple[str, str, Mapping[str, str], Mapping[str, str]], ...] = (
         {
             "idx_audit_logs_dedup": CREATE_AUDIT_LOGS_DEDUP_INDEX,
             "idx_audit_logs_write_id": CREATE_AUDIT_LOGS_WRITE_ID_INDEX,
+            "idx_audit_logs_stream_state": CREATE_AUDIT_LOGS_STREAM_STATE_INDEX,
         },
     ),
     (
@@ -1276,6 +1282,15 @@ _SCHEMA: tuple[tuple[str, str, Mapping[str, str], Mapping[str, str]], ...] = (
         {
             "idx_dedup_embeddings_scope": CREATE_DEDUP_EMBEDDINGS_SCOPE_INDEX,
             "idx_dedup_embeddings_ts": CREATE_DEDUP_EMBEDDINGS_TS_INDEX,
+        },
+    ),
+    (
+        "mcp_discovery",
+        CREATE_MCP_DISCOVERY_TABLE,
+        {},
+        {
+            "idx_mcp_discovery_write_id": CREATE_MCP_DISCOVERY_WRITE_ID_INDEX,
+            "idx_mcp_discovery_user_ts": CREATE_MCP_DISCOVERY_USER_TS_INDEX,
         },
     ),
 )
@@ -1324,11 +1339,21 @@ def init_db() -> None:
     dedup_embeddings` empties the table; otherwise a global sweep deletes rows
     older than `_DEDUP_EMBEDDING_RETENTION`. It rides the same transaction and the
     same `DB_BOOTSTRAP_ENABLED` gate, and the off path reads no clock.
+
+    PRD-025 STORY-003 adds five nullable `audit_logs` columns through the same
+    added-columns pass, and `idx_audit_logs_stream_state` after it: no
+    backfill, and a second boot issues no `ALTER`.
+
+    PRD-025 STORY-005 (F7, D13): with `AUDIT_STREAM_WRITE_AHEAD` on, the block
+    then marks stale `open` rows `incomplete`, skipping any row another
+    transaction holds, so a boot never waits on live traffic. Off issues no
+    statement and reads no clock.
     """
     if not settings.DB_BOOTSTRAP_ENABLED:
         return
 
     check_database_reachable()
+    swept = 0
     with get_connection() as conn:
         conn.allow(_SCHEMA_TIMEOUT_SECONDS)
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
@@ -1359,6 +1384,13 @@ def init_db() -> None:
                 " FOR UPDATE SKIP LOCKED)",
                 (cutoff,),
             )
+        # PRD-025 STORY-005 (F7, D13): the boot sweep. A row it skips is caught
+        # by the drainer's next sweep.
+        if settings.AUDIT_STREAM_WRITE_AHEAD:
+            swept = _sweep_stale_stream_rows(
+                conn, _stale_stream_cutoff(), STALE_STREAM_ERROR, skip_locked=True
+            )
+    _report_swept(swept)  # only after the commit
 
 
 def _existing_schema(conn: _Connection) -> set[str]:
@@ -1406,28 +1438,55 @@ _ON_WRITE_ID_CONFLICT = " ON CONFLICT(write_id) DO NOTHING RETURNING id"
 # Appended to an insert with no key to conflict on.
 _RETURNING_ID = " RETURNING id"
 
-_INSERT_AUDIT_LOG_SQL = """
-            INSERT INTO audit_logs (
-                timestamp, user_id, device, prompt_hash, prompt_preview,
-                response_hash, response_preview, model_used, tokens_used,
-                was_duplicate_blocked, suspicious_pattern, success, error_message,
-                pii_detected_input, pii_detected_output, pii_entities,
-                role, denied_permission, session_id, dedup_key,
-                pattern_role, pattern_action, profile,
-                ingress, message_count, input_tokens, output_tokens,
-                streamed, has_tool_calls, conversation_key, limit_exceeded,
-                ignored_params, write_id,
-                provider, upstream_model, provider_trust,
-                pii_input_relaxed, usage_estimated,
-                streamed_realtime, reasoning_shown,
-                stream_redaction_divergence, completion_id,
-                request_id, attempt, route_model, fallback_reason,
-                skipped_providers, cache_read_tokens, cache_write_tokens,
-                semantic_outcome, semantic_match_id, semantic_similarity
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-"""
+# The columns an audit insert names, in order (PRD-025 D2): written once, so
+# the statement and anything derived from it cannot name different columns.
+# `_insert_audit_row`'s value tuple is in this order; `id` is the database's.
+_AUDIT_LOG_INSERT_COLUMNS = (
+    "timestamp", "user_id", "device", "prompt_hash", "prompt_preview",
+    "response_hash", "response_preview", "model_used", "tokens_used",
+    "was_duplicate_blocked", "suspicious_pattern", "success", "error_message",
+    "pii_detected_input", "pii_detected_output", "pii_entities",
+    "role", "denied_permission", "session_id", "dedup_key",
+    "pattern_role", "pattern_action", "profile",
+    "ingress", "message_count", "input_tokens", "output_tokens",
+    "streamed", "has_tool_calls", "conversation_key", "limit_exceeded",
+    "ignored_params", "write_id",
+    "provider", "upstream_model", "provider_trust",
+    "pii_input_relaxed", "usage_estimated",
+    "streamed_realtime", "reasoning_shown",
+    "stream_redaction_divergence", "completion_id",
+    "request_id", "attempt", "route_model", "fallback_reason",
+    "skipped_providers", "cache_read_tokens", "cache_write_tokens",
+    "semantic_outcome", "semantic_match_id", "semantic_similarity",
+    "stream_state", "released_at", "stream_owner", "reasoning_hash", "reasoning_chars",
+)
+
+_INSERT_AUDIT_LOG_SQL = (
+    f"INSERT INTO audit_logs ({', '.join(_AUDIT_LOG_INSERT_COLUMNS)}) "
+    f"VALUES ({', '.join(['%s'] * len(_AUDIT_LOG_INSERT_COLUMNS))})"
+)
+
+# What the close leaves as the write-ahead row had it (PRD-025 D2, 6.4): the
+# key, the release instant and the process that released.
+_CLOSE_KEPT_COLUMNS = frozenset({"write_id", "released_at", "stream_owner"})
+
+# Appended to a keyed insert of a `closed` row, and of no other (PRD-025 D2,
+# 6.4): the final values replace an `open` or `incomplete` row. The WHERE leaves
+# a `closed` row and a row outside the stream states as they are, so a replay is
+# still a no-op, and like a conflict under DO NOTHING it returns no row. Under
+# READ COMMITTED the update waits for an uncommitted insert of the same key and
+# re-reads the row it locks, so no order of the two writers loses the close.
+_ON_WRITE_ID_CLOSE = (
+    " ON CONFLICT(write_id) DO UPDATE SET "
+    + ", ".join(
+        f"{column} = excluded.{column}"
+        for column in _AUDIT_LOG_INSERT_COLUMNS
+        if column not in _CLOSE_KEPT_COLUMNS
+    )
+    + " WHERE excluded.stream_state = 'closed'"
+    " AND audit_logs.stream_state IN ('open', 'incomplete')"
+    " RETURNING id"
+)
 
 
 def _keyed_kind(write_ids: Sequence[Optional[str]]) -> StatementKind:
@@ -1478,10 +1537,20 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
     same connection (see `_keyed_row_id`), so the id is the row's whichever
     attempt inserted it. Unkeyed:
     a plain INSERT (`write_id` NULL, no `ON CONFLICT`) and its `RETURNING id`.
+
+    A keyed `closed` row (PRD-025 D2) takes `_ON_WRITE_ID_CLOSE` instead: it
+    overwrites the `open` or `incomplete` row under its key, and reads the id
+    back the same way when the row there is already final.
     """
     keyed = entry.write_id is not None
+    if not keyed:
+        suffix = _RETURNING_ID
+    elif entry.stream_state == "closed":
+        suffix = _ON_WRITE_ID_CLOSE
+    else:
+        suffix = _ON_WRITE_ID_CONFLICT
     cursor = conn.execute(
-        _INSERT_AUDIT_LOG_SQL + (_ON_WRITE_ID_CONFLICT if keyed else _RETURNING_ID),
+        _INSERT_AUDIT_LOG_SQL + suffix,
         (
             entry.timestamp,
             entry.user_id,
@@ -1535,6 +1604,11 @@ def _insert_audit_row(conn: _Connection, entry: AuditLog) -> int:
             entry.semantic_outcome,
             entry.semantic_match_id,
             entry.semantic_similarity,
+            entry.stream_state,
+            entry.released_at,
+            entry.stream_owner,
+            entry.reasoning_hash,
+            entry.reasoning_chars,
         ),
     )
     if keyed:
@@ -1553,6 +1627,10 @@ def insert_audit_log(entry: AuditLog) -> int:
     adds no round trip). A row without one is `NON_IDEMPOTENT`, exactly as
     before: an `OUTCOME_UNKNOWN` commit is never replayed, because a second
     INSERT would be a second audit row. `log_query` always keys.
+
+    A `closed` row (PRD-025 D2) overwrites the `open` or `incomplete` row under
+    its `write_id`; replayed, it meets its own `closed` row, writes nothing and
+    returns the same id, so it stays `IDEMPOTENT`.
     """
 
     def _op(conn: _Connection) -> int:
@@ -1807,6 +1885,69 @@ def mark_audit_log_failed(audit_id: int, error_message: str) -> None:
     return _unit_of_work("mark_audit_log_failed", StatementKind.IDEMPOTENT, _op)
 
 
+# PRD-025 F7: what a swept row says about itself. Fixed text, never an exception's.
+STALE_STREAM_ERROR = (
+    "stream not closed: the process ended or stalled after release (write-ahead row)"
+)
+
+
+def _stale_stream_cutoff() -> str:
+    """Now minus `AUDIT_STREAM_STALE_SECONDS` (PRD-025 D5), as `released_at` is written."""
+    return (
+        datetime.now(timezone.utc)
+        - timedelta(seconds=settings.AUDIT_STREAM_STALE_SECONDS)
+    ).strftime(_TIMESTAMP_FORMAT)
+
+
+def _sweep_stale_stream_rows(
+    conn: _Connection, cutoff: str, message: str, *, skip_locked: bool = False
+) -> int:
+    """Mark `open` rows released before `cutoff` as `incomplete`; return how many.
+
+    PRD-025 F7, D5, Section 6.3. It writes `stream_state` and `error_message` and
+    nothing else. `released_at` is compared as text, so it must be written in
+    `_TIMESTAMP_FORMAT`; an `open` row without one is never matched.
+
+    A plain UPDATE that waited for a row lock re-checks its WHERE on the committed
+    row (READ COMMITTED), so a row closed meanwhile stays closed and two sweeps
+    never both count one. `skip_locked` leaves a held row for a later sweep
+    instead of waiting for it.
+    """
+    stale = "stream_state = 'open' AND released_at < %s"
+    if skip_locked:
+        stale = f"id IN (SELECT id FROM audit_logs WHERE {stale} FOR UPDATE SKIP LOCKED)"
+    return conn.execute(
+        f"UPDATE audit_logs SET stream_state = 'incomplete', error_message = %s WHERE {stale}",
+        (message, cutoff),
+    ).rowcount
+
+
+def _report_swept(count: int) -> None:
+    """Count and log a sweep that changed rows (PRD-025 D5); silent otherwise."""
+    if count > 0:
+        storage_counters.stream_rows_swept(count)
+        logger.info("stale stream sweep marked incomplete rows=%d", count)
+
+
+def sweep_stale_stream_rows(cutoff: str, message: str) -> int:
+    """Run the stale-stream sweep and return the rows it changed (PRD-025 F7, D5).
+
+    Not gated: callers hold `AUDIT_STREAM_WRITE_AHEAD`.
+
+    `IDEMPOTENT`: a replay matches nothing already swept. The count is that of the
+    attempt that committed, so a COMMIT that landed but whose answer was lost
+    makes the retry return 0: the counter and the log under-report, and never
+    count a row twice. The rows are right either way.
+    """
+
+    def _op(conn: _Connection) -> int:
+        return _sweep_stale_stream_rows(conn, cutoff, message)
+
+    swept = _unit_of_work("sweep_stale_stream_rows", StatementKind.IDEMPOTENT, _op)
+    _report_swept(swept)
+    return swept
+
+
 def _row_to_audit_log(row: Mapping[str, Any]) -> AuditLog:
     """Map one audit row onto `AuditLog`, by column name.
 
@@ -1871,6 +2012,11 @@ def _row_to_audit_log(row: Mapping[str, Any]) -> AuditLog:
         skipped_providers=row["skipped_providers"],
         cache_read_tokens=row["cache_read_tokens"],
         cache_write_tokens=row["cache_write_tokens"],
+        stream_state=row["stream_state"],
+        released_at=row["released_at"],
+        stream_owner=row["stream_owner"],
+        reasoning_hash=row["reasoning_hash"],
+        reasoning_chars=row["reasoning_chars"],
     )
 
 
@@ -1890,6 +2036,7 @@ def _audit_filter(
     user_id: Optional[str],
     completion_id: Optional[str],
     request_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
 ) -> tuple[str, list[Any]]:
     """The WHERE clause and bound values of the audit readers.
 
@@ -1900,6 +2047,8 @@ def _audit_filter(
 
     PRD-022 F8 / D10: `request_id` is the same kind of filter, an exact bound
     match ANDed with the others.
+
+    PRD-025 F8: and so is `stream_state`; NULL rows match no value.
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -1912,6 +2061,9 @@ def _audit_filter(
     if request_id is not None:
         clauses.append("request_id = %s")
         params.append(request_id)
+    if stream_state is not None:
+        clauses.append("stream_state = %s")
+        params.append(stream_state)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return where, params
 
@@ -1920,8 +2072,9 @@ def count_audit_logs(
     user_id: Optional[str] = None,
     completion_id: Optional[str] = None,
     request_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
 ) -> int:
-    where, params = _audit_filter(user_id, completion_id, request_id)
+    where, params = _audit_filter(user_id, completion_id, request_id, stream_state)
 
     def _op(conn: _Connection) -> int:
         row = conn.execute(
@@ -1942,8 +2095,9 @@ def list_audit_logs(
     user_id: Optional[str] = None,
     completion_id: Optional[str] = None,
     request_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
 ) -> list[AuditLog]:
-    where, params = _audit_filter(user_id, completion_id, request_id)
+    where, params = _audit_filter(user_id, completion_id, request_id, stream_state)
 
     def _op(conn: _Connection) -> list[AuditLog]:
         rows = conn.execute(
@@ -2107,8 +2261,13 @@ _BLOCKED_USAGE_LIMITS_WHERE = "limit_exceeded IS NOT NULL"
 # neither. Answers by provider count success rows only: failure, blocked and
 # exhaustion rows carry `provider` too and are not answers. Shared with
 # `_SUMMARY_SQL` so the batched and standalone reads cannot drift apart.
+# An `open` row (PRD-025 STORY-003, Section 6.5) is a stream still in flight,
+# `success = 0` until it is closed: not a failed attempt. `incomplete` is one.
 _FALLBACK_ANSWERS_WHERE = "success = 1 AND attempt > 1"
-_FAILED_ATTEMPTS_WHERE = "attempt IS NOT NULL AND success = 0"
+_FAILED_ATTEMPTS_WHERE = (
+    "attempt IS NOT NULL AND success = 0 "
+    "AND (stream_state IS NULL OR stream_state <> 'open')"
+)
 _ANSWERS_BY_PROVIDER_WHERE = "success = 1 AND provider IS NOT NULL"
 
 
@@ -3430,9 +3589,12 @@ def drain_journal_entry(
     journal cannot know the id the database will assign. A decisions-only entry
     (`audit is None`) carries the `audit_id` its audit row already has and
     inserts the decisions alone. The audit row keeps its original `timestamp`
-    (`_insert_audit_row` writes `entry.timestamp`).
+    (`_insert_audit_row` writes `entry.timestamp`). A `closed` entry overwrites
+    an `open` or `incomplete` row under its key, and an `open` entry never
+    overwrites anything (PRD-025 D2), so the two drain in either order.
 
-    A replay is a no-op: every row meets `ON CONFLICT DO NOTHING`, so a crash
+    A replay is a no-op: every row meets its own key and writes nothing
+    (`DO NOTHING`, or the close's WHERE on a `closed` row), so a crash
     between this commit and the journal's checkpoint costs nothing at the next
     boot. The kind is a literal `IDEMPOTENT`, not `_keyed_kind(...)`: the
     journal refuses an unkeyed row at append (`audit_journal._validate`), and a
@@ -3612,6 +3774,114 @@ def _link_since(window_seconds: int, now: Optional[datetime]) -> str:
     """The oldest `timestamp` a `/v1` row may carry and still be linked, as TEXT."""
     current = now if now is not None else datetime.now(timezone.utc)
     return (current - timedelta(seconds=window_seconds)).strftime(_TIMESTAMP_FORMAT)
+
+
+def insert_mcp_discovery(row: McpDiscoveryRow) -> int:
+    """Insert one MCP discovery row and return its id (PRD-025 6.8, D11).
+
+    `row.write_id` is required, so the unit is `IDEMPOTENT`: a replay, or a second
+    thread with the same key, meets `ON CONFLICT(write_id) DO NOTHING` and reads
+    the first row's id back (`_keyed_row_id`). Never journaled: on a failure the
+    caller refuses the request.
+    """
+    if row.write_id is None:
+        raise ValueError("insert_mcp_discovery requires a keyed row (write_id)")
+
+    def _op(conn: _Connection) -> int:
+        cursor = conn.execute(
+            """
+            INSERT INTO mcp_discovery (
+                timestamp, user_id, role, method, skills, servers, tool_count,
+                withheld_count, catalogue_digest, prompt_name, mcp_config_digest,
+                write_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            + _ON_WRITE_ID_CONFLICT,
+            (
+                row.timestamp,
+                row.user_id,
+                row.role,
+                row.method,
+                row.skills,
+                row.servers,
+                row.tool_count,
+                row.withheld_count,
+                row.catalogue_digest,
+                row.prompt_name,
+                row.mcp_config_digest,
+                row.write_id,
+            ),
+        )
+        return _keyed_row_id(conn, "mcp_discovery", cursor, row.write_id)
+
+    return _unit_of_work("insert_mcp_discovery", StatementKind.IDEMPOTENT, _op)
+
+
+def _row_to_mcp_discovery(row: Mapping[str, Any]) -> McpDiscoveryRow:
+    """Map one mcp_discovery row onto `McpDiscoveryRow`, by column name."""
+    return McpDiscoveryRow(
+        id=row["id"],
+        timestamp=row["timestamp"],
+        user_id=row["user_id"],
+        role=row["role"],
+        method=row["method"],
+        skills=row["skills"],
+        servers=row["servers"],
+        tool_count=row["tool_count"],
+        withheld_count=row["withheld_count"],
+        catalogue_digest=row["catalogue_digest"],
+        prompt_name=row["prompt_name"],
+        mcp_config_digest=row["mcp_config_digest"],
+        write_id=row["write_id"],
+    )
+
+
+def list_mcp_discovery(
+    limit: int = 100,
+    scope_user_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    method: Optional[str] = None,
+    since: Optional[str] = None,
+) -> tuple[int, list[McpDiscoveryRow]]:
+    """The newest discovery rows and how many match in all (PRD-025 F8, D11).
+
+    `scope_user_id` is the caller's read scope and `user_id` the requested
+    filter: two clauses, ANDed, so the filter can never replace the scope.
+    `since` is inclusive and compared as TEXT, so it must already be in the
+    stored `...Z` form. `None` means no filter, tested with `is`.
+
+    The total is `COUNT(*) OVER()` in the rows' own statement: same filters,
+    same snapshot, not capped by `limit`. `limit` must be at least 1, or no
+    row carries it. `ORDER BY id DESC`, as `list_action_decisions`.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if scope_user_id is not None:
+        clauses.append("user_id = %s")
+        params.append(scope_user_id)
+    if user_id is not None:
+        clauses.append("user_id = %s")
+        params.append(user_id)
+    if method is not None:
+        clauses.append("method = %s")
+        params.append(method)
+    if since is not None:
+        clauses.append("timestamp >= %s")
+        params.append(since)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    params.append(limit)
+
+    def _op(conn: _Connection) -> tuple[int, list[McpDiscoveryRow]]:
+        rows = conn.execute(
+            f"SELECT *, COUNT(*) OVER() AS total FROM mcp_discovery {where}"
+            "ORDER BY id DESC LIMIT %s",
+            tuple(params),
+        ).fetchall()
+        total = rows[0]["total"] if rows else 0
+        return total, [_row_to_mcp_discovery(row) for row in rows]
+
+    return _unit_of_work("list_mcp_discovery", StatementKind.READ, _op)
 
 
 def insert_mcp_decision_linked(

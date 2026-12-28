@@ -78,6 +78,7 @@ from app.db.database import (
 )
 from app.db.errors import StorageUnavailableError
 from app.db.models import MCP_OUTCOME_VALUES, ActionDecisionRow
+from app.services.audit_deadline import write_with_deadline
 
 # Section 6.12: the action audit reuses audit_logger's preview convention -- one
 # 500, not a copy that can drift. Underscore names by convention only.
@@ -322,7 +323,9 @@ def record(
     journaled alone (`audit_id` known) and `[]` is returned. A pre-execution
     decision write (PRD-023's MCP pre-forward write, PRD-023 T9) must call
     without a ref, or `database.insert_action_decisions` directly: that path
-    commits or raises and never journals.
+    commits or raises and never journals. For the same reason only the
+    `audit_ref` insert has PRD-025 D7's write deadline: past it the decisions
+    are journaled, while the pre-forward write is waited for.
 
     A journaled ref (`audit_id is None`) is a caller bug: its decisions already
     went into the row's journal entry (D13), so the pipeline does not call
@@ -380,11 +383,17 @@ def record(
         decisions, identity, audit_ref.write_id, audit_ref.audit_id, session_id
     )
     try:
-        return insert_action_decisions(rows)
+        return write_with_deadline(
+            lambda: insert_action_decisions(rows),
+            write_id=audit_ref.write_id,
+            user_id=identity.user_id,
+        )
     except StorageUnavailableError:
-        # R6: the entry's write_id is the audit row's own. It was never
-        # journaled (the row committed), so it cannot collide with a pending
-        # entry. AuditUnavailableError from a failed append propagates.
+        # R6: the entry's write_id is the audit row's own. That row committed,
+        # so the only entry that can be pending under it is a stream's
+        # write-ahead `open` one, which this entry supersedes (PRD-025 D6): the
+        # committed row already holds its key. AuditUnavailableError from a
+        # failed append propagates.
         audit_journal.append(
             None, rows, audit_id=audit_ref.audit_id, write_id=audit_ref.write_id
         )

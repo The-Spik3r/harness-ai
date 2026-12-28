@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
 from app.config import settings
+from app.services import audit_deadline
 
 _lock = threading.Lock()
 _executor: Optional[ThreadPoolExecutor] = None
@@ -54,9 +55,14 @@ async def run_in_pipeline(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) 
 
 
 def shutdown() -> None:
-    """Stop the executor if one was ever created. Safe to call more than once."""
+    """Stop the executor if one was ever created. Safe to call more than once.
+
+    The audit write executor (PRD-025 D7) goes after it, so both lifespans
+    drop it, and even when no pipeline call was ever run.
+    """
     global _executor
     with _lock:
         if _executor is not None:
             _executor.shutdown(wait=True)
             _executor = None
+    audit_deadline.shutdown()

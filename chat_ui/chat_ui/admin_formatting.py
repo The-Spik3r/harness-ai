@@ -71,7 +71,11 @@ from .admin_copy import (
     STORAGE_LABEL_OLDEST,
     STORAGE_LABEL_SINCE,
     STORAGE_LABEL_SIZE,
+    STORAGE_LABEL_STALLED,
     STORAGE_LABEL_STATE,
+    STORAGE_LABEL_STREAM_CLOSED,
+    STORAGE_LABEL_STREAM_OPENED,
+    STORAGE_LABEL_STREAM_SWEPT,
     STORAGE_LABEL_TORN,
     STORAGE_NO,
     STORAGE_NO_JOURNAL,
@@ -124,6 +128,9 @@ VERDICT_HELD = "held"
 VERDICT_DENIED = "denied"
 VERDICT_FAULT = "fault"
 VERDICTS = (VERDICT_CLEARED, VERDICT_HELD, VERDICT_DENIED, VERDICT_FAULT)
+# PRD-025 F8: a stream still running. Not an outcome, so not in `VERDICTS`: it
+# has no chip, no stamp and no verdict word; the row's OPEN mark says it.
+VERDICT_OPEN = "open"
 
 # The Actions view's decision vocabulary (PRD-016 STORY-019): the `rx.match` keys
 # and the filter values. Deny first, as `VERDICTS` runs its exceptions first;
@@ -177,6 +184,9 @@ def derive_verdict(log: AuditLog) -> str:
     A usage-limit row (PRD-013) is **denied**, after the pattern arm and before
     the success check. Both arms say denied, so their relative order cannot
     change a verdict.
+
+    An `open` row (PRD-025 F8) has `success=0` only because its stream has not
+    finished, so it is **open** and not a fault. `incomplete` stays a fault.
     """
     if log.was_duplicate_blocked:
         return VERDICT_HELD
@@ -195,6 +205,8 @@ def derive_verdict(log: AuditLog) -> str:
     # and the summary agree on which rows these are.
     if log.limit_exceeded is not None:
         return VERDICT_DENIED
+    if log.stream_state == "open":
+        return VERDICT_OPEN
     if not log.success:
         return VERDICT_FAULT
     return VERDICT_CLEARED
@@ -349,6 +361,7 @@ def to_audit_row(log: AuditLog, now: Optional[datetime] = None) -> AuditRow:
         tokens_used=_format_tokens(log),
         pii_indicator=bool(log.pii_detected_input or log.pii_detected_output),
         live=bool(log.streamed_realtime),
+        stream_state=log.stream_state or "",
         device_short=device_short,
         device_full=device_full,
         prompt_hash=_text(log.prompt_hash),
@@ -642,6 +655,22 @@ def to_storage_view(status: "StorageStatus") -> StorageView:
             StorageFact(
                 label=STORAGE_LABEL_TORN,
                 value=format_count(counters.torn_tail_discarded),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STREAM_OPENED,
+                value=format_count(counters.stream_rows_opened),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STREAM_CLOSED,
+                value=format_count(counters.stream_rows_closed),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STREAM_SWEPT,
+                value=format_count(counters.stream_rows_swept),
+            ),
+            StorageFact(
+                label=STORAGE_LABEL_STALLED,
+                value=format_count(counters.audit_writes_stalled),
             ),
         ],
         retries=_keyed_rows(counters.retries),

@@ -864,6 +864,7 @@ def test_both_instances_boot_simultaneously_against_one_database(instances):
             "chat_messages",
             "chat_sessions",
             "dedup_embeddings",
+            "mcp_discovery",  # PRD-025 D11 (STORY-010)
             "usage_daily",
             "users",
         ], instance.name

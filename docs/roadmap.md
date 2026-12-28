@@ -28,13 +28,14 @@ What has shipped, what is next, and design notes for the planned work. The READM
 - [x] [Database resilience](deployment.md#what-a-database-outage-does) — retry and circuit breaker on the database path, an audit journal with a drainer, `503` with `Retry-After` on every ingress, `GET /storage/status` and an admin Storage page
 - [x] [Provider fallback and a native Anthropic adapter](features.md#provider-fallback-and-anthropic) — PRD-022: ordered fallback chains per model, a per-provider circuit breaker, `type: anthropic` providers, one audit row per attempt and `GET /providers/status`; off unless `PROVIDER_CHAINS_FILE` is set
 - [x] [MCP gateway and skills](features.md#mcp-gateway-and-skills) — PRD-023: one `POST /mcp` endpoint in front of the MCP servers you configure, with skills a role holds (`skill:<id>`); every `tools/call` decided by the same action policy and recorded before it is forwarded, linked to the `/v1` proposal by correlation (not proof); off by default (`MCP_ENABLED`). Verified with OpenCode 2.3.2 and Cline CLI 3.0.74 against a stub server, not a live model
+- [x] Audit completeness — [PRD-025](../.agents/PRDs/PRD-025-audit-completeness/PRD.md): a [write-ahead row](features.md#real-time-delivery) for real-time streams, a deadline that journals a stalled audit write, reasoning hash and length, a last-resort failure row and MCP discovery rows; three switches off by default, see [Turn on audit completeness](deployment.md#turn-on-audit-completeness) and [what is still not covered](deployment.md#what-is-still-not-covered)
 
 ### Next up — resilience
 
 Database resilience has shipped ([PRD-018](../.agents/PRDs/PRD-018-db-resilience/PRD.md)): a retry and circuit breaker on the database path, and a journal for audit writes, described in [What a database outage does](deployment.md#what-a-database-outage-does). Provider resilience has shipped too ([PRD-022](../.agents/PRDs/PRD-022-provider-fallback-and-native-adapters/PRD.md)): with a chains file, a transient provider outage degrades a request to the next candidate instead of failing it. The chat UI runs behind a balancer (see [Multiple instances](deployment.md#multiple-instances)):
 
 - [x] **Retry and circuit breaker** on the database path, shipped in [PRD-018](../.agents/PRDs/PRD-018-db-resilience/PRD.md): a brief blip is ridden out instead of surfaced as a `500`, and a breaker that opens still refuses rather than waving requests through; the duplicate check and usage gate fail closed. See [What a database outage does](deployment.md#what-a-database-outage-does).
-- [x] **Offline buffering of audit writes**, shipped in [PRD-018](../.agents/PRDs/PRD-018-db-resilience/PRD.md): an audit row that cannot land is journaled and drained, so it is not lost to a storage blip. The gate checks are not buffered, by design. Not covered: a resend on another instance before the drain (T4), and a stalled driver call.
+- [x] **Offline buffering of audit writes**, shipped in [PRD-018](../.agents/PRDs/PRD-018-db-resilience/PRD.md): an audit row that cannot land is journaled and drained, so it is not lost to a storage blip. The gate checks are not buffered, by design. Not covered: a resend on another instance before the drain (T4). A stalled call is journaled sooner with `AUDIT_WRITE_DEADLINE_SECONDS`.
 - [x] **A second provider as fallback to OpenRouter**, shipped in [PRD-022](../.agents/PRDs/PRD-022-provider-fallback-and-native-adapters/PRD.md): ordered fallback chains per model with a per-provider circuit breaker, a native Anthropic adapter, one audit row per attempt and `GET /providers/status`. Trust, role, capability, bring-your-own-key and redaction are checked for every candidate, and nothing is retried after a stream has started. See [Provider fallback and Anthropic](features.md#provider-fallback-and-anthropic) and [Provider outages](deployment.md#provider-outages).
 - [x] **Semantic duplicate detection**, shipped in [PRD-024](../.agents/PRDs/PRD-024-semantic-duplicates/PRD.md): an optional in-process embedding tier behind the exact check, `off` by default and rolled out `shadow` before `enforce`, with a lexical veto. Shipped threshold 0.98: precision 1.00, recall 0.4625, a real cost. See [Semantic matching](features.md#semantic-matching) and [Semantic duplicate tier](deployment.md#semantic-duplicate-tier).
 - [x] **Websocket session affinity**, so the chat UI can run behind a load balancer. Shipped (PRD-019): a sticky, health-checked Caddy balancer in `docker-compose.lb.yml`, a `/ready` probe and a rolling restart script — see [Multiple instances](deployment.md#multiple-instances).
@@ -62,8 +63,8 @@ It is a translation layer, not a second pipeline: it maps the `messages` array o
 **Real-time streaming (PRD-021).** Delivered, off by default: `STREAMING_ENABLED`, plus a role granted `stream:realtime` (and `reasoning:view` for the model's reasoning) and a providers-file model with `capabilities.streaming: true`; legacy mode never streams. The text is released while the model writes it, each segment redacted first, and tool calls are never sent in pieces. Verified clients: OpenCode 2.3.2 and Cline 3.0.74, both end to end against the stub upstream, not a live model. Full behaviour, costs and residual risks: [Real-time delivery](features.md#real-time-delivery). **Still not covered**, each an open item:
 
 - [ ] **Per-call early release**: release a tool call as soon as the next call's first fragment (or the finish) proves its arguments complete, deciding each on its own, instead of after the stream ends.
-- [ ] **Write-ahead audit row** at commit, updated at the end, so a crash mid-stream no longer leaves released text unrecorded.
-- [ ] **Reasoning audit store** with its own retention and read permission; reasoning is not stored today.
+- [x] **Write-ahead audit row** (PRD-025, with `AUDIT_STREAM_WRITE_AHEAD`): written before the first release and updated at the end, so a crash mid-stream no longer leaves released text unrecorded.
+- [ ] **Reasoning audit store** with its own retention and read permission; reasoning text is not stored today, only a hash and length of what was delivered.
 - [ ] **Progress words for `/v1`** through a side channel a client opts into, only once a client is shown to ignore unknown event types safely.
 - [ ] **Streaming on `POST /query`**, as an opt-in SSE variant, if a non-chat client appears.
 - [ ] **Admin-console grant editor** for the permission matrix, covering action and stream permissions together.
@@ -91,7 +92,7 @@ The harness runs no tool code, but it does cause execution: an allowed call is f
 - [ ] **Streaming and progress** for long tool calls.
 - [ ] **Per-server workspace roots** for path checks.
 - [ ] **A shared upstream registry** across instances, so one user keeps one upstream session.
-- [ ] **`tools/list` discovery rows** in the audit.
+- [x] **`tools/list` discovery rows** in the audit (PRD-025, with `MCP_AUDIT_DISCOVERY`; `prompts/get` too).
 
 ### Action policy rules
 

@@ -1,3 +1,4 @@
+import contextvars
 import dataclasses
 import functools
 import logging
@@ -6,13 +7,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Literal, Optional, Sequence, Tuple, Union
 
 from app.config import settings
-from app.db import audit_journal
+from app.db import audit_journal, storage_counters
 from app.db.database import (
     find_semantic_candidates,
     insert_dedup_embedding,
     mark_audit_log_failed,
 )
-from app.db.errors import AuditUnavailableError, StorageError
+from app.db.errors import AuditUnavailableError, StorageError, WriteAheadError
 from app.models.messages import Message, ToolCallSpec, conversation_shape_violation
 from app.models.schemas import (
     AnsweredBy,
@@ -35,7 +36,7 @@ from app.services import (
     mcp_config,
     tool_release,
 )
-from app.services.audit_logger import log_query
+from app.services.audit_logger import _TIMESTAMP_FORMAT, AuditRef, log_query
 from app.services.authz import (
     PERMISSION_QUERY_BYOK,
     PERMISSION_QUERY_SUBMIT,
@@ -54,6 +55,7 @@ from app.services.duplicate_checker import (
     dedup_context_hash,
     dedup_key,
     dedup_parts,
+    hash_prompt,
 )
 from app.services.identity import Identity
 from app.services import provider_registry
@@ -696,6 +698,38 @@ class _SafeSink:
         self._call("committed", completion_id)
 
 
+def _close_stream(events: Iterator[UpstreamEvent]) -> None:
+    """Close the upstream iterator of one streamed attempt (PRD-025 D3).
+
+    A generator closes its response and client here. An iterator with no `close`
+    is left alone, and a fault while closing is logged and dropped, so it never
+    replaces the error that is leaving.
+    """
+    close = getattr(events, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception as exc:
+        logger.warning("upstream stream close failed: error=%s", type(exc).__name__)
+
+
+def _reasoning_evidence(delivered: str) -> dict[str, Any]:
+    """The row's proof of the reasoning a request delivered (PRD-025 F5, D9).
+
+    `delivered` is what the pipeline handed to the sink, concatenated, or the
+    redacted reasoning a buffered response returns: never the raw text, and only
+    its hash and length leave here. Both are None when nothing was delivered.
+    """
+    if delivered == "":
+        return {"reasoning_hash": None, "reasoning_chars": None}
+    # Identity for well-formed text. A surrogate pair split across two deltas
+    # becomes its character and a lone surrogate U+FFFD, where `hash_prompt`
+    # would raise and lose the row.
+    text = delivered.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return {"reasoning_hash": hash_prompt(text), "reasoning_chars": len(text)}
+
+
 # PRD-018 D10/T5 (R1): a refusal is a release, and every refusal arm below
 # writes its row through `log_query`. When that row can be neither committed nor
 # journaled, `AuditUnavailableError` propagates and the request is refused with
@@ -783,6 +817,41 @@ def _deny(
     return QueryBlockedForbiddenResponse(reason=reason, required_permission=exc.permission)
 
 
+# PRD-025 D8, F4: `error_message` of the last-resort failure row is this and the
+# exception's class name. Never its message (D9, T11).
+_LAST_RESORT_ERROR = "internal error after the upstream call"
+
+# The arm of the run in progress on this thread, registered by `run_conversation`
+# once an upstream call is possible; None before that.
+_LAST_RESORT: contextvars.ContextVar[Optional[Callable[[BaseException], None]]] = (
+    contextvars.ContextVar("query_pipeline_last_resort", default=None)
+)
+
+
+def _with_last_resort(run: Callable[..., Any]) -> Callable[..., Any]:
+    """Give `run` a last-resort failure row for whatever leaves it (PRD-025 D8, F4).
+
+    The arm is a closure the body registers, so it reads the body's live locals
+    and nothing is re-indented. The exception leaves unchanged.
+    """
+
+    @functools.wraps(run)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        token = _LAST_RESORT.set(None)
+        try:
+            return run(*args, **kwargs)
+        except BaseException as exc:
+            arm = _LAST_RESORT.get()
+            if arm is not None:
+                arm(exc)
+            raise
+        finally:
+            _LAST_RESORT.reset(token)
+
+    return guarded
+
+
+@_with_last_resort
 def run_conversation(
     identity: Identity,
     messages: Sequence[Message],
@@ -1436,6 +1505,9 @@ def run_conversation(
     gate_result: Optional[GateResult] = None
     reasoning_text: Optional[str] = None
     stream_redaction_divergence = False
+    # PRD-025 F5, D9: each reasoning text the answering attempt handed to the sink,
+    # in order, kept only to hash it onto the row.
+    reasoning_delivered: list[str] = []
     if safe is not None and not streamed_step:
         completion_id = "chatcmpl-harness-rt-" + uuid.uuid4().hex
         safe.committed(completion_id)
@@ -1464,9 +1536,11 @@ def run_conversation(
         error_message: str,
         skipped_providers: Optional[str],
     ) -> None:
+        nonlocal row_written
         log_query(
             **_route_fields(route),
             **semantic.row_fields,
+            **_closing_fields(),
             request_id=request_id,
             # PRD-022 F8, D10: a row written at or after step 7 is attempt 1 on the
             # requested catalogue id; the rows before it leave both NULL.
@@ -1476,6 +1550,7 @@ def run_conversation(
             # PRD-021 F7, D14, D17: what was true at this point of the request.
             streamed_realtime=realtime_request,
             reasoning_shown=reasoning_sent,
+            **_reasoning_evidence("".join(reasoning_delivered)),
             stream_redaction_divergence=stream_redaction_divergence,
             completion_id=completion_id if realtime_request else None,
             pii_input_relaxed=relaxed,
@@ -1497,6 +1572,83 @@ def run_conversation(
             ignored_params=ignored_params,
             has_tool_calls=request_has_tool_turns,
         )
+        row_written = True
+
+    # PRD-025 D1-D3, F1: the write-ahead row. With the switch on, a real-time
+    # request records one `open` row before its first release, and the row every
+    # later arm writes closes it by `write_id`. It spans attempts, so it is made
+    # here and not in `stream_attempt`. Off, buffered or progress-only:
+    # `open_ref` stays None and every row is the one written before PRD-025 (D13).
+    write_ahead = settings.AUDIT_STREAM_WRITE_AHEAD and realtime_request
+    open_ref: Optional[AuditRef] = None
+    released_at: Optional[str] = None
+
+    def _closing_fields() -> dict[str, Any]:
+        """What makes a row the close of the `open` one (D2); empty when there is none.
+
+        `released_at` and `stream_owner` are kept as the open row has them when it
+        is there, and fill the row when it is not (journaled, or never landed).
+        """
+        if open_ref is None:
+            return {}
+        return {
+            "write_id": open_ref.write_id,
+            "stream_state": "closed",
+            "released_at": released_at,
+            "stream_owner": storage_counters.instance_id(),
+        }
+
+    def _write_ahead(
+        route: Route, sent: _Prepared, attempt_number: int, *, reasoning: bool
+    ) -> None:
+        """Record the `open` row, once per request, before anything is released (D3).
+
+        It returns after a commit or a journal fsync. When neither took the row it
+        raises `WriteAheadError`, so the caller releases nothing. `success` stays
+        False: an open row is never a prior query (D4).
+        """
+        nonlocal open_ref, released_at
+        if not write_ahead or open_ref is not None:
+            return
+        released_at = datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+        try:
+            open_ref = log_query(
+                **_route_fields(route),
+                **semantic.row_fields,
+                request_id=request_id,
+                attempt=attempt_number,
+                route_model=route.model_id if chained else model,
+                completion_id=completion_id,
+                streamed_realtime=True,
+                reasoning_shown=reasoning,
+                pii_input_relaxed=sent.relaxed,
+                pii_detected_input=bool(sent.entities),
+                pii_entities=list(sent.entities),
+                user_id=identity.user_id,
+                prompt=prompt,
+                device=device,
+                model_used=model,
+                success=False,
+                session_id=session_id,
+                dedup_key=key,
+                profile=profile_name,
+                ingress=ingress,
+                message_count=message_count,
+                conversation_key=conv_key,
+                streamed=streamed,
+                ignored_params=ignored_params,
+                has_tool_calls=request_has_tool_turns,
+                stream_state="open",
+                released_at=released_at,
+                stream_owner=storage_counters.instance_id(),
+            )
+        except StorageError as exc:
+            # The class only: a storage error's text is driver output.
+            logger.error(
+                "write-ahead row not recorded: user_id=%s completion_id=%s error=%s",
+                identity.user_id, completion_id, type(exc).__name__,
+            )
+            raise WriteAheadError("the write-ahead audit row could not be recorded") from exc
 
     # PRD-022 6.1, 6.3, 6.9: a chained buffered request walks `chain.run`. The runner
     # skips, redacts per candidate (`prepare`), calls (`attempt`), records health and
@@ -1509,6 +1661,11 @@ def run_conversation(
     # The attempt number a streamed attempt writes on its own row (equals `chain.run`'s
     # counter; 1 on the single call).
     stream_attempt_no = 0
+    # PRD-025 D8, F4: what the last-resort arm reads. `row_written` means *the
+    # current attempt has its final row*: each attempt resets it just before its
+    # upstream call, and only a returned final-row write sets it, never the open row.
+    upstream_called = False
+    row_written = False
 
     # PRD-021 T6 / PRD-020 D8: text already shown to a reader was spent upstream, so
     # the estimate of what THIS attempt received is charged before its failure row.
@@ -1552,6 +1709,7 @@ def run_conversation(
     ) -> OpenRouterResult:
         nonlocal released, reasoning_sent, completion_id, gate_result, reasoning_text
         nonlocal stream_redaction_divergence, answer_prepared, attempt_route, stream_attempt_no
+        nonlocal upstream_called, row_written
         assert safe is not None and visibility is not None
         stream_attempt_no += 1
         answer_prepared = sent
@@ -1561,6 +1719,7 @@ def run_conversation(
         gate_result = None
         reasoning_text = None
         stream_redaction_divergence = False
+        reasoning_delivered.clear()  # PRD-025 F5: the releasing attempt's only
         received_text: list[str] = []
         received_calls: dict[int, dict[str, Any]] = {}
         events: list[UpstreamEvent] = []
@@ -1605,63 +1764,80 @@ def run_conversation(
             else openrouter_api_key
         )
         try:
-            for event in stream_upstream(
+            upstream_called, row_written = True, False  # PRD-025 D8
+            upstream_events = stream_upstream(
                 list(sent.messages),
                 model=candidate_route.model_id if chained else model,
                 api_key=call_key,
                 **kw,
-            ):
-                if completion_id is None:
-                    completion_id = "chatcmpl-harness-rt-" + uuid.uuid4().hex
-                    safe.committed(completion_id)
-                    if realtime_request:
-                        # PRD-021 D15: user, model and id; never content or reasoning.
-                        logger.info(
-                            "realtime stream committed: user_id=%s model=%s completion_id=%s",
-                            identity.user_id, model, completion_id,
+            )
+            # PRD-025 D3: closed here and not by the garbage collector, so a
+            # refused write-ahead (or any fault in the loop) ends the upstream
+            # call before the error leaves.
+            try:
+                for event in upstream_events:
+                    if completion_id is None:
+                        completion_id = "chatcmpl-harness-rt-" + uuid.uuid4().hex
+                        safe.committed(completion_id)
+                        if realtime_request:
+                            # PRD-021 D15: user, model and id; never content or reasoning.
+                            logger.info(
+                                "realtime stream committed: user_id=%s model=%s completion_id=%s",
+                                identity.user_id, model, completion_id,
+                            )
+                    events.append(event)
+                    moved = phase_of(event, phase_now, tool_kinds)  # type: ignore[arg-type]
+                    if moved is not None:
+                        phase_now = moved[0]
+                        safe.phase(moved[0], moved[1])
+                    # Empty text never reaches the sink (STORY-001: collect needs the
+                    # event, a reader does not). Tool-call fragments are held, never
+                    # forwarded (D6, T1): a ToolCallDelta is read here only to count it.
+                    if isinstance(event, TextDelta) and event.text != "":
+                        received_text.append(event.text)
+                        if visibility.realtime:
+                            # `released` flips on what the gate lets out, not on
+                            # receipt (T6): a gate holding everything has shown nothing.
+                            out = content_gate.feed(event.text) if content_gate else event.text
+                            if out:
+                                _write_ahead(
+                                    candidate_route, sent, stream_attempt_no, reasoning=False
+                                )
+                                safe.content(out)
+                                released = True
+                    elif isinstance(event, ReasoningDelta) and event.text != "":
+                        received_text.append(event.text)
+                        if visibility.reasoning and visibility.realtime:
+                            assert reasoning_gate is not None
+                            out = reasoning_gate.feed(event.text)
+                            if out:
+                                _write_ahead(
+                                    candidate_route, sent, stream_attempt_no, reasoning=True
+                                )
+                                safe.reasoning(out)
+                                reasoning_delivered.append(out)
+                                released = True
+                                reasoning_sent = True
+                        elif visibility.reasoning:
+                            raw_reasoning.append(event.text)
+                    elif isinstance(event, ToolCallDelta):
+                        held = received_calls.setdefault(
+                            event.index, {"id": None, "name": None, "arguments": []}
                         )
-                events.append(event)
-                moved = phase_of(event, phase_now, tool_kinds)  # type: ignore[arg-type]
-                if moved is not None:
-                    phase_now = moved[0]
-                    safe.phase(moved[0], moved[1])
-                # Empty text never reaches the sink (STORY-001: collect needs the
-                # event, a reader does not). Tool-call fragments are held, never
-                # forwarded (D6, T1): a ToolCallDelta is read here only to count it.
-                if isinstance(event, TextDelta) and event.text != "":
-                    received_text.append(event.text)
-                    if visibility.realtime:
-                        # `released` flips on what the gate lets out, not on
-                        # receipt (T6): a gate holding everything has shown nothing.
-                        out = content_gate.feed(event.text) if content_gate else event.text
-                        if out:
-                            safe.content(out)
-                            released = True
-                elif isinstance(event, ReasoningDelta) and event.text != "":
-                    received_text.append(event.text)
-                    if visibility.reasoning and visibility.realtime:
-                        assert reasoning_gate is not None
-                        out = reasoning_gate.feed(event.text)
-                        if out:
-                            safe.reasoning(out)
-                            released = True
-                            reasoning_sent = True
-                    elif visibility.reasoning:
-                        raw_reasoning.append(event.text)
-                elif isinstance(event, ToolCallDelta):
-                    held = received_calls.setdefault(
-                        event.index, {"id": None, "name": None, "arguments": []}
-                    )
-                    held["id"] = held["id"] or event.id
-                    held["name"] = held["name"] or event.name
-                    held["arguments"].append(event.arguments)
+                        held["id"] = held["id"] or event.id
+                        held["name"] = held["name"] or event.name
+                        held["arguments"].append(event.arguments)
+            finally:
+                _close_stream(upstream_events)
             # End of stream (PRD-021 6.5): the held tails leave last, reasoning
             # first, then content, so the content remainder is the last content
             # delta. A fault here is a fault after a release like any other.
             if reasoning_gate is not None:
                 reasoning_done = reasoning_gate.finish()
                 if reasoning_done.remainder:
+                    _write_ahead(candidate_route, sent, stream_attempt_no, reasoning=True)
                     safe.reasoning(reasoning_done.remainder)
+                    reasoning_delivered.append(reasoning_done.remainder)
                     released = True
                     reasoning_sent = True
                 if reasoning_done.diverged:
@@ -1672,6 +1848,7 @@ def run_conversation(
             if content_gate is not None:
                 gate_result = content_gate.finish()
                 if gate_result.remainder:
+                    _write_ahead(candidate_route, sent, stream_attempt_no, reasoning=False)
                     safe.content(gate_result.remainder)
                     released = True
                 if gate_result.diverged:
@@ -1722,6 +1899,51 @@ def run_conversation(
                     skipped_providers=None,
                 )
             raise
+        except BaseException:
+            # PRD-025 D8: an unexpected fault spent the same tokens, so what was
+            # released is charged here too. The row is the last-resort arm's.
+            if released:
+                try:
+                    _charge_received(
+                        candidate_route, list(sent.messages), received_text, received_calls
+                    )
+                except Exception as fault:
+                    logger.error(
+                        "charge of a released stream failed: user_id=%s error=%s",
+                        identity.user_id, type(fault).__name__,
+                    )
+            raise
+
+    # PRD-025 D8, F4, H3: whatever else leaves after an upstream call began still
+    # writes the current attempt's failure row. It closes the `open` row through
+    # `_log_failed_attempt`, so it adds no `log_query` site.
+    def _last_resort(exc: BaseException) -> None:
+        if not upstream_called or row_written:
+            return
+        # A refused record (WriteAheadError, a full journal, the ActionAuditError it
+        # causes): nothing took the row and nothing was released, so no retry.
+        if isinstance(exc, AuditUnavailableError) or isinstance(
+            exc.__cause__, AuditUnavailableError
+        ):
+            return
+        try:
+            _log_failed_attempt(
+                attempt_route,
+                relaxed=answer_prepared.relaxed if answer_prepared is not None else relaxed,
+                request_id=request_id,
+                attempt=attempts_failed + 1 if chained else 1,
+                route_model=attempt_route.model_id if chained else model,
+                error_message=f"{_LAST_RESORT_ERROR}: {type(exc).__name__}",
+                skipped_providers=skipped,
+            )
+        except Exception as fault:
+            # Class names only, and the original exception is what leaves.
+            logger.error(
+                "last-resort audit row failed: user_id=%s request_id=%s error=%s",
+                identity.user_id, request_id, type(fault).__name__,
+            )
+
+    _LAST_RESORT.set(_last_resort)
 
     if chained:
 
@@ -1742,13 +1964,14 @@ def run_conversation(
         def attempt(
             candidate_route: Route, sent: _Prepared, timeout: Optional[float]
         ) -> OpenRouterResult:
-            nonlocal answer_prepared, attempt_route
+            nonlocal answer_prepared, attempt_route, upstream_called, row_written
             answer_prepared = sent
             attempt_route = candidate_route
             kw = dict(extra)
             # Passed only when set: stubs of (messages, model, api_key) keep working.
             if timeout is not None:
                 kw["timeout"] = timeout
+            upstream_called, row_written = True, False  # PRD-025 D8
             return call_openrouter(
                 list(sent.messages),
                 model=candidate_route.model_id,
@@ -1850,6 +2073,7 @@ def run_conversation(
             # Unchained: the same closure, once, with today's arguments (no timeout).
             openrouter_result = stream_attempt(route, prepared, None)
         else:
+            upstream_called, row_written = True, False  # PRD-025 D8
             openrouter_result = call_openrouter(
                 redacted_messages, model=model, api_key=openrouter_api_key, **extra
             )
@@ -1962,6 +2186,7 @@ def run_conversation(
             log_query(
                 **_route_fields(route),
                 **semantic.row_fields,
+                **_closing_fields(),
                 request_id=request_id,
                 # PRD-022 F8, D10: the answering attempt (1 on the requested id for a
                 # single call); the rows before step 7 leave these NULL.
@@ -1972,6 +2197,9 @@ def run_conversation(
                 # PRD-021 F7, D14, D17: what was true at this point of the request.
                 streamed_realtime=realtime_request,
                 reasoning_shown=reasoning_sent,
+                # PRD-025 F5: a buffered response is never returned on this arm, so
+                # its collected reasoning was not delivered.
+                **_reasoning_evidence("".join(reasoning_delivered)),
                 stream_redaction_divergence=stream_redaction_divergence,
                 completion_id=completion_id if realtime_request else None,
                 pii_input_relaxed=relaxed,
@@ -2000,6 +2228,7 @@ def run_conversation(
             )
             # Nothing is released on this arm, and record() is a step 8 call
             # against the success row only (PRD-017 F7): no decision rows here.
+            row_written = True  # PRD-025 D8
             raise
     else:
         redacted_response = openrouter_result.response
@@ -2022,6 +2251,7 @@ def run_conversation(
         audit_ref = log_query(
             **_route_fields(route),
             **semantic.row_fields,
+            **_closing_fields(),
             request_id=request_id,
             # PRD-022 F8, D10: the answering attempt (1 on the requested id for a
             # single call); the rows before step 7 leave these NULL.
@@ -2036,6 +2266,10 @@ def run_conversation(
             # PRD-021 F7, D14, D17: what was true at this point of the request.
             streamed_realtime=realtime_request,
             reasoning_shown=reasoning_sent or bool(reasoning_text),
+            # PRD-025 F5, D9: what the response returns, else what the sink received.
+            **_reasoning_evidence(
+                reasoning_text if reasoning_text is not None else "".join(reasoning_delivered)
+            ),
             stream_redaction_divergence=stream_redaction_divergence,
             completion_id=completion_id if realtime_request else None,
             pii_input_relaxed=relaxed,
@@ -2078,6 +2312,7 @@ def run_conversation(
                 )
             ),
         )
+        row_written = True  # PRD-025 D8: later exits keep this row and add none
     except AuditUnavailableError as exc:
         if outcome is None:
             raise  # /query 503, /v1 503 storage_unavailable (6.7)

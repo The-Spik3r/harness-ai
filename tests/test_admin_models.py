@@ -33,6 +33,8 @@ AUDIT_ROW_FIELDS = {
     # PRD-021 F7 (STORY-013): the LIVE marker; named `live` so no `row.streamed`
     # substring appears beside the disclosure's SSE `streamed`.
     "live",
+    # PRD-025 STORY-012 (F8): the OPEN / INCOMPLETE mark beside LIVE.
+    "stream_state",
     "device_short",
     "device_full",
     "prompt_hash",
@@ -101,6 +103,8 @@ def test_audit_row_constructs_with_no_arguments():
                  # PRD-020 STORY-012 (D13): provider defaults to "" like model_used.
                  "model_used", "provider", "tokens_used", "device_short", "device_full",
                  "prompt_hash", "error_message", "suspicious_pattern",
+                 # PRD-025 STORY-012 (F8): "" on rows without a stream state.
+                 "stream_state",
                  *AUDIT_FIELD_NAMES):
         assert getattr(row, name) == ""
     # PRD-021 F7 (STORY-013): `live` defaults to False like the other flags.

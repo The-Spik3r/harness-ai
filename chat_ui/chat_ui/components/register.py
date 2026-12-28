@@ -91,6 +91,7 @@ from chat_ui.admin_formatting import (
     VERDICT_DENIED,
     VERDICT_FAULT,
     VERDICT_HELD,
+    VERDICT_OPEN,
 )
 from chat_ui.admin_state import (
     REGISTER_STATE_EMPTY,
@@ -213,6 +214,8 @@ def _stamp_margin(row) -> rx.Component:
             (VERDICT_DENIED, _stamp(theme.INK_DENIED)),
             (VERDICT_FAULT, _stamp(theme.INK_FAULT)),
             (VERDICT_CLEARED, rx.fragment()),
+            # PRD-025 F8: not an exception yet; the OPEN mark says it.
+            (VERDICT_OPEN, rx.fragment()),
             rx.fragment(),
         ),
         width=theme.STAMP_X,
@@ -247,6 +250,8 @@ def _verdict_tag(row) -> rx.Component:
         (VERDICT_HELD, _tag(admin_copy.VERDICT_HELD_LABEL, theme.INK_HELD)),
         (VERDICT_DENIED, _tag(admin_copy.VERDICT_DENIED_LABEL, theme.INK_DENIED)),
         (VERDICT_FAULT, _tag(admin_copy.VERDICT_FAULT_LABEL, theme.INK_FAULT)),
+        # PRD-025 F8: no verdict word yet; `_stream_mark` carries OPEN.
+        (VERDICT_OPEN, rx.fragment()),
         _tag(VALUE_ABSENT, theme.MUTE, exception=False),
     )
 
@@ -288,17 +293,50 @@ def _live_tag() -> rx.Component:
     )
 
 
-def _verdict_cell(row) -> rx.Component:
-    """The verdict tag, and beside it LIVE when the row was real-time.
+def _stream_mark(row) -> rx.Component:
+    """OPEN or INCOMPLETE (PRD-025 F8); nothing for `closed` and older rows.
 
-    One grid child, not two: the row keeps its tracks (PRD-021 F7).
+    The word carries the state, so it does not rest on the ink, which is the
+    held and denied one.
+    """
+    return rx.match(
+        row.stream_state,
+        (
+            "open",
+            _tag(
+                admin_copy.STREAM_OPEN_LABEL,
+                theme.INK_HELD,
+                title=admin_copy.STREAM_OPEN_TITLE,
+            ),
+        ),
+        (
+            "incomplete",
+            _tag(
+                admin_copy.STREAM_INCOMPLETE_LABEL,
+                theme.INK_DENIED,
+                title=admin_copy.STREAM_INCOMPLETE_TITLE,
+            ),
+        ),
+        rx.fragment(),
+    )
+
+
+def _verdict_cell(row) -> rx.Component:
+    """The verdict tag, and beside it LIVE when the row was real-time, then the
+    stream mark.
+
+    One grid child, not two: the row keeps its tracks (PRD-021 F7). It wraps,
+    because FAULT, LIVE and INCOMPLETE are wider than the track (PRD-025 F8).
     """
     return rx.box(
         _verdict_tag(row),
         rx.cond(row.live, _live_tag(), rx.fragment()),
+        _stream_mark(row),
         display="flex",
         align_items="center",
-        gap="0.4rem",
+        flex_wrap="wrap",
+        row_gap="0.1rem",
+        column_gap="0.4rem",
     )
 
 

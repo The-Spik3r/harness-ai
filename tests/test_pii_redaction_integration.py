@@ -239,13 +239,22 @@ def test_audit_endpoint_contract_has_no_preview_fields(temp_db, monkeypatch):
         # trust label, not prompt text: the leak surface is no wider.
         "provider",
         "provider_trust",
+        # PRD-025 STORY-012 (F8): a hash, a count, a time, a state and a process
+        # name (read:all only), never the reasoning or the prompt.
+        "reasoning_chars",
+        "reasoning_hash",
         "reasoning_shown",
+        "released_at",
         "request_id",
         "role",
         "route_model",
         "session_id",
         "skipped_providers",
+        # PRD-025 STORY-012 (F8).
+        "stream_owner",
         "stream_redaction_divergence",
+        # PRD-025 STORY-012 (F8).
+        "stream_state",
         "streamed",
         "streamed_realtime",
         "suspicious_pattern_detected",
@@ -547,6 +556,11 @@ _DELIBERATELY_SUPERSEDED_TESTS = {
         "test_streamed_request_on_chained_model_stays_single_candidate",
     },
     "tests/test_summary.py": {"test_the_three_blocks_are_headed"},
+    # PRD-025 D8 (STORY-007): an unexpected error now closes the open row; replaced by
+    # test_an_unexpected_error_after_the_release_closes_the_row.
+    "tests/test_query_pipeline_write_ahead.py": {
+        "test_an_unexpected_error_after_the_release_leaves_the_row_open",
+    },
     "tests/test_openrouter_client.py": {
         "test_null_content_with_tool_calls_names_prd_016",
         "test_null_content_without_tool_calls_omits_prd_016_note",

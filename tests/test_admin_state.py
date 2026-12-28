@@ -1282,6 +1282,17 @@ def _visible(state: AdminState) -> list[int]:
     return [row.audit_id for row in state.visible_rows]
 
 
+def test_an_open_row_passes_no_verdict_chip(configured_token):
+    """PRD-025 STORY-012 (F8): shown with no chip selected, hidden under any."""
+    state = _loaded(configured_token)
+    state.rows = [AuditRow(audit_id=131, user_id="m.silva", verdict="open")]
+
+    assert _visible(state) == [131]
+    for verdict in ("cleared", "held", "denied", "fault"):
+        state.selected_verdicts = [verdict]
+        assert _visible(state) == [], verdict
+
+
 def test_the_filter_and_sort_state_is_four_plain_vars(configured_token):
     """AC 1. Plain base vars, not computed ones — the controls write them."""
     state = _loaded(configured_token)

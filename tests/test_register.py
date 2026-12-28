@@ -649,6 +649,8 @@ def test_neither_preview_survives_the_projection():
         # PRD-022 F8 (STORY-016): and the attempt and the request id.
         request_id = None
         attempt = None
+        # PRD-025 STORY-012 (F8): and the stream state.
+        stream_state = None
         success = True
         model_used = "gpt-4"
         tokens_used = 412
@@ -1507,6 +1509,30 @@ def test_the_live_tag_is_compiled_only_behind_the_row_flag(probe, source):
     assert "row.streamed_realtime" not in source
 
 
+# --- PRD-025 STORY-012 (F8): the OPEN and INCOMPLETE marks -------------------
+
+
+def test_the_stream_marks_are_words_beside_live(probe, source):
+    """Each state is a word with a title, so it does not rest on the ink, and
+    the cell wraps rather than clipping the third tag."""
+    assert not probe["errors"], probe["errors"]
+    assert not probe["broken_factories"], probe["broken_factories"]
+    rendered = probe["rows_rendered"]
+    for text in (
+        admin_copy.STREAM_OPEN_LABEL,
+        admin_copy.STREAM_OPEN_TITLE,
+        admin_copy.STREAM_INCOMPLETE_LABEL,
+        admin_copy.STREAM_INCOMPLETE_TITLE,
+    ):
+        assert text in rendered, text
+    assert "admin_copy.STREAM_OPEN_LABEL" in source
+    assert "admin_copy.STREAM_INCOMPLETE_LABEL" in source
+    assert '"OPEN"' not in source and '"INCOMPLETE"' not in source
+    cell = source.split("def _verdict_cell(")[1].split("\ndef ")[0]
+    assert cell.index("_live_tag()") < cell.index("_stream_mark(row)")
+    assert 'flex_wrap="wrap"' in cell
+
+
 # --- PRD-022 STORY-016 (F8): the attempt column and the request id -----------
 
 
@@ -1542,6 +1568,8 @@ class _AttemptLog:
     error_message = None
     request_id = None
     attempt = None
+    # PRD-025 STORY-012 (F8): `to_audit_row` reads the stream state.
+    stream_state = None
 
 
 def _attempt_row(attempt, request_id, audit_id):

@@ -4,10 +4,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, Optional, Sequence
 
-from app.db import audit_journal
+from app.db import audit_journal, storage_counters
 from app.db.database import insert_audit_log
 from app.db.errors import StorageUnavailableError
 from app.db.models import ActionDecisionRow, AuditLog
+from app.services.audit_deadline import write_with_deadline
 from app.services.duplicate_checker import hash_prompt
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,18 @@ def _new_write_id() -> str:
     the batch part.
     """
     return uuid.uuid4().hex
+
+
+def _count_stream_row(stream_state: Optional[str]) -> None:
+    """Count a stream's row once it is recorded (PRD-025 D1, D2).
+
+    Called by `log_query` only, after the commit or the journal's fsync, so a
+    retry or a drain replay never counts again.
+    """
+    if stream_state == "open":
+        storage_counters.stream_row_opened()
+    elif stream_state == "closed":
+        storage_counters.stream_row_closed()
 
 
 def log_query(
@@ -149,9 +162,27 @@ def log_query(
     journal_decisions: Optional[
         Callable[[str], Sequence[ActionDecisionRow]]
     ] = None,
+    # PRD-025 D2, D6 (6.2, 6.4). Set by a real-time stream's write-ahead and
+    # close (STORY-006); every other row leaves them None. `write_id` names the
+    # row to close; None mints one. `released_at` is stored as given and must be
+    # in `_TIMESTAMP_FORMAT` text form, because the stale-stream sweep compares
+    # text.
+    write_id: Optional[str] = None,
+    stream_state: Optional[str] = None,
+    released_at: Optional[str] = None,
+    stream_owner: Optional[str] = None,
+    reasoning_hash: Optional[str] = None,
+    reasoning_chars: Optional[int] = None,
 ) -> AuditRef:
+    # An open row is stamped with its release instant (PRD-025 6.4); the close
+    # and every other row are stamped now.
+    timestamp = (
+        released_at
+        if stream_state == "open" and released_at is not None
+        else datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT)
+    )
     entry = AuditLog(
-        timestamp=datetime.now(timezone.utc).strftime(_TIMESTAMP_FORMAT),
+        timestamp=timestamp,
         user_id=user_id,
         device=device,
         prompt_hash=hash_prompt(prompt),
@@ -202,11 +233,16 @@ def log_query(
         semantic_outcome=semantic_outcome,
         semantic_match_id=semantic_match_id,
         semantic_similarity=semantic_similarity,
-        # PRD-018 D4 (Section 6.4): minted once per call, beside the one
-        # timestamp stamp and before the first attempt, so every retry (and,
-        # from STORY-008, the journal entry and the drain) carries the same
-        # pair.
-        write_id=_new_write_id(),
+        stream_state=stream_state,
+        released_at=released_at,
+        stream_owner=stream_owner,
+        reasoning_hash=reasoning_hash,
+        reasoning_chars=reasoning_chars,
+        # PRD-018 D4 (Section 6.4): minted once per call (unless the caller
+        # names the row it closes, PRD-025 D2), beside the one timestamp stamp
+        # and before the first attempt, so every retry (and, from STORY-008,
+        # the journal entry and the drain) carries the same pair.
+        write_id=write_id if write_id is not None else _new_write_id(),
     )
     # PRD-018 F7, D13: only a StorageUnavailableError (retry budget spent,
     # retry refused, breaker open) is journaled. A STATEMENT failure or any
@@ -215,8 +251,12 @@ def log_query(
     # AuditUnavailableError propagates: nothing is released without a record
     # (D10, T5). The unit of work has already logged the driver text through
     # database._redacted(), so nothing driver-shaped is logged here.
+    # PRD-025 D7: past AUDIT_WRITE_DEADLINE_SECONDS the insert is left running
+    # and the row is journaled here, by the same arm.
     try:
-        audit_id = insert_audit_log(entry)
+        audit_id = write_with_deadline(
+            lambda: insert_audit_log(entry), write_id=entry.write_id, user_id=user_id
+        )
     except StorageUnavailableError:
         decisions = (
             tuple(journal_decisions(entry.write_id))
@@ -224,6 +264,7 @@ def log_query(
             else ()
         )
         audit_journal.append(entry, decisions)
+        _count_stream_row(entry.stream_state)
         logger.warning(
             "audit row journaled: user_id=%s write_id=%s decisions=%d",
             user_id,
@@ -231,4 +272,5 @@ def log_query(
             len(decisions),
         )
         return AuditRef(None, entry.write_id)
+    _count_stream_row(entry.stream_state)
     return AuditRef(audit_id, entry.write_id, entry.timestamp)

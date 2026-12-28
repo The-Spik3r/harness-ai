@@ -34,12 +34,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
-from app.db import database
+from app.db import audit_journal, database
 from app.db.database import admit_usage, find_user_by_token_hash, get_connection, insert_user
 from app.db.errors import StorageUnavailableError
+from app.db.journal_drainer import drain_once
 from app.db.models import User
 from app.main import app
+from app.services import audit_deadline, query_pipeline
 from app.services.identity import hash_token
+from app.services.openrouter_client import OpenRouterResult
 
 pytestmark = pytest.mark.chaos
 
@@ -211,3 +214,68 @@ def test_a_server_that_stops_answering_costs_one_timeout_and_freezes_nobody(
     assert 1.0 <= elapsed < 4.0  # the statement timeout plus a second, once
     assert longest < 0.5
     assert find_user_by_token_hash(token_hash) is not None  # and it recovers
+
+
+@pytest.fixture
+def _own_server(_test_server):
+    """PRD-025: the named server, and only if `DATABASE_URL` is its own."""
+    published = _docker("port", _CONTAINER, "5432/tcp", timeout=15).stdout.split()
+    if str(urlparse(_test_server).port) not in {address.rsplit(":", 1)[-1] for address in published}:
+        pytest.skip(f"DATABASE_URL is not the server of {_CONTAINER}")
+    return _test_server
+
+
+@pytest.mark.skipif(
+    "HARNESS_TEST_PG_CONTAINER" not in os.environ,
+    reason="set HARNESS_TEST_PG_CONTAINER to the server this test may pause",
+)
+@pytest.mark.parametrize("run", range(5))
+def test_a_paused_server_at_step_8_is_released_by_the_deadline(run, _own_server, tmp_path, monkeypatch):
+    """PRD-025 D7: the server stops answering as the success row is written. The answer
+    is released by the deadline, not by the statement timeout, and the row is one."""
+    monkeypatch.setattr(settings, "AUDIT_WRITE_DEADLINE_SECONDS", 2.0)
+    monkeypatch.setattr(
+        "app.routers.query.call_openrouter",
+        lambda messages, model="gpt-4", api_key=None, params=None, **kwargs: OpenRouterResult(
+            response="ok", model_used=model, tokens_used=12
+        ),
+    )
+    _seed_user()
+    paused_at = []
+    real_log_query = query_pipeline.log_query
+
+    def log_query_on_a_paused_server(*args, **kwargs):
+        _docker("pause", _CONTAINER)
+        paused_at.append(time.monotonic())
+        return real_log_query(*args, **kwargs)
+
+    monkeypatch.setattr(query_pipeline, "log_query", log_query_on_a_paused_server)
+    journal = audit_journal.open_journal(str(tmp_path / "buf"), 1 << 20, 2)
+    try:
+        client = TestClient(app, headers={"Authorization": f"Bearer {_TOKEN}"})
+        try:
+            response = client.post("/query", json={"prompt": f"hello {run}"})
+            elapsed = time.monotonic() - paused_at[0]
+        finally:
+            if paused_at:
+                _docker("unpause", _CONTAINER)
+        print(f"released {elapsed:.3f} s after step 8")  # visible with -s
+        assert response.status_code == 200
+        assert response.json()["audit_id"] is None
+        assert elapsed < 2.5
+        (entry,) = journal.pending()
+        write_id = response.json()["audit_ref"]
+        assert entry.write_id == write_id
+
+        _wait_ready(_own_server)
+        audit_deadline._reset_for_tests()  # joins the abandoned insert
+        drain_once(journal)
+        assert journal.pending() == []
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM audit_logs WHERE write_id = %s", (write_id,)
+            ).fetchone()
+        assert row["n"] == 1
+    finally:
+        audit_deadline._reset_for_tests()
+        audit_journal.close_journal()

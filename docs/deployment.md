@@ -48,9 +48,11 @@ A dump recovers to the moment it was taken. For less loss than that, use a manag
 
 **`audit_logs` is unchanged.** It still stores the prompt hash and the 500-character raw previews it always did, and it gained exactly one column, `session_id`. Nothing about the audit trail's contents moved in this release. PRD-013 later added eight metadata columns — ingress, message count, the token split, two flags, a conversation key and the usage limit — and no content: no new preview and no new text. See [`GET /audit`](api.md#get-audit-requires-auditreadall-or-auditreadown).
 
+**PRD-025 adds five more `audit_logs` columns and one table.** `stream_state`, `released_at` and `stream_owner` (the process as `host:pid`) describe a real-time stream's row; `reasoning_hash` and `reasoning_chars` prove what reasoning was delivered, without its text. The `mcp_discovery` table holds [discovery rows](#turn-on-audit-completeness): user, role, method, server and skill names, counts, digests and a prompt name, never a description or an instruction. No retention applies to any of it.
+
 **`CHAT_HISTORY_ENABLED=false` is a supported configuration, not a degraded mode.** With it off, no transcript row is written and none is read, the session rail is *absent* rather than empty, and the chat behaves exactly as it did before this release — same image, same code path, no fork to maintain. It is the configuration for a deployment that must not hold prompt text at rest. `POST /query` is unaffected either way: it never wrote a transcript, and with the flag off a supplied `session_id` is still recorded on the audit row as a label. The switch governs the transcript, not the audit column.
 
-**Deleting a chat removes the transcript and leaves the audit record intact.** The session and its messages go together in one transaction. `audit_logs` is append-only and is not touched, so the `session_id` on those rows is left pointing at a conversation that no longer exists — deliberately. That is what preserves the evidence of what was asked when a user tidies their list, and the confirmation dialog says so in the user's own words rather than the schema's.
+**Deleting a chat removes the transcript and leaves the audit record intact.** The session and its messages go together in one transaction. Deleting a chat does not touch `audit_logs`, so the `session_id` on those rows is left pointing at a conversation that no longer exists — deliberately. That is what preserves the evidence of what was asked when a user tidies their list, and the confirmation dialog says so in the user's own words rather than the schema's.
 
 **No retention or expiry exists.** A transcript persists until its owner deletes it. A deployment holding prompt text will eventually want a TTL; there is none today, and `audit_logs` has none either.
 
@@ -198,7 +200,7 @@ Every `POST /query` makes network round trips to the database. With [usage limit
 | `OUTCOME_UNKNOWN` | The answer to the `COMMIT` was lost | Unknown | Reads and idempotent writes only |
 | `STATEMENT` | A constraint, a syntax error, a missing table: the database answered | No, it was refused | Never, and it does not count toward the breaker |
 
-The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_message`, `insert_user`) are not retried on `OUTCOME_UNKNOWN`, because repeating one that actually landed would count it twice. The audit writes are idempotent: each carries a `write_id` minted by the client and is inserted with `ON CONFLICT(write_id) DO NOTHING`, so a replay after an unknown outcome cannot write a second row. The budget is three attempts, full-jitter backoff of at most 50 ms and then 200 ms, and no new attempt starts once 2 s have passed. These are constants in the code, not settings. The deadline cannot shorten an attempt that is already running (see "What is still not covered").
+The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_message`, `insert_user`) are not retried on `OUTCOME_UNKNOWN`, because repeating one that actually landed would count it twice. The audit writes are idempotent: each carries a `write_id` minted by the client and is inserted with `ON CONFLICT(write_id) DO NOTHING`, so a replay after an unknown outcome cannot write a second row. The one exception is a stream's closing write, which overwrites its own `open` or `incomplete` row and nothing else. The budget is three attempts, full-jitter backoff of at most 50 ms and then 200 ms, and no new attempt starts once 2 s have passed. These are constants in the code, not settings. The deadline cannot shorten an attempt that is already running (see "What is still not covered").
 
 **The circuit breaker.** Five consecutive operations that end in an infrastructure failure open a breaker, per process. While it is open, every storage call is refused at once, with no round trip, for 10 s; then one probe goes through, and its result closes or reopens it. **An open breaker refuses; it never admits.** Identity, the usage gate and the duplicate check fail closed, as they did before: a database that cannot be read does not turn into an unlimited, unchecked request. There is no cache of identity or of anything a gate reads. The break-glass `ADMIN_TOKEN` resolves without a database read, so it still works during an outage; a user's token cannot, because their identity read fails closed. The usage *charge*, written after the model has answered, fails open: the answer is returned, the failure is logged at `ERROR`, and the audit row keeps the token counts.
 
@@ -210,15 +212,15 @@ The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_m
 | `POST /v1/chat/completions` | `503`, `type: api_error`, `code: storage_unavailable`, with `Retry-After` | Retryable: there is no `x-should-retry: false`, so the OpenAI SDKs retry it. Like every `/v1` error it carries `"harness": null` |
 | Chat UI | The chat's fixed "internal error" bubble, composer unlocked; sign-in shows a storage notice instead of "invalid token" | Never the driver text. A journaled row shows `audit pending` in the footer |
 
-`Retry-After` is in whole seconds, at least 1: the time to the breaker's next probe, or 1 when the breaker is closed and only the retry budget ran out. A failure after a `/v1` stream has started is one SSE `error` event with no `Retry-After`, since the headers are gone; every gate runs before the stream starts, so today that case is not reachable. The duplicate check's storage failure used to be a plain `500`, asserted by `tests/test_query_router.py::test_duplicate_check_storage_failure_returns_500`; that holds now only for a non-transient cause, and an outage is the `503` above. The fail-closed contract is unchanged: the query never reaches the model, and a check that could not run is never skipped, because that would turn every outage into a window with no duplicate control, a security decision and not a resilience detail.
+`Retry-After` is in whole seconds, at least 1: the time to the breaker's next probe, or 1 when the breaker is closed and only the retry budget ran out. A failure after a `/v1` stream has started is one SSE `error` event with no `Retry-After`, since the headers are gone; every gate runs before the stream starts. With [`AUDIT_STREAM_WRITE_AHEAD`](#turn-on-audit-completeness) on, a real-time stream can meet storage after that point: if its row can be neither committed nor journaled before the first release, the client gets the role chunk, a `storage_unavailable` error event and `[DONE]`, with no content. If the closing write can be neither committed nor journaled, the client gets an error event with no `[DONE]` and the row stays `open` until the sweep. The duplicate check's storage failure used to be a plain `500`, asserted by `tests/test_query_router.py::test_duplicate_check_storage_failure_returns_500`; that holds now only for a non-transient cause, and an outage is the `503` above. The fail-closed contract is unchanged: the query never reaches the model, and a check that could not run is never skipped, because that would turn every outage into a window with no duplicate control, a security decision and not a resilience detail.
 
-**The audit journal.** When the audit row of an answer already produced cannot be written, it is appended to a journal file and the answer is released, instead of failing a request the model has already been paid for. This applies only to that post-response write. A write the request needs *before* it executes anything (the action decisions on `/v1`) never uses the journal: if it cannot be recorded, the request is refused.
+**The audit journal.** When the audit row of an answer already produced cannot be written, it is appended to a journal file and the answer is released, instead of failing a request the model has already been paid for. This applies to that post-response write and, with write-ahead on, to a real-time stream's two writes: the `open` row before the first release, and its close. A write the request needs *before* it executes anything (the action decisions on `/v1`) never uses the journal: if it cannot be recorded, the request is refused.
 
 - **Where.** `AUDIT_BUFFER_DIR` (default `./var/audit-buffer`; in compose `/var/lib/harness/audit-buffer`, the named volume `harness-audit-buffer`) and `AUDIT_BUFFER_MAX_BYTES` (default 64 MiB; it must be at least `PIPELINE_MAX_WORKERS` × 65536 × 2, 4 MiB at the default, or startup stops and names the setting). See [Configuration](configuration.md).
 - **What it holds.** The row exactly as it would have been written, including `prompt_preview` (up to 500 raw characters). The directory is `0700` and the files `0600` on POSIX; contents are never logged. It is **not encrypted or signed**: protect the volume as you protect the database. It is empty in steady state, and a drained file is compacted to zero bytes.
 - **Files.** One per process, `audit-journal-<host>-<pid>-<boot uuid>.jsonl`: each append is fsynced, each line carries a sha256, and each file holds an exclusive OS lock while its process lives. At startup an instance adopts any sibling file whose lock is free (its own previous run, or a crashed sibling on a shared volume). Instances that do not share a volume drain only their own.
 - **A torn tail** (the last line corrupt, or without its newline: a crash mid-append) is discarded with one `ERROR`. A corrupt line that is *not* the last, or a line whose checksum is valid but that cannot be decoded, holds the whole file back: it is left on disk untouched, not adopted, with one `ERROR`, and counted in `held_back_files`. A drained entry that fails for a reason that is not an outage is held back for the life of the process (`held_back_entries`). Held-back data is never retried by that process; inspect the file before touching it, and do not delete it blindly.
-- **Draining.** A daemon thread, started only by the two lifespans (the API's and the chat UI's), writes the entries oldest first, one idempotent transaction each, and only while the breaker is closed; an instance with no traffic recovers through the breaker's single probe. New writes go straight to the database. The original timestamp is kept.
+- **Draining.** A daemon thread, started only by the two lifespans (the API's and the chat UI's), writes the entries oldest first, one idempotent transaction each, and only while the breaker is closed; a journaled `closed` entry supersedes a pending `open` one. An instance with no traffic recovers through the breaker's single probe. New writes go straight to the database. The original timestamp is kept.
 - **A drained row's `id` is not time order.** The id is assigned when the row is written, so a drained row's `id` is later than rows written after the outage began. **Order by `timestamp`**; `GET /audit` does.
 - **A full journal, or one that cannot be written,** fails the request closed with a `503`. Before running a request the harness also checks that the journal has headroom for it (one 64 KiB reserve per pipeline worker); without it the request is refused with `Retry-After: 1` before it reaches the model.
 - **What the answer says.** A journaled success is a `200` released with `audit_id: null` and an `audit_ref` (the row's `write_id`); on `/v1` the `X-Harness-Audit-Id` header is replaced by `X-Harness-Audit-Ref` and the `id` reads `chatcmpl-harness-ref-<write_id>`. `audit_ref` is present on every success. If the row could be neither written nor journaled, nothing is released: the answer is a `503` (the chat UI says "The harness could not record this answer.").
@@ -226,15 +228,99 @@ The calls that are not idempotent (`admit_usage`, `charge_usage`, `append_chat_m
 
 **Seeing it.** `GET /storage/status` (`stats:read`; the break-glass token works) answers from memory with no database call, so it works with the breaker open: breaker state, journal size and age, and the process's counters. The admin console shows the same at `/admin/storage`. `/health` is unchanged. Counters are per process and reset on restart. See [`GET /storage/status`](api.md#get-storagestatus-requires-statsread).
 
-**What is still not covered.** Stated, not hidden:
+#### What is still not covered
 
-- **A resend that lands on another instance** before the first has drained is not held as a duplicate: the journal index is local to a process (residual threat T4). The window is the drain lag.
+**With the default settings H1, H2, H4 and H6 are open.** Each closes, or narrows, with a setting from [Turn on audit completeness](#turn-on-audit-completeness). The others are the same whatever you set. The numbers are those of [PRD-025](../.agents/PRDs/PRD-025-audit-completeness/PRD.md), Section 6.1.
+
+| # | Hole | By default | Setting | Reason |
+|---|---|---|---|---|
+| H1 | The process dies after real-time text left: no row | **Open** | `AUDIT_STREAM_WRITE_AHEAD` closes it | The row is written only when the stream ends |
+| H2 | A real-time stream's row can be neither committed nor journaled after the text left | **Open** | `AUDIT_STREAM_WRITE_AHEAD` closes it | The check comes after the release |
+| H3 | An unexpected error after the model was called leaves no row | Closed | none | A last-resort failure row is always written |
+| H4 | A stalled audit write holds the answer, and a kill during the stall loses the record | **Open**: about 6 s | `AUDIT_WRITE_DEADLINE_SECONDS` closes it for the record | The call fails by itself only at the statement timeout plus 1 s |
+| H5 | Released reasoning is not stored | Narrowed | none | A hash and a length are kept; a content store is deferred |
+| H6 | `tools/list` and `prompts/get` release a catalogue or instructions with only a log line | **Open** | `MCP_AUDIT_DISCOVERY` closes it | Discovery writes no row |
+| H7 | A resend on another instance before the first has drained is answered, not held | Accepted | none | Both requests have rows, so the record is complete |
+| H8 | An allowed, forwarded MCP call can keep a `null` outcome | Accepted | none | The outcome update is best effort; the decision row exists |
+| H9 | A request refused because storage is unavailable writes no row | Accepted | none | Journaling refusals would turn the journal into a traffic log |
+| H10 | A refusal before the pipeline (`/v1` body validation, device header) writes no row | Accepted | none | No identified attempt reached a control; it is logged |
+| H11 | A journaled row on a volume that never returns is lost | Accepted | none | The journal is a local file |
+
+- **H1.** With write-ahead on, a killed stream leaves one `open` row, which the sweep later marks `incomplete`. In the kill test (both `/v1` and the chat), 40 of 40 kills left that row; with the setting off they left none.
+- **H3.** The row is `success=false` with `error_message` `internal error after the upstream call: <class>`. It carries no tokens, response or PII fields.
+- **H4.** With the deadline, the row is journaled when it expires and the answer is released; the database call still ends only by itself. A process killed before the deadline still leaves no record of a buffered request.
+- **H7.** The window is the drain lag, because the journal index is local to a process (PRD-018 T4). In a test that paused a local database server, with one instance and 20 journaled rows, the time from recovery to the last drained row was 0.3 to 6.8 s, median 2.1 s, over five recoveries. Most of it is what is left of the breaker's 10 s open period, and it grows with the backlog.
+- **H8.** Read a `null` outcome on such a row as "outcome not recorded".
+- **H9.** The outage shows in [`GET /storage/status`](api.md#get-storagestatus-requires-statsread) (breaker state, `exhausted`); refused requests are not counted one by one.
+- **H11.** An unshared volume of an instance that never comes back, or `docker compose down -v`, which destroys the database too. [Back up](#backup-and-restore) first.
+
+**Limits of what is closed**, each with its reason:
+
+- **A long live stream reads `incomplete` until it closes**, when it passes `AUDIT_STREAM_STALE_SECONDS`: the sweep goes by age and cannot tell a slow stream from a dead process. The close overwrites the mark.
+- **An `open` or `incomplete` row can say `reasoning_shown` with no hash**: the hash is written at the close.
+- **The discovery digest covers tool names and descriptions, not `inputSchema`.**
+- **After a deadline expiry whose journal append also fails**, the request is refused, but the abandoned insert can still land as a success, so a retry can be held as a duplicate.
+- **A refused write-ahead spends upstream tokens that are not charged**: the model was already answering.
+- **A fault in a step after the success row leaves that row `success=true`**: no second row is added.
+- **`[DONE]` follows the write-ahead refusal only**; every other error after a stream has started ends without it.
+- **Turning write-ahead off stops the sweep**, so rows that are `open` then stay `open`.
+
+**Outside the audit inventory:**
+
 - **A stall ends after a timeout, not at once.** A server that accepts the connection and then goes silent holds each call for `DB_STATEMENT_TIMEOUT_SECONDS` plus one second (6 s by default), and only the thread that made it: the rest of the process goes on. The breaker then stops it repeating. The 2 s retry deadline does not shorten an attempt in flight.
 - **On a Windows host a refused connect takes about 2 s**, so the deadline allows one attempt there. Linux refuses in milliseconds and gets the three.
 - **`delete_chat_session` is idempotent**, so if the first attempt's commit landed but its reply was lost, the retry finds nothing and returns "not found": the data is right, and the message may read wrongly for a delete that worked.
 - **Four chat UI calls** (reloading the session list, selecting, renaming and deleting a chat) still resolve identity outside the storage handling and fall back to the generic error.
-- **`docker compose down -v` destroys the database** and undrained journal entries. [Back up](#backup-and-restore) first.
-- **The journal is not encrypted or signed** (T6, T7), and there is **no provider failover**: an OpenRouter outage still fails requests (see the [roadmap](roadmap.md)).
+- **The journal is not encrypted or signed** (T6, T7).
+- **Provider failover is off unless `PROVIDER_CHAINS_FILE` is set**: without it an upstream outage fails requests (see [Provider outages](#provider-outages)).
+
+#### Turn on audit completeness
+
+Three switches, all off by default, and one age. Set them in the environment, the same on every instance, and restart.
+
+| Setting | Default | Recommended | What it does |
+|---|---|---|---|
+| `AUDIT_STREAM_WRITE_AHEAD` | `false` | `true` | Records a real-time stream's row before the first byte is released, and closes it when the stream ends. No effect while `STREAMING_ENABLED=false` (a startup warning) |
+| `AUDIT_WRITE_DEADLINE_SECONDS` | `0` (off) | `2` | Journals an audit write that has not finished in time. `0`, or `1` to `60` |
+| `MCP_AUDIT_DISCOVERY` | `false` | `true` | Writes a row for each `tools/list` and resolved `prompts/get` before replying. Ignored unless `MCP_ENABLED` |
+| `AUDIT_STREAM_STALE_SECONDS` | `3600` | above your longest stream | The age at which an `open` row is marked `incomplete`. At least `300` |
+
+Two things have no switch: the reasoning hash and length, and the last-resort failure row.
+
+**What write-ahead costs.** One more durable commit before the first content of a real-time answer, so it follows your disk. Measured on 2026-12-27 on a Windows 11 development box with PostgreSQL 17.11 in Docker Desktop (`fsync=on`), three repetitions each of 50 and 200 runs:
+
+| Measured from | Median cost per request | Added p95 (median of the repetitions) | Budget: p95 of one insert + 2 ms | Result |
+|---|---|---|---|---|
+| A container in the same Docker network | about 30 ms | 35 to 43 ms | 65 to 68 ms | Within budget, inside the noise |
+| The Windows host, over the port forward (50 runs) | about 40 ms | 51 ms | 50 ms | Over by 1 ms, inside the noise |
+
+One insert had a median of about 36 ms there. These figures say nothing about another host; `scripts/measure_write_ahead_latency.py` measures yours.
+
+**What the deadline costs.** A slow write is journaled even though the database is up: the answer carries `audit_id: null`, and the row takes journal space until it drains. An abandoned write keeps a thread and a connection until it ends. It covers the request's audit row and the decision rows written after the model answered, never the MCP decision written before a call is forwarded. An expiry does not count toward the breaker.
+
+**What discovery rows cost.** One insert per `tools/list` or `prompts/get`. It fails closed: when the row cannot be written, the client gets `-32603` and nothing is sent. Discovery rows are never journaled, not usage-limited and have no retention. Read them with [`GET /audit/discovery`](api.md#get-auditdiscovery-requires-auditreadall-or-auditreadown).
+
+**What to watch** in `GET /storage/status`: `stream_rows_opened`, `stream_rows_closed`, `stream_rows_swept` (streams cut, or longer than the stale age), `audit_writes_stalled`, `journal.entries` and `held_back_entries` / `held_back_files`. Counters are per process and reset on restart.
+
+**The sweep** runs at startup and then every 60 s, only while write-ahead is on and the breaker is closed. With several instances:
+
+- Any instance with write-ahead on may sweep any instance's rows, so set the stale age above the longest stream of *any* instance.
+- The streams cut when an instance is recreated become `incomplete`.
+- A journaled `open` row is visible only once it has drained.
+
+#### Going back to a build without PRD-025
+
+**Drain the journal first, in both cases below.** Every journal line this build writes carries the five new fields, `null` included, even with every switch off. A build without them does not drain such a line: it leaves the whole file on disk and counts it in `held_back_files`.
+
+1. Stop sending new requests and let the streams in flight end.
+2. If an instance died and its journal file is still on a shared volume, start an instance on this build once: files are adopted at startup.
+3. Ask **each instance directly**, not through the balancer, until `GET /storage/status` shows `journal.entries`, `held_back_entries` and `held_back_files` all `0`. If a held-back figure is not `0`, inspect the file and do not delete it blindly.
+4. Only then swap the build.
+
+Which case you are in depends on where the target build stores its data:
+
+- **An earlier build on this PostgreSQL database** (before PRD-025; it also reports version 0.6.0). It ignores the new columns and the `mcp_discovery` table. An `open` row left behind counts as a failed attempt there (`failed_attempts` in `/stats`), and nothing sweeps it.
+- **The 0.6.0 release** (tag `v0.6.0`). It stores in libSQL, not PostgreSQL, so it never sees these rows. Follow [Going back](#moving-from-libsql--turso): rows written since the move stay in PostgreSQL, so take a [dump](#backup-and-restore) first.
 
 **What it costs when nothing is wrong.** The retry and breaker code adds about **0.04 ms** (p50, four storage calls per request), which is within noise. What the database itself costs, and how it was measured against the libSQL server it replaced, is in the [evaluation](../.agents/spikes/postgres-evaluation.md). The fault suite behind the behaviour above is `tests/test_db_resilience_*.py`; the opt-in chaos test that restarts a real server is described in [Testing](testing.md).
 
@@ -261,7 +347,7 @@ docker compose up -d
 - **A destination with rows is refused**, and there is no `--force`: ids are preserved, and two histories would collide on them. New ids continue after the highest the source ever gave.
 - **One value can change.** PostgreSQL text cannot hold a NUL character; it becomes U+FFFD, and the script says how many it replaced.
 
-**Going back.** Check out the previous version, restore the old `DATABASE_URL`, rebuild and start: the old database is as you left it. Rows written to PostgreSQL meanwhile are not in it, and there is no script to carry them back, so decide early. A journal entry written by either version drains on the other.
+**Going back.** Check out the previous version, restore the old `DATABASE_URL`, rebuild and start: the old database is as you left it. Rows written to PostgreSQL meanwhile are not in it, and there is no script to carry them back, so decide early. A journal entry written by the old version drains on this one; the reverse is not true of this build's entries, so [drain the journal first](#going-back-to-a-build-without-prd-025).
 
 A deployment still on a pre-0.2 `harness_ai.db` file can be copied the same way, with the file as `--source`.
 

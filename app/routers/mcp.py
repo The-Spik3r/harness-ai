@@ -30,7 +30,6 @@ JSON-RPC errors are HTTP 200, except the modern-era refusal (400). The router
 is mounted only when `MCP_ENABLED` is true (`app/main.py`), so off means 404.
 """
 
-import hashlib
 import logging
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -186,19 +185,24 @@ def _initialize_result(params: Dict[str, Any], app_version: str) -> Dict[str, An
 async def handle_tools_list(identity: Identity, params: Dict[str, Any], request_id: Any) -> Dict[str, Any]:
     """The visible, prefixed, inspected catalogue (PRD-023 F5, D6, D7, D12, T4).
 
-    One page, no cursor (`params` is ignored). Writes no row (O4): one INFO line
-    carries the user, the servers, the count, the config digest and a hash per
-    description, never description text."""
+    One page, no cursor (`params` is ignored). One INFO line carries the user,
+    the servers, the count, the config digest and a hash per description, never
+    description text. A row only when `MCP_AUDIT_DISCOVERY` is on (PRD-025 D11),
+    committed before the reply."""
     catalogue = await mcp_gateway.visible_catalogue(identity)
-    hashes = ",".join(
-        f"{t['name']}=sha256:{hashlib.sha256(t['description'].encode('utf-8')).hexdigest()}"
-        for t in catalogue.tools
-    )
+    pairs = mcp_gateway.description_hashes(catalogue.tools)
+    hashes = ",".join(f"{name}=sha256:{digest}" for name, digest in pairs)
     logger.info(
         "mcp tools/list: user=%s servers=%s tools=%d digest=%s hashes=%s",
         identity.user_id, ",".join(sorted(catalogue.callable)), len(catalogue.tools),
         mcp_config.mcp_config_digest(), hashes,
     )
+    try:
+        await mcp_gateway.record_discovery(
+            identity, "tools/list", catalogue=catalogue, hashes=pairs
+        )
+    except mcp_gateway.GatewayRpcError as exc:
+        raise JsonRpcError(exc.code, exc.message) from exc
     return {"tools": list(catalogue.tools)}
 
 
@@ -231,9 +235,11 @@ async def handle_prompts_get(identity: Identity, params: Dict[str, Any], request
     """One held skill's instructions as a `user` message (PRD-023 F8, D19).
 
     Unknown and not-held are the same -32602. The INFO line names the prompt only
-    after it resolved, and never carries the instruction text."""
+    after it resolved, and never carries the instruction text. A row only when
+    `MCP_AUDIT_DISCOVERY` is on (PRD-025 D11), committed before the reply."""
     try:
         result = mcp_gateway.get_prompt(identity, params)
+        await mcp_gateway.record_discovery(identity, "prompts/get", prompt_name=params["name"])
     except mcp_gateway.GatewayRpcError as exc:
         raise JsonRpcError(exc.code, exc.message) from exc
     logger.info("mcp prompts/get: user=%s prompt=skill-%s", identity.user_id, params["name"][len("skill-"):])
